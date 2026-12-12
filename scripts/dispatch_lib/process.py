@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+from contextlib import ExitStack
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from typing import BinaryIO, Dict, List, Optional
+
+from . import state
+
+MAX_LOG_BYTES_PER_STREAM = 50 * 1024 * 1024
+VERIFY_PREVIEW_BYTES = 16 * 1024
+_BLOCK = 64 * 1024
+
+
+@dataclass
+class ProcessResult:
+    exit_code: int
+    timed_out: bool
+    interrupted: bool
+    duration_sec: float
+    stdout_path: Path
+    stderr_path: Path
+    stdout_size: int
+    stderr_size: int
+    output_complete: bool
+
+
+def _open_private_log_file(path: Path) -> BinaryIO:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"Not a private regular log: {path}")
+        os.fchmod(descriptor, 0o600)
+        os.ftruncate(descriptor, 0)
+        return os.fdopen(descriptor, "wb", buffering=0)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def read_tail_preview(path: Path, max_bytes: int = VERIFY_PREVIEW_BYTES) -> str:
+    if max_bytes <= 0:
+        return ""
+    with path.open("rb") as stream:
+        window = max_bytes + VERIFY_PREVIEW_BYTES
+        stream.seek(max(0, stream.seek(0, os.SEEK_END) - window))
+        data = stream.read(window)
+    clean = state.redact_secrets(data.decode("utf-8", errors="replace")).strip()
+    return clean.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+def _signal_group(pid: int, signum: int) -> bool:
+    try:
+        os.killpg(pid, signum)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def run_subprocess_managed(
+    cmd: List[str], *, input_text: Optional[str], cwd: Path, env: Dict[str, str], timeout: float,
+    stdout_path: Path, stderr_path: Path, progress_label: str, heartbeat_sec: Optional[float] = None,
+) -> ProcessResult:
+    enabled = os.getenv("AGENT_DISPATCH_PROGRESS", "1").strip().lower() not in ("0", "off", "no", "false")
+    if heartbeat_sec is None:
+        try:
+            heartbeat_sec = float(os.getenv("AGENT_DISPATCH_HEARTBEAT_SEC", "30"))
+        except ValueError:
+            heartbeat_sec = 30
+
+    def progress(event: str, details: str) -> None:
+        if enabled:
+            print(f"[dispatch] {event} {progress_label} {details}", file=sys.stderr, flush=True)
+
+    pending = memoryview((input_text or "").encode("utf-8"))
+    sizes = {"stdout": 0, "stderr": 0}
+    complete = True
+    timed_out = False
+    received = 0
+
+    def interrupt(signum, frame):
+        nonlocal received
+        received = received or signum
+
+    with ExitStack() as stack:
+        logs = {name: stack.enter_context(_open_private_log_file(path))
+                for name, path in (("stdout", stdout_path), ("stderr", stderr_path))}
+        if os.path.samefile(stdout_path, stderr_path):
+            raise ValueError("stdout and stderr logs must be distinct")
+        selector = stack.enter_context(selectors.DefaultSelector())
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                stack.callback(signal.signal, signum, signal.signal(signum, interrupt))
+        paths = f"stdout_path={stdout_path} stderr_path={stderr_path}"
+        progress("start", paths)
+        start = last_activity = time.monotonic()
+        next_tick = start + heartbeat_sec
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=env, start_new_session=True, bufsize=0,
+            stdin=subprocess.PIPE if pending else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            for name in ("stdout", "stderr", "stdin"):
+                pipe = getattr(proc, name)
+                if pipe is not None:
+                    stack.enter_context(pipe)
+                    os.set_blocking(pipe.fileno(), False)
+                    mode = selectors.EVENT_WRITE if name == "stdin" else selectors.EVENT_READ
+                    selector.register(pipe, mode, name)
+            drain_until = terminate_at = kill_at = stop_at = None
+            while True:
+                now = time.monotonic()
+                exited = proc.poll() is not None
+                if exited and drain_until is None:
+                    drain_until = now + 1.0
+                if exited and not selector.get_map() and not _signal_group(proc.pid, 0):
+                    break
+                if terminate_at is not None:
+                    if now >= terminate_at:
+                        _signal_group(proc.pid, signal.SIGTERM)
+                        terminate_at = None
+                        kill_at = now + 1.0
+                elif kill_at is None:
+                    timed_out = not received and now - start >= timeout
+                    if received or timed_out or (exited and now >= drain_until):
+                        if not received and not timed_out:
+                            complete = False
+                        _signal_group(proc.pid, received or signal.SIGTERM)
+                        if received == signal.SIGINT:
+                            terminate_at = now + 0.5
+                        else:
+                            kill_at = now + 1.0
+                elif stop_at is None and now >= kill_at:
+                    _signal_group(proc.pid, signal.SIGKILL)
+                    stop_at = now + 1.0
+                elif stop_at is not None and now >= stop_at:
+                    complete = False
+                    break
+                if heartbeat_sec > 0 and now >= next_tick:
+                    progress("heartbeat", f"elapsed_sec={now-start:.1f} stdout={sizes['stdout']}B "
+                             f"stderr={sizes['stderr']}B idle_sec={now-last_activity:.1f} {paths}")
+                    next_tick = now + heartbeat_sec
+                for key, _ in selector.select(0.05):
+                    name, pipe = key.data, key.fileobj
+                    try:
+                        if name == "stdin":
+                            pending = pending[os.write(key.fd, pending[:_BLOCK]):]
+                            if pending:
+                                continue
+                        else:
+                            block = os.read(key.fd, _BLOCK)
+                            if block:
+                                last_activity = time.monotonic()
+                                limit = MAX_LOG_BYTES_PER_STREAM - sizes[name]
+                                if len(block) > limit:
+                                    complete = False
+                                if limit > 0:
+                                    written = logs[name].write(block[:limit])
+                                    if written != min(len(block), limit):
+                                        raise OSError(f"Short write to {name} log")
+                                    sizes[name] += written
+                                continue
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        if name != "stdin":
+                            raise
+                    selector.unregister(pipe)
+                    pipe.close()
+            code = proc.wait(timeout=1)
+        except BaseException:
+            _signal_group(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+            raise
+    duration = round(time.monotonic() - start, 2)
+    code = 128 + received if received else 124 if timed_out else code
+    progress("done", f"duration_sec={duration} exit_code={code} timed_out={timed_out} interrupted={bool(received)}")
+    return ProcessResult(code, timed_out, bool(received), duration, stdout_path, stderr_path,
+                         sizes["stdout"], sizes["stderr"], complete)

@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+from unittest import mock
+
+from support import DispatchTestBase, _init_git_repo
+from dispatch_lib import agents, cli, process, prompts, state, workspace
+
+
+class TestRounds(DispatchTestBase):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp_path / "project"
+        self.repo.mkdir()
+        self._run_init(self.repo, scope="src/")
+        self.directory = state.task_dir_for("t1")
+        self.parser = cli.build_parser()
+        self.payload = {
+            "verdict": "PASS", "summary": "reviewed", "dod_checks": [], "findings": [],
+            "verification": {"commands_run": [], "notes": "checked"},
+        }
+        self.calls = []
+        self.results = {}
+        self.edit = None
+        for agent in ("claude", "codex", "agy"):
+            patcher = mock.patch.object(agents, f"invoke_{agent}", side_effect=self.respond)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        resolver = mock.patch.object(state, "resolve_bin", return_value="fake")
+        resolver.start()
+        self.addCleanup(resolver.stop)
+
+    def respond(self, **options):
+        self.calls.append(options)
+        if self.edit:
+            self.edit()
+        return {
+            "session_id": "sample-session", "models_used": ["fixture"], "exit_code": 0,
+            "timed_out": False, "interrupted": False, "output_complete": True, "is_error": False,
+            "warnings": [], "errors": [], "usage": {}, "permission_denials": [], "cost_usd": 0,
+            "structured_output": None, "result_text": json.dumps(self.payload), **self.results,
+        }
+
+    def command(self, role, *flags, code=0, task_id="t1"):
+        args = self.parser.parse_args([role, task_id, *flags])
+        with redirect_stderr(io.StringIO()) as logs, redirect_stdout(io.StringIO()) as output:
+            if code:
+                with self.assertRaises(SystemExit) as raised:
+                    args.func(args)
+                self.assertEqual(raised.exception.code, code)
+            else:
+                args.func(args)
+        self.logs = logs.getvalue()
+        return json.loads(output.getvalue())
+
+    def test_ordered_rounds_and_resumption(self):
+        self.results = {"result_text": "initial work"}
+        self.command("work", "--agent", "codex")
+        self.command("verify", "--cmd", "true")
+        self.command("review", code=2)
+        retry = self.command("rework", "--feedback", "fix it")
+        self.assertEqual(retry["resumed_from_round"], 1)
+        self.assertIn("R1", self.logs)
+        self.assertIn("codex", self.logs)
+        self.assertEqual(self.calls[-1]["resume_session"], "sample-session")
+        self.assertIn("fix it", self.calls[-1]["prompt"])
+        self.assertEqual(retry["policy"]["sandbox"], "workspace-write")
+        self.command("rework", "--fresh", "--feedback", "try again")
+        self.assertIsNone(self.calls[-1]["resume_session"])
+        self.command("rework", "--agent", "agy", "--feedback", "switch")
+        self.assertIsNone(self.calls[-1]["resume_session"])
+        records = state.load_state("t1")["rounds"]
+        self.assertEqual([item["round"] for item in records], list(range(1, 7)))
+        self.assertEqual([item["role"] for item in records], ["work", "verify", "review"] + ["rework"] * 3)
+        self.assertIsNone(records[1]["agent"])
+        self.assertFalse(records[2]["schema_valid"])
+        self.assertEqual(records[-1]["agent"], "agy")
+        for record in records:
+            self.assertTrue(record["started_at"] and record["finished_at"] and record["head"])
+            self.assertGreaterEqual(record["duration_sec"], 0)
+            self.assertTrue(record["observation"]["audit_complete"])
+
+    def test_preflight_no_side_effects(self):
+        for flags in (["--effort", "bad"], ["--timeout", "0"],
+                      ["--extra-file", "/nonexistent/file"], ["--permission-mode", "invalid"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit):
+                self.command("work", *flags)
+        with mock.patch.object(state, "resolve_bin", return_value=None), self.assertRaises(SystemExit):
+            self.command("review")
+        with self.assertRaises(SystemExit):
+            self.command("verify", "--cmd", " ")
+        self.assertEqual(state.load_state("t1")["rounds"], [])
+        self.assertFalse(list(self.directory.glob("*-pre.json")))
+        self.assertFalse(self.calls)
+
+    def test_running_round_blocks_overwrite(self):
+        self.command("review")
+        task = state.load_state("t1")
+        task["rounds"][0].update(status="running", outcome=None)
+        state.save_state(task)
+        with self.assertRaisesRegex(SystemExit, "running"):
+            self.command("review")
+        self.assertFalse(list(self.directory.glob("review-r2*")))
+
+    def test_interrupt_observes_each_role_once_before_and_after(self):
+        def interrupt(*unused, **options):
+            record = state.load_state("t1")["rounds"][-1]
+            self.assertEqual(record["status"], "running")
+            self.assertTrue(Path(record["observation"]["pre_snapshot"]).is_file())
+            (self.repo / "outside").write_text(record["role"])
+            raise KeyboardInterrupt
+
+        self.edit = interrupt
+        for role, flags in (("work", []), ("rework", ["--feedback", "fix"]),
+                            ("verify", ["--cmd", "true", "--readonly"]), ("review", [])):
+            with self.subTest(role=role), mock.patch.object(process, "run_subprocess_managed", side_effect=interrupt), \
+                    mock.patch.object(workspace, "observe_workspace", wraps=workspace.observe_workspace) as scan:
+                self.command(role, *flags, code=130)
+                self.assertEqual(scan.call_count, 2)
+                record = state.load_state("t1")["rounds"][-1]
+                self.assertEqual(record["status"], "interrupted")
+                observation = record["observation"]
+                self.assertFalse(observation["audit_complete"])
+                self.assertEqual(observation["touched_files"], ["outside"])
+                self.assertEqual(observation["out_of_scope_files"], ["outside"])
+                if role in ("verify", "review"):
+                    self.assertEqual(observation["unexpected_edits"], ["outside"])
+
+    def test_post_failure_never_claims_empty_audit(self):
+        before = workspace.observe_workspace(self.repo)
+        with mock.patch.object(workspace, "observe_workspace", side_effect=[before, OSError("post")]) as scan:
+            self.command("review", code=1)
+        self.assertEqual(scan.call_count, 2)
+        record = state.load_state("t1")["rounds"][-1]
+        self.assertEqual(record["status"], "failed")
+        self.assertFalse(record["observation"]["audit_complete"])
+        self.assertIsNone(record["observation"]["post_snapshot"])
+        self.assertIsNone(record["observation"]["touched_files"])
+        self.assertTrue(self.command("status")["audit_incomplete"])
+
+    def test_valid_json_cannot_override_execution_failure(self):
+        for flag, code, status in (("is_error", 1, "failed"), ("timed_out", 124, "timeout"),
+                                   ("interrupted", 130, "interrupted"), ("exit_code", 7, "failed")):
+            self.results = {flag: True, "exit_code": code if flag != "is_error" else 0}
+            with self.subTest(status=status, flag=flag):
+                record = self.command("review", code=code)
+                self.assertTrue(record["schema_valid"])
+                self.assertIsNone(record["review"])
+                self.assertEqual((record["status"], record["outcome"]), (status, "ERROR"))
+                self.assertNotIn("review", record["artifacts"])
+        self.results = {}
+        self.assertIsNone(self.command("review", "--resume")["resumed_from_round"])
+
+    def test_review_resume_revalidates_every_qualification(self):
+        self.command("review")
+        for field, invalid in (("agent", "agy"), ("cwd", "/another"), ("task_id", "other"),
+                               ("schema_valid", False), ("policy", {}), ("session_id", None)):
+            with self.subTest(field=field):
+                task = state.load_state("t1")
+                task["rounds"][-1][field] = invalid
+                state.save_state(task)
+                result = self.command("review", "--resume")
+                self.assertIsNone(result["resumed_from_round"])
+                self.assertIsNone(self.calls[-1]["resume_session"])
+                self.assertIn("fallback", " ".join(result["warnings"]))
+        self.edit = lambda: (self.repo / "unexpected").write_text("edit")
+        self.command("review")
+        self.edit = None
+        retry = self.command("review", "--resume")
+        self.assertIsNone(retry["resumed_from_round"])
+        self.assertIn("unexpected_edits", " ".join(retry["warnings"]))
+
+    def test_resumed_prompt_always_supplies_full_evidence(self):
+        (self.repo / "first").write_text("old evidence ````")
+        self.command("review")
+        (self.repo / "second").write_text("new evidence")
+        resumed = self.command("review", "--resume")
+        self.assertEqual(resumed["resumed_from_round"], 1)
+        self.assertEqual(self.calls[-1]["resume_session"], "sample-session")
+        for call in self.calls:
+            for required in ("untrusted", "read-only", "JSON Schema", prompts.NON_GIT_LIMIT,
+                             "old evidence", "`````", "coverage"):
+                self.assertIn(required, call["prompt"])
+        self.assertIn("new evidence", self.calls[-1]["prompt"])
+        self.assertFalse(list(self.directory.glob("*.diff")))
+        self.assertNotIn("diff", resumed["artifacts"])
+
+    def test_latest_worker_and_verify_never_fall_back(self):
+        self.results = {"result_text": "obsolete worker success"}
+        self.command("work")
+        self.command("verify", "--cmd", "printf obsolete-verification")
+        self.results = {"result_text": "broken-worker", "exit_code": 8}
+        self.command("work", code=8)
+        self.results = {}
+        self.command("verify", "--cmd", "printf second-check", "--cmd", "echo failure-tail >&2; exit 3", code=3)
+        self.command("review")
+        prompt = self.calls[-1]["prompt"]
+        for required in ("broken-worker", '"status": "failed"', "second-check", "failure-tail",
+                         '"exit_code": 3', '"outcome": "FAIL"'):
+            self.assertIn(required, prompt)
+        self.assertNotIn("obsolete", prompt)
+
+    def test_verify_logs_and_exact_limit(self):
+        with mock.patch.object(process, "MAX_LOG_BYTES_PER_STREAM", 3):
+            result = self.command("verify", "--cmd", "printf abc", "--cmd", "printf xyzxyz >&2; exit 7", code=7)
+        self.assertEqual((result["status"], result["outcome"]), ("completed", "FAIL"))
+        first, second = result["commands"]
+        self.assertEqual((first["output_preview"], first["output_complete"], first["outcome"]), ("abc", True, "PASS"))
+        self.assertEqual((second["stderr_preview"], second["truncated"], second["outcome"]), ("xyz", True, "FAIL"))
+        self.assertFalse(second["output_complete"])
+        self.assertTrue(result["warnings"])
+        self.assertEqual(Path(second["stderr_path"]).stat().st_mode & 0o777, 0o600)
+        self.assertIn("verify", self.logs)
+
+    def test_redaction_precedes_preview_and_prompt(self):
+        self.results = {"result_text": "w" * 1980 + " password=private-secret"}
+        worker = self.command("work")
+        self.results = {}
+        self.assertNotIn("private", worker["result_preview"])
+        result = self.command("verify", "--cmd", "echo password=private 1>&2; exit 1", code=1)
+        self.assertNotIn("private", result["commands"][0]["cmd"])
+        self.assertIn("[REDACTED]", result["commands"][0]["stderr_preview"])
+        self.command("review")
+        self.assertNotIn("private", self.calls[-1]["prompt"])
+
+    def test_independent_freshness_does_not_mutate_history(self):
+        self.assertEqual(self.command("status")["evidence_summary"], {"verify": None, "review": None})
+        self.command("verify", "--cmd", "true")
+        (self.repo / "manual").write_text("revision 1")
+        self.command("review")
+        self.assertIn('"freshness": "stale"', self.calls[-1]["prompt"])
+        original = (self.directory / "state.json").read_bytes()
+        recorded = self.command("status")
+        self.assertEqual(recorded["last_observed_at"], recorded["latest_review"]["finished_at"])
+        for evidence in recorded["evidence_summary"].values():
+            self.assertEqual(evidence["freshness"], "not_checked")
+        refreshed = self.command("status", "--refresh")
+        self.assertEqual(refreshed["current_changed_files"], ["manual"])
+        summary = refreshed["evidence_summary"]
+        self.assertEqual(summary["verify"], {"round": 1, "outcome": "PASS", "freshness": "stale"})
+        self.assertEqual(summary["review"], {"round": 2, "verdict": "PASS", "freshness": "fresh"})
+        (self.repo / "manual").write_text("revision 2")
+        self.assertEqual(self.command("status", "--refresh")["evidence_summary"]["review"]["freshness"], "stale")
+        self.assertEqual((self.directory / "state.json").read_bytes(), original)
+        unchecked = workspace.evidence_summary(state.load_state("t1"), None)
+        self.assertEqual(unchecked["review"]["freshness"], "not_checked")
+
+    def test_verify_self_edits_partial_weak_and_missing_are_unknown(self):
+        def assert_unknown():
+            self.assertEqual(self.command("status", "--refresh")["evidence_summary"]["verify"]["freshness"], "unknown")
+
+        self.command("verify", "--cmd", "echo edited > changed")
+        assert_unknown()
+        for budget in ("MAX_FILES", "MAX_HASH_FILE_BYTES", "MAX_HASH_TOTAL_BYTES"):
+            with self.subTest(budget=budget), mock.patch.object(workspace, budget, 0):
+                self.command("verify", "--cmd", "true")
+                assert_unknown()
+        result = self.command("verify", "--cmd", "true")
+        path = Path(result["observation"]["post_snapshot"])
+        path.write_text("{bad JSON")
+        assert_unknown()
+        path.unlink()
+        assert_unknown()
+
+    def test_readonly_edits_survive_worker_and_block_apply(self):
+        _init_git_repo(self.repo)
+        for role in ("verify", "review"):
+            info = self._run_init(self.repo, task_id=role, worktree=True)
+            target = Path(info["cwd"]) / "README.md"
+            if role == "verify":
+                self.command(role, "--readonly", "--cmd", "echo verify > README.md", task_id=role)
+            else:
+                self.edit = lambda: target.write_text("review edit")
+                self.command(role, task_id=role)
+            self.edit = lambda: target.write_text("worker edit")
+            self.command("work", task_id=role)
+            failure = self.command("apply", "--dry-run", code=1, task_id=role)
+            key = "verify_unexpected_code_edits" if role == "verify" else "reviewer_unexpected_code_edits"
+            self.assertEqual(failure[key], ["README.md"])
+            self.assertFalse(failure["applied"])

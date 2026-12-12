@@ -1,0 +1,75 @@
+# Agent Dispatch 进阶参考
+
+## 命令与参数
+
+以下 `dispatch` 为 [主流程](../SKILL.md) 中调用 `scripts/dispatch.py` 的函数。`ID` 为 `init` 返回的 `task_id`；`FILE` 可用 `-` 从标准输入读取。方括号内为可选项，圆括号中二选一。
+
+```text
+dispatch doctor [--cwd DIR]
+dispatch init [--cwd DIR] --title TEXT (--spec TEXT | --spec-file FILE)
+              [--kind general|code|docs|research] [--scope GLOBS] [--task-id ID]
+              [--worker AGENT] [--reviewer AGENT] [--worktree [--base-ref REF]]
+dispatch work ID [--agent AGENT] [--model M] [--effort E] [--permission-mode P]
+                 [--extra TEXT | --extra-file FILE] [--timeout SEC]
+dispatch verify ID --cmd CMD [--cmd CMD ...] [--readonly] [--timeout SEC]
+dispatch review ID [--agent AGENT] [--model M] [--effort E] [--focus TEXT] [--resume] [--timeout SEC]
+dispatch rework ID (--feedback TEXT | --feedback-file FILE) [--agent AGENT] [--fresh]
+                   [--model M] [--effort E] [--permission-mode P] [--timeout SEC]
+dispatch list [--active-worktrees]
+dispatch status ID [--refresh]
+dispatch report ID [--refresh]
+dispatch diff ID [--stat]
+dispatch apply ID [--dry-run] [--allow-out-of-scope]
+dispatch cleanup ID [--force] [--purge]
+dispatch prune [--older-than-days N] [--dry-run]
+```
+
+`doctor` 检查 CLI、模型、项目权限、复核 Schema 和存储积压。`init` 默认使用当前目录；`--worktree` 仅适用于 Git，基准 `--base-ref` 默认 `HEAD`，以 detached HEAD 检出，不创建任务分支。自定义 ID 须唯一，以字母或数字开头，限 64 个 ASCII 字母、数字、点、下划线或连字符，不含 `..`。
+
+## 轮次与权限
+
+| AGENT | Worker | Reviewer |
+| --- | --- | --- |
+| `claude` | 默认读取项目与用户配置；缺失或为 `default`、`manual`、`plan` 时用 `acceptEdits` | `plan` 并禁用常见编辑工具 |
+| `codex` | `workspace-write`，不请求审批 | `read-only`，不请求审批 |
+| `agy` | 默认 `auto` | `plan` 并启用 CLI 沙箱 |
+
+- `--permission-mode` 只适用于 Claude（`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan`、`bypassPermissions`）及 agy（`accept-edits`、`auto`、`plan`）。Claude 的 `bypassPermissions` 跳过权限检查，只能在可信隔离环境使用。检查 `permission_denials`，不要为跑测试直接放宽权限。
+- 通常省略 `--model`、`--effort`。Claude 和 agy 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`；Codex 以所选模型支持的值为准。
+- `work` 新开会话，`--extra` / `--extra-file` 只补充本轮提示。`rework` 默认沿用最近 Worker 的 Agent，同 Agent 时默认沿用权限策略。`--fresh` 重开会话，不重置工作区。例：`dispatch rework "$id" --agent claude --fresh --feedback '仅修复解析器，保留测试'`。
+- 续接仅检查相应角色的最近一轮，不向前找旧成功轮次。任务、目录、Agent 须匹配，上一轮须完成且有会话 ID；`review --resume` 还要求只读策略相同、Schema 合法、审计完整且无意外改动。无法续接时检查 `*_resume_fallback` 和 `resumed_from_round`。
+- `work` / `rework` 默认超时 900 秒，`review` 600 秒。`verify` 依次用 `/bin/sh -c` 执行各条 `--cmd`，每条默认 300 秒，外层等待时间要覆盖整轮。只执行审核过的命令。
+
+## 范围与观察盲区
+
+`--scope` 相对 `init --cwd`，多个模式用逗号分隔并整体加引号。省略表示不限制；拒绝空范围、绝对路径、`..` 路径段和非法字符类。Git 子目录任务可用 `--scope .` 限定该子树。
+
+| 模式 | 匹配范围 |
+| --- | --- |
+| `README.md,src/` | 顶层 README 和 src 子树 |
+| `*.md` / `./*.md` | 任意层文件名 / 仅顶层 |
+| `src/*.py` / `src/**/*.py` | src 直接子文件 / 含嵌套目录 |
+| `docs/*/` | docs 下每个一级子目录中的所有文件 |
+
+Git 观察已跟踪文件和未忽略的未跟踪文件；忽略规则不会隐藏已跟踪文件。检查 `observation.touched_files`、`out_of_scope_files`、`audit_complete`，特别留意原有脏文件和 `HEAD` 变化。非 Git 复核只提供变化清单与可预览的当前内容，没有修改前或删除内容的 diff。
+
+Reviewer 的 CLI 只读策略是尽力限制，`verify --readonly` 只标记异常。两者通过前后快照记录 `observation.unexpected_edits`；写后还原或观察范围外的修改可能漏报，不能替代操作系统沙箱。
+
+## 查询与判读
+
+- `list` 只列元数据；`--active-worktrees` 筛选未清理工作树。`status`（JSON）和 `report`（Markdown）默认只读 `state.json`，`last_observed_at` 为上次观察时间，已有证据的 `freshness` 为 `not_checked`。
+- `--refresh` 读取工作区，计算累计变化和 `evidence_summary`，`report --refresh` 另读复核产物中的验收项与发现。最新验证和复核分别判定，不回退到旧成功记录。`fresh` 表示观察到的内容仍一致，`stale` 表示已变化，`unknown` 表示无法证明一致（如工作区缺失、扫描不完整、轮内改动）。新鲜不等于通过。
+- `diff` 始终实时对比立项基线，`--stat` 仅输出 JSON 摘要。工作树清理前完成核对。
+- 轮次执行错误或验证失败返回非零，复核仅 Schema 失败返回 `2`。`REQUEST_CHANGES`、`BLOCKED` 可正常退出；检查 `outcome`、`review.verdict`、`dod_checks`、`findings` 和告警，不能只看退出码。
+
+## 回灌与数据保留
+
+`apply` 汇总工作树相对基准的已提交、暂存、未暂存和非忽略未跟踪改动。二进制补丁上限 **10 MiB**，通过标准输入交给 Git，不写补丁文件。`--dry-run` 只检查，不交付。源仓 HEAD 漂移时重新核实基准与差异。
+
+- **仅范围告警可放行**：逐项确认越界改动有授权后才用 `--allow-out-of-scope`。验证和复核结论供主会话决策，不是自动回灌门槛。
+- **不可放行**：敏感路径、运行中或中断轮次、审计不完整、只读轮意外修改、补丁与源仓脏路径重叠、补丁超限、Git 检查冲突、交付状态为 `applying` 或结果不确定。保留现场，核对源仓与工作树，不要盲目重试。
+- 真正写入前保存 `applying`、补丁 SHA-256 和目标路径；成功后标记 `applied`，写入失败标记 `uncertain`。源仓仅有无关脏路径不阻止回灌。
+- `cleanup` 不自动随回灌执行。默认拒绝任何脏工作树（包括已回灌但未提交的修改）、未交付的 detached 提交或交付后 HEAD / 内容指纹变化。先备份并确认可丢弃，才考虑清理专用的 `--force`。`--purge` 还删除任务记录与日志。
+- 状态、产物和工作树共用 `AGENT_DISPATCH_HOME`，默认 `~/.cache/agent-dispatch`。使用不与项目或仓库重叠的持久私有目录；不要直接清空缓存。先运行 `dispatch prune --older-than-days 7 --dry-run`，确认后去掉 `--dry-run`。默认 7 天，天数非负；仅清理可安全删除的过期任务，保留活跃工作树、运行中、锁定或不能确认安全的任务。
+
+进度写入 stderr，`AGENT_DISPATCH_PROGRESS=0` 关闭，`AGENT_DISPATCH_HEARTBEAT_SEC` 默认 30 秒，设 0 关闭心跳。单流日志上限 50 MiB；`output_complete=false` 时 Agent 轮失败，验证保留命令退出码并告警。预览只尽力脱敏，原始日志、提示和模型输出可能含明文秘密，不直接分享。

@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Optional
+
+from . import agents, parsing, process, prompts, state, workspace
+
+
+WORKER_ROLES = ("work", "rework")
+PREVIEW_BYTES = 1500
+
+
+def _latest(task: dict, *roles: str) -> Optional[dict]:
+    return next((entry for entry in reversed(task["rounds"]) if entry["role"] in roles), None)
+
+
+def _policy(args: argparse.Namespace, agent: Optional[str], cwd: Path, previous: Optional[dict]) -> dict:
+    review = args.command == "review"
+    mode = getattr(args, "permission_mode", None)
+    if args.command == "rework" and previous and previous["agent"] == agent and mode is None:
+        mode = previous["policy"]["permission_mode"]
+    if agent is None:
+        return {"readonly": args.readonly, "permission_mode": None, "sandbox": None}
+    return agents.effective_policy(agent, cwd, review=review, mode=mode, effort=args.effort)
+
+
+def _resume_reason(previous: Optional[dict], record: dict) -> Optional[str]:
+    if not previous:
+        return "no previous round"
+    for key in ("task_id", "cwd", "agent"):
+        if previous.get(key) != record[key]:
+            return f"{key} changed"
+    if previous["status"] != "completed":
+        return f"previous round {previous['status']}"
+    if not previous.get("session_id"):
+        return "no session_id"
+    if record["role"] == "review":
+        if previous.get("policy") != record["policy"]:
+            return "readonly policy changed"
+        if previous.get("schema_valid") is not True:
+            return "previous review schema invalid"
+        audit = previous.get("observation") or {}
+        if not audit.get("audit_complete") or audit.get("unexpected_edits") != []:
+            return "previous review has unexpected_edits or incomplete audit"
+    return None
+
+
+def _diagnostics(entry: dict) -> dict:
+    fields = ("round", "agent", "status", "outcome", "error_kind", "exit_code", "stderr_preview")
+    evidence = {key: entry[key] for key in fields if key in entry}
+    audit = entry["observation"]
+    for key in ("audit_complete", "coverage", "out_of_scope_files", "unexpected_edits"):
+        evidence[key] = audit.get(key)
+    evidence["warnings"] = entry["warnings"][:10]
+    return evidence
+
+
+def _worker_evidence(task: dict) -> Optional[dict]:
+    worker = _latest(task, *WORKER_ROLES)
+    if not worker:
+        return None
+    evidence = _diagnostics(worker)
+    if worker["status"] == "completed":
+        evidence["self_report"] = worker.get("result_preview", "")
+    else:
+        evidence["diagnostic"] = worker.get("result_preview", "")[:500]
+    return evidence
+
+
+def _verify_evidence(task: dict, current: dict) -> Optional[dict]:
+    verify = _latest(task, "verify")
+    if not verify:
+        return None
+    evidence = _diagnostics(verify)
+    evidence.update(workspace.evidence_summary(task, current)["verify"] or {})
+    fields = ("cmd", "outcome", "exit_code", "timed_out", "interrupted", "duration_sec",
+              "output_complete", "truncated")
+    commands = []
+    for item in verify["commands"]:
+        command = {key: item[key] for key in fields}
+        if command["outcome"] != "PASS":
+            command["stdout"] = item["output_preview"][-500:]
+            command["stderr"] = item["stderr_preview"][-500:]
+        commands.append(command)
+    evidence["commands"] = commands
+    return evidence
+
+
+def _verify_command(command: str, run: process.ProcessResult) -> dict:
+    if run.interrupted or run.timed_out:
+        outcome = "ERROR"
+    else:
+        outcome = "FAIL" if run.exit_code else "PASS"
+    stdout = process.read_tail_preview(run.stdout_path, PREVIEW_BYTES)
+    stderr = process.read_tail_preview(run.stderr_path, PREVIEW_BYTES)
+    return {
+        "cmd": state.redact_secrets(command), "exit_code": run.exit_code, "outcome": outcome,
+        "timed_out": run.timed_out, "interrupted": run.interrupted, "duration_sec": run.duration_sec,
+        "stdout_path": str(run.stdout_path), "stderr_path": str(run.stderr_path),
+        "stdout_size": run.stdout_size, "stderr_size": run.stderr_size,
+        "output_complete": run.output_complete,
+        "output_preview": stdout or stderr, "stderr_preview": stderr,
+        "truncated": not run.output_complete or max(run.stdout_size, run.stderr_size) > PREVIEW_BYTES,
+    }
+
+
+class RoundRunner:
+    def __init__(self, task: dict, cwd: Path, args: argparse.Namespace):
+        self.task = task
+        self.cwd = cwd
+        self.args = args
+        self.role = args.command
+        self.directory = state.task_dir_for(task["task_id"])
+        self.number = len(task["rounds"]) + 1
+        self.prefix = self.directory / f"{self.role}-r{self.number}"
+        self.worker = _latest(task, *WORKER_ROLES)
+        self.agent = self._agent()
+        self.policy = _policy(args, self.agent, cwd, self.worker)
+        self.record = self._record()
+        self.warnings = self.record["warnings"]
+        self.artifacts = self.record["artifacts"]
+        self.session = None
+        self.review = None
+        self.instructions = ""
+
+    def _agent(self) -> Optional[str]:
+        if self.role == "verify":
+            return None
+        if self.args.agent:
+            return self.args.agent
+        if self.role == "review":
+            return self.task["default_reviewer"]
+        if self.role == "rework" and self.worker:
+            return self.worker["agent"]
+        return self.task["default_worker"]
+
+    def _record(self) -> dict:
+        return {
+            "task_id": self.task["task_id"], "cwd": str(self.cwd),
+            "round": self.number, "role": self.role, "agent": self.agent,
+            "status": "running", "outcome": None, "started_at": None, "finished_at": None,
+            "duration_sec": None, "exit_code": None, "error_kind": None, "policy": self.policy,
+            "session_id": None, "resumed_from_round": None, "models_used": [], "cost_usd": None,
+            "usage": None, "permission_denials": [], "schema_valid": None, "head": None,
+            "observation": {
+                "pre_snapshot": None, "post_snapshot": None, "coverage": "unknown",
+                "audit_complete": False, "touched_files": None, "out_of_scope_files": [],
+                "unexpected_edits": [],
+            },
+            "commands": [], "artifacts": {}, "warnings": [],
+        }
+
+    def preflight(self) -> None:
+        if any(entry["status"] == "running" for entry in self.task["rounds"]):
+            raise SystemExit("Task has an unfinished running round; inspect the audit before continuing.")
+        tree = self.task.get("worktree") or {}
+        if tree.get("applied") or tree.get("cleaned"):
+            raise SystemExit("Task worktree has already been applied or cleaned; start a new task.")
+        args = self.args
+        if self.role == "verify":
+            if not args.cmd or not all(command.strip() for command in args.cmd):
+                raise SystemExit("Each --cmd must be non-empty.")
+            return
+        self.spec = (self.directory / "spec.md").read_text(encoding="utf-8")
+        if self.role == "review":
+            self.schema = state.REVIEW_SCHEMA_PATH.read_text(encoding="utf-8")
+            if args.resume:
+                self._resume(_latest(self.task, "review"))
+        elif self.role == "rework":
+            self.instructions = state.read_text_arg(args.feedback, args.feedback_file, "feedback")
+            if not args.fresh:
+                self._resume(self.worker)
+            source = self.record["resumed_from_round"]
+            origin = f"R{source}" if source else "fresh"
+            print(f"[dispatch] rework source={origin} agent={self.agent}; "
+                  "use --fresh to reset or --agent to switch", file=sys.stderr)
+        elif args.extra is not None or args.extra_file is not None:
+            self.instructions = state.read_text_arg(args.extra, args.extra_file, "extra")
+
+    def _resume(self, previous: Optional[dict]) -> None:
+        reason = _resume_reason(previous, self.record)
+        if reason:
+            self.warnings.append(f"{self.role}_resume_fallback: {reason}; starting fresh")
+        else:
+            self.session = previous["session_id"]
+            self.record["resumed_from_round"] = previous["round"]
+
+    def _snapshot(self, stage: str) -> dict:
+        snapshot = workspace.observe_workspace(self.cwd)
+        path = Path(f"{self.prefix}-{stage}.json")
+        state.write_private_text(path, json.dumps(snapshot, ensure_ascii=False) + "\n")
+        self.record["observation"][stage + "_snapshot"] = str(path)
+        self.record["head"] = snapshot["head"]
+        if not snapshot["is_git"]:
+            files = json.dumps(snapshot["files"], sort_keys=True).encode()
+            self.record["head"] = hashlib.sha256(files).hexdigest()
+        return snapshot
+
+    def run(self) -> dict:
+        self.before = self._snapshot("pre")
+        self.record["started_at"] = state.utc_now()
+        self.task["rounds"].append(self.record)
+        state.save_state(self.task)
+        started = time.monotonic()
+        try:
+            if self.role == "verify":
+                self._verify()
+            else:
+                self._execute_agent()
+        except KeyboardInterrupt:
+            self._failure("interrupted", "interrupted")
+            self.record["exit_code"] = 130
+        except (Exception, SystemExit) as exc:
+            if self.record["status"] in ("running", "completed"):
+                self._failure("execution")
+            self.warnings.append(state.redact_secrets(str(exc))[:1000])
+        finally:
+            try:
+                self._observe_changes()
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                self.warnings.append("post_snapshot_failed: " + state.redact_secrets(str(exc))[:1000])
+                if self.record["status"] in ("running", "completed"):
+                    self._failure("audit")
+            self.record.update(finished_at=state.utc_now(), duration_sec=round(time.monotonic() - started, 2))
+            state.save_state(self.task)
+        output = dict(self.record)
+        if self.role == "review":
+            output["review"] = self.review if self.record["status"] == "completed" else None
+        return output
+
+    def _failure(self, kind: str, status: str = "failed") -> None:
+        self.record.update(status=status, outcome="ERROR", error_kind=kind)
+
+    def _observe_changes(self) -> None:
+        after = self._snapshot("post")
+        delta = workspace.compare_snapshots(self.before, after, self.task["scope"])
+        touched = delta["changed_files"]
+        outside = delta["out_of_scope_files"]
+        unexpected = touched if self.policy["readonly"] else []
+        self.warnings.extend(delta["warnings"])
+        if delta["head_changed"]:
+            self.warnings.append("git HEAD changed during round")
+        if outside:
+            self.warnings.append("out_of_scope_files: " + ", ".join(outside))
+        if unexpected:
+            self.warnings.append("unexpected_edits: " + ", ".join(unexpected))
+        self.record["observation"].update(
+            coverage=delta["coverage"], hash_skipped=delta["hash_skipped"],
+            audit_complete=(delta["coverage"] == "full" and not delta["hash_skipped"]
+                            and self.record["status"] != "interrupted"), touched_files=touched,
+            out_of_scope_files=outside, unexpected_edits=unexpected,
+        )
+
+    def _verify(self) -> None:
+        commands = self.record["commands"]
+        self.record["output_complete"] = True
+        env = state.make_child_env("verifier", self.task["task_id"])
+        for index, command in enumerate(self.args.cmd, 1):
+            run = process.run_subprocess_managed(
+                ["/bin/sh", "-c", command], input_text=None, cwd=self.cwd, env=env,
+                timeout=self.args.timeout, stdout_path=Path(f"{self.prefix}-c{index}.stdout"),
+                stderr_path=Path(f"{self.prefix}-c{index}.stderr"),
+                progress_label=f"verify R{self.number} [{index}/{len(self.args.cmd)}]",
+            )
+            commands.append(_verify_command(command, run))
+            if not run.output_complete:
+                self.record["output_complete"] = False
+                self.warnings.append(f"verify command {index}: output incomplete; logs may be truncated")
+            if run.interrupted:
+                self._failure("interrupted", "interrupted")
+                self.record["exit_code"] = run.exit_code or 130
+                return
+            if run.timed_out:
+                self._failure("timeout", "timeout")
+                self.record["exit_code"] = run.exit_code or 124
+        if self.record["status"] == "running":
+            code = next((item["exit_code"] for item in commands if item["exit_code"]), 0)
+            self.record.update(status="completed", exit_code=code, outcome="FAIL" if code else "PASS")
+
+    def _prompt(self) -> str:
+        current = self.before
+        common = dict(spec=self.spec, kind=self.task["kind"], scope=self.task["scope"], prefix=current["cwd_prefix"])
+        if self.role in WORKER_ROLES:
+            return prompts.build_worker_prompt(
+                **common, dirty=sorted(current["files"]) if current["is_git"] else [],
+                instructions=self.instructions, rework=self.role == "rework",
+            )
+        baseline = self.task["baseline"]
+        changes = workspace.compare_snapshots(baseline, current, self.task["scope"])
+        diff = workspace.render_diff(baseline, current, changes, self.directory)
+        verify = _verify_evidence(self.task, current)
+        if verify and verify.get("freshness") != "fresh":
+            self.warnings.append(f"verify R{verify['round']} freshness: {verify.get('freshness', 'unknown')}")
+        context = prompts.ReviewContext(
+            **common, focus=self.args.focus, schema=self.schema, is_git=current["is_git"],
+            changes=changes, diff=diff, worker=_worker_evidence(self.task), verify=verify,
+            resumed_from_round=self.record["resumed_from_round"],
+        )
+        return prompts.build_review_prompt(context)
+
+    def _invoke(self, prompt: str) -> dict:
+        schema = state.REVIEW_SCHEMA_PATH if self.role == "review" else None
+        common = dict(
+            prompt=prompt, cwd=self.cwd, task_id=self.task["task_id"],
+            role="reviewer" if schema else "worker", resume_session=self.session,
+            model=self.args.model, effort=self.args.effort, timeout=self.args.timeout,
+            stdout_path=Path(self.artifacts["stdout"]), stderr_path=Path(self.artifacts["stderr"]),
+            progress_label=f"{self.role} R{self.number} ({self.agent})",
+        )
+        if self.agent == "codex":
+            self.artifacts["last_message"] = f"{self.prefix}-last.md"
+            return agents.invoke_codex(
+                **common, out_last_msg=Path(self.artifacts["last_message"]), sandbox=self.policy["sandbox"],
+                output_schema_path=schema, in_git=self.before["is_git"],
+            )
+        if self.agent == "claude":
+            return agents.invoke_claude(**common, permission_mode=self.policy["permission_mode"], json_schema_path=schema)
+        return agents.invoke_agy(**common, mode=self.policy["permission_mode"], sandbox=self.policy["sandbox"],
+                                 json_schema_path=schema)
+
+    def _execute_agent(self) -> None:
+        prompt = self._prompt()
+        self.artifacts.update(prompt=f"{self.prefix}-prompt.md", stdout=f"{self.prefix}.stdout",
+                              stderr=f"{self.prefix}.stderr", output=f"{self.prefix}.md")
+        state.write_private_text(Path(self.artifacts["prompt"]), prompt)
+        result = self._invoke(prompt)
+        for key in ("exit_code", "session_id", "models_used", "cost_usd", "usage", "permission_denials",
+                    "output_complete"):
+            self.record[key] = result[key]
+        self.warnings.extend(state.redact_secrets(message)[:500] for message in result["warnings"] + result["errors"])
+        if result["permission_denials"]:
+            self.warnings.append(f"permission_denials: {len(result['permission_denials'])}")
+        text = result["result_text"]
+        if not text and result["structured_output"] is not None:
+            text = json.dumps(result["structured_output"], ensure_ascii=False)
+        state.write_private_text(Path(self.artifacts["output"]), text)
+        self.record["result_preview"] = state.redact_secrets(text)[:2000]
+        if result["interrupted"]:
+            self._failure("interrupted", "interrupted")
+        elif result["timed_out"]:
+            self._failure("timeout", "timeout")
+        elif result["exit_code"]:
+            self._failure("process")
+        elif result["is_error"] or not result["output_complete"]:
+            self._failure("protocol")
+        else:
+            self.record["status"] = "completed"
+        if self.role == "review":
+            self._parse_review(result)
+        stderr = Path(self.artifacts["stderr"])
+        if self.record["status"] != "completed" and stderr.is_file():
+            self.record["stderr_preview"] = process.read_tail_preview(stderr, 1000)
+
+    def _parse_review(self, result: dict) -> None:
+        payload = result["structured_output"]
+        if payload is None:
+            payload = parsing.parse_json_robust(result["result_text"], required_keys=(
+                "verdict", "summary", "dod_checks", "findings", "verification",
+            ))
+        payload = parsing.normalize_review_payload(payload)
+        valid, errors = parsing.validate_review_payload(payload)
+        self.record["schema_valid"] = valid
+        if not valid:
+            self.warnings.extend("schema_validation_failed: " + state.redact_secrets(error)[:500] for error in errors)
+            if self.record["status"] == "completed":
+                self._failure("schema")
+        elif self.record["status"] == "completed":
+            self.review = payload
+            self.record.update(outcome=payload["verdict"], summary=state.redact_secrets(payload["summary"])[:2000])
+            self.warnings.extend(parsing.check_review_consistency(payload))
+            self.artifacts["review"] = f"{self.prefix}.json"
+            state.write_private_text(Path(self.artifacts["review"]), json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def cmd_round(args: argparse.Namespace) -> None:
+    state.check_recursion_guard(args.allow_nested)
+    state.validate_timeout(args.timeout)
+    task = state.load_state(args.task_id)
+    cwd = state.ensure_cwd_exists(task)
+    runner = RoundRunner(task, cwd, args)
+    runner.preflight()
+    with state.task_lock(args.task_id):
+        if state.load_state(args.task_id) != task:
+            raise SystemExit("Task changed during preflight; retry with the current state.")
+        state.ensure_cwd_exists(task)
+        with state._workspace_write_guards(task, cwd):
+            output = runner.run()
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    if output["status"] != "completed" or output["outcome"] == "FAIL":
+        fallback = 2 if output["error_kind"] == "schema" else 1
+        raise SystemExit(state.normalize_exit_code(output["exit_code"] or fallback))

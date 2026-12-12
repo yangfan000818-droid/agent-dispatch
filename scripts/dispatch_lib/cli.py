@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import argparse
+import os
+
+from . import state
+from .lifecycle import (
+    cmd_apply,
+    cmd_cleanup,
+    cmd_diff,
+    cmd_doctor,
+    cmd_init,
+    cmd_list,
+    cmd_prune,
+    cmd_report,
+    cmd_status,
+)
+from .rounds import cmd_round
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Multi-agent task dispatcher")
+    p.add_argument("--allow-nested", action="store_true", help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp_doc = sub.add_parser("doctor", help="Check available agent CLIs and configured models")
+    sp_doc.add_argument("--cwd", help="Project directory for Claude permission detection")
+    sp_doc.set_defaults(func=cmd_doctor)
+
+    sp_init = sub.add_parser("init", help="Initialize a task and snapshot working-tree baseline")
+    sp_init.add_argument("--cwd", default=os.getcwd(), help="Target project working directory")
+    sp_init.add_argument("--title", required=True, help="Short task title")
+    init_spec_grp = sp_init.add_mutually_exclusive_group()
+    init_spec_grp.add_argument("--spec", help="Task spec text")
+    init_spec_grp.add_argument("--spec-file", help="Path to task spec markdown file, or '-' for stdin")
+    sp_init.add_argument("--scope", default=None, help="Comma-separated allowed file/dir globs or prefixes")
+    sp_init.add_argument(
+        "--kind",
+        default="general",
+        choices=list(state.TASK_KINDS),
+        help="Task kind for tailored worker/reviewer rubrics (default: general)",
+    )
+    sp_init.add_argument("--task-id", help="Optional custom task ID")
+    sp_init.add_argument("--worker", default="claude", choices=["claude", "codex", "agy"])
+    sp_init.add_argument("--reviewer", default="codex", choices=["codex", "claude", "agy"])
+    sp_init.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Run this task in a detached Git worktree (default: off, in-place)",
+    )
+    sp_init.add_argument("--base-ref", default="HEAD", help="Starting ref for the detached worktree (default: HEAD)")
+    sp_init.set_defaults(func=cmd_init)
+
+    sp_work = sub.add_parser("work", help="Dispatch implementation to worker agent (default: claude)")
+    sp_work.add_argument("task_id")
+    sp_work.add_argument("--agent", choices=["claude", "codex", "agy"], help="Override worker agent")
+    sp_work.add_argument("--model", help="Optional model override (default: inherit magpie config)")
+    effort_help = "Optional reasoning effort override (low|medium|high|xhigh|max; agy also supports none)"
+    sp_work.add_argument("--effort", help=effort_help)
+    sp_work.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
+    work_extra_grp = sp_work.add_mutually_exclusive_group()
+    work_extra_grp.add_argument("--extra", help="Additional inline context")
+    work_extra_grp.add_argument("--extra-file", help="Additional context file (or '-')")
+    sp_work.add_argument("--timeout", type=int, default=900, help="Timeout in seconds (default: 900)")
+    sp_work.set_defaults(func=cmd_round)
+
+    sp_rework = sub.add_parser("rework", help="Send curated review feedback to worker (resumes session)")
+    sp_rework.add_argument("task_id")
+    rework_fb_grp = sp_rework.add_mutually_exclusive_group()
+    rework_fb_grp.add_argument("--feedback", help="Inline fix instructions")
+    rework_fb_grp.add_argument("--feedback-file", help="File with fix instructions (or '-')")
+    sp_rework.add_argument("--agent", choices=["claude", "codex", "agy"], help="Switch worker agent")
+    sp_rework.add_argument("--model", help="Optional model override")
+    sp_rework.add_argument("--effort", help=effort_help)
+    sp_rework.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
+    sp_rework.add_argument("--fresh", action="store_true", help="Do not resume previous session")
+    sp_rework.add_argument("--timeout", type=int, default=900, help="Timeout in seconds (default: 900)")
+    sp_rework.set_defaults(func=cmd_round)
+
+
+    sp_verify = sub.add_parser(
+        "verify",
+        help="Directly execute verification commands in the task workspace and record ground-truth exit codes",
+    )
+    sp_verify.add_argument("task_id")
+    sp_verify.add_argument("--cmd", action="append", required=True, help="Shell verification command to execute (repeatable)")
+    sp_verify.add_argument(
+        "--readonly",
+        action="store_true",
+        help="Flag any workspace file changes during verification as unexpected_edits",
+    )
+    sp_verify.add_argument("--timeout", type=int, default=300, help="Per-command timeout in seconds (default: 300)")
+    sp_verify.set_defaults(func=cmd_round)
+
+    sp_rev = sub.add_parser("review", help="Dispatch read-only review (default: codex)")
+    sp_rev.add_argument("task_id")
+    sp_rev.add_argument("--agent", choices=["codex", "claude", "agy"], help="Override reviewer agent")
+    sp_rev.add_argument("--model", help="Optional model override (default: inherit magpie config)")
+    sp_rev.add_argument("--effort", help=effort_help)
+    sp_rev.add_argument("--resume", action="store_true", help="Resume the latest successful review session (faster re-review)")
+    sp_rev.add_argument("--focus", default="", help="Extra review focus points from main agent")
+    sp_rev.add_argument("--timeout", type=int, default=600, help="Timeout in seconds (default: 600)")
+    sp_rev.set_defaults(func=cmd_round)
+
+    sp_diff = sub.add_parser("diff", help="Show scoped diff of files changed in this task")
+    sp_diff.add_argument("task_id")
+    sp_diff.add_argument("--stat", action="store_true", help="Output JSON change summary instead of diff")
+    sp_diff.set_defaults(func=cmd_diff)
+
+    sp_status = sub.add_parser("status", help="Show task status JSON")
+    sp_status.add_argument("task_id")
+    sp_status.set_defaults(func=cmd_status)
+
+    sp_report = sub.add_parser("report", help="Render final Markdown report for orchestrator review")
+    sp_report.add_argument("task_id")
+    sp_report.set_defaults(func=cmd_report)
+
+    for query in (sp_status, sp_report):
+        query.add_argument("--refresh", action="store_true", help="Scan workspace changes and check evidence freshness")
+
+    sp_apply = sub.add_parser(
+        "apply",
+        help="Apply changes from a --worktree task back to the source repo as an atomic patch",
+    )
+    sp_apply.add_argument("task_id")
+    sp_apply.add_argument("--dry-run", action="store_true", help="Only verify patch applies cleanly")
+    sp_apply.add_argument(
+        "--allow-out-of-scope",
+        action="store_true",
+        help="Allow out-of-scope paths only; all other checks still apply",
+    )
+    sp_apply.set_defaults(func=cmd_apply)
+
+    sp_clean = sub.add_parser("cleanup", help="Remove a task's detached worktree")
+    sp_clean.add_argument("task_id")
+    sp_clean.add_argument("--force", action="store_true", help="Force removal even with uncommitted edits")
+    sp_clean.add_argument("--purge", action="store_true", help="Also delete task metadata under ~/.cache/agent-dispatch/<task-id> (or $AGENT_DISPATCH_HOME)")
+    sp_clean.set_defaults(func=cmd_cleanup)
+
+    sp_prune = sub.add_parser("prune", help="Prune old cached task directories under state root")
+    sp_prune.add_argument("--older-than-days", type=int, default=7, help="Only prune tasks older than N days (default: 7)")
+    sp_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting")
+    sp_prune.set_defaults(func=cmd_prune)
+
+    sp_list = sub.add_parser("list", help="List tasks stored under ~/.cache/agent-dispatch (or $AGENT_DISPATCH_HOME)")
+    sp_list.add_argument(
+        "--active-worktrees",
+        action="store_true",
+        help="Only list tasks that still have an uncleaned worktree",
+    )
+    sp_list.set_defaults(func=cmd_list)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)

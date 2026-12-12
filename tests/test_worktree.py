@@ -1,0 +1,596 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+import shutil
+import io
+import json
+from pathlib import Path
+import subprocess
+import time
+from unittest import mock
+
+from support import DispatchTestBase, _git, _init_git_repo
+from dispatch_lib import lifecycle, state as store, workspace as git, worktree
+
+
+class TestWorktreeLifecycleRegressions(DispatchTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = self.tmp_path / "repo"
+        self.repo.mkdir()
+        self.base = _init_git_repo(self.repo)
+
+    def _prune(self, expect_failure=False):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            args = argparse.Namespace(
+                allow_nested=True, older_than_days=0, dry_run=False,
+            )
+            if expect_failure:
+                with self.assertRaises(SystemExit) as raised:
+                    lifecycle.cmd_prune(args)
+                self.assertEqual(raised.exception.code, 1)
+            else:
+                lifecycle.cmd_prune(args)
+        return json.loads(output.getvalue())
+
+    def test_idempotent_cleanup_and_prune_leave_refs_untouched(self):
+        refs = _git(self.repo, "show-ref").stdout
+        self._run_init(self.repo, worktree=True)
+        state = store.load_state("t1")
+        self.assertTrue(worktree.remove_worktree_resources(state)["worktree_removed"])
+        self.assertTrue(store.load_state("t1")["worktree"]["cleaned"])
+        with mock.patch.object(git, "run_git") as run:
+            self.assertTrue(worktree.remove_worktree_resources(state, force=True)["already_cleaned"])
+            self.assertEqual(self._prune()["pruned_count"], 1)
+            run.assert_not_called()
+        self.assertEqual(_git(self.repo, "show-ref").stdout, refs)
+
+    def test_cleanup_protects_dirty_and_undelivered_detached_work(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        state = store.load_state("t1")
+        (root / "README.md").write_text("local changes")
+        self.assertIn("dirty", worktree.remove_worktree_resources(state)["error"])
+        _git(root, "commit", "-am", "pending changes")
+        self.assertIn("undelivered", worktree.remove_worktree_resources(state)["error"])
+        self.assertFalse(store.load_state("t1")["worktree"]["cleaned"])
+        self.assertEqual((root / "README.md").read_text(), "local changes")
+        self.assertTrue(worktree.remove_worktree_resources(state, force=True)["worktree_removed"])
+        self.assertFalse(root.exists())
+
+    def test_cleanup_protects_uncertain_and_mismatched_delivery(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        state = store.load_state("t1")
+        tree = state["worktree"]
+        for phase in ("applying", "uncertain"):
+            tree["apply_state"] = phase
+            self.assertIn("error", worktree.remove_worktree_resources(state))
+        tree.update(apply_state="applied", applied=True, applied_worktree_head=self.base,
+                    applied_tree_fingerprint="0" * 40)
+        self.assertIn("error", worktree.remove_worktree_resources(state))
+        tree["applied_tree_fingerprint"] = _git(root, "rev-parse", "HEAD^{tree}").stdout.strip()
+        self.assertTrue(worktree.remove_worktree_resources(state)["worktree_removed"])
+        root.mkdir()
+        self.assertIn("error", worktree.remove_worktree_resources(state, force=True))
+        self.assertTrue(root.exists())
+
+    def test_existing_task_is_never_replaced(self):
+        self._run_init(self.repo, worktree=True)
+        task = store.task_dir_for("t1")
+        state = task / "state.json"
+        for data in (state.read_bytes(), b"{", None):
+            if data is None:
+                state.unlink()
+            else:
+                state.write_bytes(data)
+            with self.assertRaisesRegex(SystemExit, "--task-id"):
+                self._run_init(self.repo)
+            self.assertEqual(state.read_bytes() if state.exists() else None, data)
+            self.assertTrue((task / "worktree" / ".git").exists())
+
+    def test_cleanup_rejects_unverified_and_redirected_worktrees(self):
+        self._run_init(self.repo)
+        state = store.load_state("t1")
+        expected = store.task_dir_for("t1") / "worktree"
+        target = self.tmp_path / "foreign"
+        target.mkdir()
+        expected.symlink_to(target)
+        for path in (target, expected):
+            state["worktree"] = {"path": str(path), "repo_root": str(self.tmp_path / "missing")}
+            result = worktree.remove_worktree_resources(state, force=True, persist=False)
+            self.assertIn("error", result)
+            self.assertTrue(target.exists())
+        expected.unlink()
+        expected.mkdir()
+        state["worktree"]["repo_root"] = str(self.repo)
+        result = worktree.remove_worktree_resources(state, force=True, persist=False)
+        self.assertIn("git worktree remove failed", result["error"])
+        self.assertTrue(expected.exists())
+
+    def test_git_refusal_preserves_worktree_and_task_on_rollback_and_purge(self):
+        real_git = git.run_git
+
+        def refuse_remove(repo, args, **kwargs):
+            if args[:2] == ["worktree", "remove"]:
+                return subprocess.CompletedProcess(args, 1, "", "locked worktree")
+            return real_git(repo, args, **kwargs)
+
+        self._run_init(self.repo, worktree=True)
+        with mock.patch.object(git, "run_git", side_effect=refuse_remove), mock.patch.object(shutil, "rmtree") as purge:
+            with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
+                lifecycle.cmd_cleanup(argparse.Namespace(task_id="t1", purge=True, force=True, allow_nested=True))
+            self.assertIn("locked worktree", json.loads(output.getvalue())["error"])
+            with mock.patch.object(git, "observe_workspace", side_effect=OSError("snapshot failed")), \
+                    redirect_stderr(io.StringIO()) as err, self.assertRaisesRegex(OSError, "snapshot failed"):
+                self._run_init(self.repo, task_id="rollback", worktree=True)
+            self.assertIn("locked worktree", err.getvalue())
+            purge.assert_not_called()
+        self.assertEqual(self._prune()["pruned_count"], 0)
+        for task_id in ("t1", "rollback"):
+            self.assertTrue((store.task_dir_for(task_id) / "worktree" / ".git").is_file())
+
+    def _apply(self, override=False, dry=True, failure=False):
+        output = io.StringIO()
+        args = argparse.Namespace(task_id="t1", allow_nested=True, dry_run=dry,
+                                  allow_out_of_scope=override)
+        with redirect_stdout(output):
+            if failure:
+                with self.assertRaises(SystemExit) as raised:
+                    lifecycle.cmd_apply(args)
+                self.assertEqual(raised.exception.code, 1)
+            else:
+                lifecycle.cmd_apply(args)
+        return json.loads(output.getvalue())
+
+    def test_stdin_binary_delivery_and_clean_committed_cleanup(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        data = bytes(range(256))
+        (root / "binary").write_bytes(data)
+        _git(root, "add", "binary")
+        _git(root, "commit", "-m", "binary")
+        run = git.run_git
+        inputs = []
+
+        def inspect(repo, args, **kwargs):
+            if args[0] == "apply":
+                self.assertEqual(args[-1], "-")
+                inputs.append(kwargs["input_bytes"])
+                self.assertFalse((root.parent / "worktree.patch").exists())
+                if args == ["apply", "-"]:
+                    tree = store.load_state("t1")["worktree"]
+                    self.assertEqual(tree["apply_state"], "applying")
+                    self.assertEqual(tree["apply_paths"], ["binary"])
+                    self.assertEqual(tree["apply_repo_root"], str(self.repo.resolve()))
+                    self.assertEqual(tree["apply_patch_sha256"], hashlib.sha256(inputs[0]).hexdigest())
+            return run(repo, args, **kwargs)
+
+        with mock.patch.object(git, "run_git", side_effect=inspect):
+            self.assertTrue(self._apply(dry=False)["applied"])
+        self.assertEqual(len(inputs), 3)
+        self.assertTrue(all(item is inputs[0] for item in inputs))
+        self.assertEqual((self.repo / "binary").read_bytes(), data)
+        task = store.load_state("t1")
+        tree = task["worktree"]
+        self.assertEqual(tree["apply_state"], "applied")
+        self.assertEqual(tree["applied_patch_sha256"], tree["apply_patch_sha256"])
+        self.assertFalse((root.parent / "worktree.patch").exists())
+        (root / "later").touch()
+        self.assertIn("error", worktree.remove_worktree_resources(task))
+        (root / "later").unlink()
+        self.assertTrue(worktree.remove_worktree_resources(task)["worktree_removed"])
+
+    def test_apply_failure_and_interruption_block_replay(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        (root / "new").write_text("new")
+        run = git.run_git
+
+        def fail(repo, args, **kwargs):
+            if args == ["apply", "-"]:
+                if interrupt:
+                    raise KeyboardInterrupt
+                return subprocess.CompletedProcess(args, 1, "", "failed")
+            return run(repo, args, **kwargs)
+
+        initial = store.load_state("t1")
+        for interrupt, phase in ((True, "applying"), (False, "uncertain")):
+            store.save_state(initial)
+            with mock.patch.object(git, "run_git", side_effect=fail):
+                if interrupt:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._apply(dry=False)
+                else:
+                    self.assertEqual(self._apply(dry=False, failure=True)["reason"], "patch_apply_failed")
+            self.assertEqual(store.load_state("t1")["worktree"]["apply_state"], phase)
+            self.assertEqual(self._apply(override=True, failure=True)["reason"], "apply_state_blocked")
+            self.assertFalse((root.parent / "worktree.patch").exists())
+
+    def test_overlap_vs_committed_conflict(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        (root / "README.md").write_text("incoming")
+        (self.repo / "README.md").write_text("target")
+        for reason in ("dirty_overlap", "patch_check_failed"):
+            self.assertEqual(self._apply(override=True, dry=False, failure=True)["reason"], reason)
+            self.assertFalse((root.parent / "worktree.patch").exists())
+            self.assertEqual(store.load_state("t1")["worktree"]["apply_state"], "pending")
+            if reason == "dirty_overlap":
+                _git(self.repo, "commit", "-am", "conflict")
+
+    def test_running_interrupted_scope_and_advisory_outcomes(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        (root / "README.md").write_text("incoming")
+        task = store.load_state("t1")
+        audit = dict(audit_complete=True, touched_files=[])
+        worker = dict(round=1, role="work", outcome=None, observation=dict(audit, out_of_scope_files=["README.md"]))
+        task["rounds"] = [worker]
+        for status, reason in (("running", "running_round_active"), ("interrupted", "audit_incomplete")):
+            worker["status"] = status
+            store.save_state(task)
+            self.assertEqual(self._apply(override=True, failure=True)["reason"], reason)
+        worker["status"] = "completed"
+        task["rounds"].extend([
+            dict(round=2, role="verify", status="completed", outcome="FAIL", observation=audit),
+            dict(round=3, role="review", status="completed", outcome="REQUEST_CHANGES", observation=audit),
+        ])
+        store.save_state(task)
+        self.assertEqual(self._apply(failure=True)["reason"], "worker_out_of_scope_files")
+        result = self._apply(override=True, dry=False)
+        self.assertTrue(result["applied"])
+        for warning in ("worker_out_of_scope_files: README.md", "verify: FAIL", "review: REQUEST_CHANGES"):
+            self.assertIn(warning, result["warnings"])
+
+    def test_sensitive_preflight_before_object_write_and_second_check(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        (root / ".env").write_text("private content for preflight")
+        blob = _git(root, "hash-object", ".env").stdout.strip()
+        for committed in (False, True):
+            if committed:
+                _git(root, "add", ".env")
+                _git(root, "commit", "-m", "fixture")
+            with mock.patch.object(shutil, "copyfile", side_effect=AssertionError):
+                self.assertEqual(self._apply(override=True, failure=True)["reason"], "sensitive_files_in_patch")
+            if not committed:
+                self.assertNotEqual(git.run_git(self.repo, ["cat-file", "-e", blob]).returncode, 0)
+        run = git.run_git
+
+        def hide_committed(repo, args, **kwargs):
+            if "--name-only" in args and "--cached" not in args:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return run(repo, args, **kwargs)
+
+        with mock.patch.object(git, "run_git", side_effect=hide_committed), \
+                mock.patch.object(worktree, "_read_patch", side_effect=AssertionError):
+            self.assertEqual(self._apply(override=True, failure=True)["reason"], "sensitive_files_in_patch")
+
+    def test_oversize_stream_stops_at_limit_plus_one(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        self.assertEqual(worktree.MAX_PATCH_BYTES, 10 * 1024 * 1024)
+        (root / "large").write_bytes(b"a" * (worktree.MAX_PATCH_BYTES + 1024 * 1024))
+        read = worktree.os.read
+        total = 0
+
+        def count_bytes(fd, size):
+            nonlocal total
+            block = read(fd, size)
+            total += len(block)
+            return block
+
+        with mock.patch.object(worktree.os, "read", side_effect=count_bytes):
+            self.assertEqual(self._apply(override=True, failure=True)["reason"], "patch_too_large")
+        self.assertGreaterEqual(total, worktree.MAX_PATCH_BYTES + 1)
+        self.assertLess(total, worktree.MAX_PATCH_BYTES + 65536)
+        self.assertFalse((root.parent / "worktree.patch").exists())
+        self.assertFalse((self.repo / "large").exists())
+
+    def test_actual_patch_paths_config_isolation_and_sensitive_cleanup(self):
+        info = self._run_init(self.repo, worktree=True)
+        workspace = Path(info["cwd"])
+        patch = Path(info["task_dir"]) / "worktree.patch"
+        for key, value in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("color.diff", "always")):
+            _git(workspace, "config", key, value)
+        stale = lifecycle._observe(store.load_state("t1"))
+        (workspace / "README.md").write_text("edited")
+        with mock.patch.object(lifecycle, "_observe", return_value=stale):
+            self.assertEqual(self._apply(failure=True)["unreported_patch_paths"], ["README.md"])
+        self.assertTrue(self._apply()["check_passed"])
+        built = worktree.build_worktree_patch(workspace, self.base, Path(info["task_dir"]))
+        self.assertIn(b"diff --git a/README.md b/README.md", built.data)
+        self.assertFalse(patch.exists())
+        (workspace / ".env").write_text("private")
+        self.assertEqual(self._apply(failure=True)["reason"], "sensitive_files_in_patch")
+        self.assertFalse(patch.exists())
+        self.assertEqual(self._apply(override=True, failure=True)["reason"], "sensitive_files_in_patch")
+        self.assertEqual(self._apply(override=True, dry=False, failure=True)["reason"], "sensitive_files_in_patch")
+        self.assertFalse((self.repo / ".env").exists())
+        self.assertFalse(patch.exists())
+
+    def test_apply_incomplete_audit_and_readonly_edits_survive_later_work(self):
+        info = self._run_init(self.repo, worktree=True)
+        (Path(info["cwd"]) / "README.md").write_text("worker rewrite")
+        state = store.load_state("t1")
+        observation = dict(audit_complete=True, touched_files=["README.md"], out_of_scope_files=[],
+                           unexpected_edits=[], coverage="full", pre_snapshot=None, post_snapshot=None)
+        worker = dict(round=2, role="work", status="completed", outcome=None, observation=observation)
+        for role, key in (("review", "reviewer_unexpected_code_edits"), ("verify", "verify_unexpected_code_edits")):
+            rejected = dict(round=1, role=role, status="failed", outcome="ERROR", policy={"readonly": True},
+                            observation=dict(observation, unexpected_edits=["README.md"]))
+            state["rounds"] = [rejected, worker]
+            store.save_state(state)
+            self.assertEqual(self._apply(failure=True)[key], ["README.md"])
+            self.assertEqual(self._apply(override=True, failure=True)["reason"], "readonly_unexpected_edits")
+            rejected["observation"] = dict(observation, audit_complete=False)
+            store.save_state(state)
+            self.assertEqual(self._apply(failure=True)["reason"], "audit_incomplete")
+            self.assertEqual(self._apply(override=True, failure=True)["reason"], "audit_incomplete")
+        self.assertEqual((self.repo / "README.md").read_text(), "# Repo\n")
+
+    def test_cleanup_and_prune_failures_and_workspace_locks(self):
+        self._run_init(self.repo)
+        with self.assertRaisesRegex(SystemExit, "non-negative"):
+            lifecycle.cmd_prune(argparse.Namespace(older_than_days=-1, allow_nested=True))
+        with mock.patch.object(shutil, "rmtree"):
+            result = self._prune(expect_failure=True)
+            self.assertEqual(result["freed_bytes"], 0)
+            self.assertEqual(result["failed"][0]["task_id"], "t1")
+            with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                lifecycle.cmd_cleanup(argparse.Namespace(task_id="t1", purge=True, force=True, allow_nested=True))
+
+    def test_prune_missing_worktree_preserves_metadata_until_cleanup(self):
+        info = self._run_init(self.repo, worktree=True)
+        workspace = Path(info["cwd"])
+        _git(workspace, "commit", "--allow-empty", "-m", "keep")
+        _git(self.repo, "worktree", "remove", str(workspace))
+        self.assertEqual(self._prune()["skipped_active_worktrees"], ["t1"])
+        self.assertTrue(worktree.remove_worktree_resources(store.load_state("t1"))["worktree_removed"])
+        self.assertEqual(self._prune()["pruned_count"], 1)
+
+    def test_patch_preserves_ignored_tracked_files_and_real_index(self):
+        info = self._run_init(self.repo, worktree=True)
+        workspace = Path(info["cwd"])
+        (workspace / ".gitignore").write_text("*.bin\n")
+        (workspace / "first.bin").write_text("committed\n")
+        _git(workspace, "add", "-f", ".gitignore", "first.bin")
+        _git(workspace, "commit", "-m", "ignored")
+        (workspace / "first.bin").write_text("modified\n")
+        (workspace / "second.bin").write_text("staged\n")
+        _git(workspace, "add", "-f", "second.bin")
+        index = workspace / _git(workspace, "rev-parse", "--git-path", "index").stdout.strip()
+        original = index.read_bytes()
+        patch = worktree.build_worktree_patch(workspace, self.base, Path(info["task_dir"]))
+        self.assertEqual(index.read_bytes(), original)
+        self.assertEqual(set(patch.paths), {"first.bin", "second.bin", ".gitignore"})
+        self.assertIn(b"+modified", patch.data)
+        self.assertIn(b"+staged", patch.data)
+        with mock.patch.object(git, "run_git", return_value=subprocess.CompletedProcess([], 0, "conflict", "")):
+            with self.assertRaisesRegex(SystemExit, "unmerged"):
+                worktree.build_worktree_patch(workspace, self.base, Path(info["task_dir"]))
+
+    def test_empty_patch_never_cleans_changed_workspace(self):
+        info = self._run_init(self.repo, worktree=True)
+        workspace = Path(info["cwd"])
+        (workspace / "README.md").write_text("changed")
+        output = io.StringIO()
+        with mock.patch.object(worktree, "build_worktree_patch", return_value=worktree.Patch(b"", [], "")), \
+                redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            lifecycle.cmd_apply(argparse.Namespace(task_id="t1", allow_nested=True, dry_run=False,
+                                                  allow_out_of_scope=False))
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(json.loads(output.getvalue())["reason"], "patch_empty_despite_changes")
+        self.assertTrue(workspace.is_dir())
+
+    def test_subdirectory_escape_rolls_back_and_runtime_rechecks(self):
+        sub = self.repo / "sub"
+        sub.symlink_to(self.tmp_path, target_is_directory=True)
+        _git(self.repo, "add", "sub")
+        _git(self.repo, "commit", "-m", "link")
+        sub.unlink()
+        sub.mkdir()
+        with self.assertRaisesRegex(SystemExit, "outside worktree"):
+            self._run_init(sub, worktree=True)
+        self.assertFalse(store.task_dir_for("t1").exists())
+        info = self._run_init(self.repo, worktree=True)
+        info["cwd"] = str(Path(info["cwd"]) / "sub")
+        with self.assertRaisesRegex(SystemExit, "escapes"):
+            store.ensure_cwd_exists(info)
+
+    def test_cleanup_preserves_commits_after_apply(self) -> None:
+        info = self._run_init(self.repo, task_id="wt-keep", scope="app/", worktree=True)
+        wt_path = Path(info["cwd"])
+        (wt_path / "app" / "main.py").write_text("print('applied')\n", encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            lifecycle.cmd_apply(argparse.Namespace(
+                allow_nested=True, task_id="wt-keep", dry_run=False,
+                allow_out_of_scope=False,
+            ))
+        self.assertEqual((self.repo / "app" / "main.py").read_text(), "print('applied')\n")
+        (wt_path / "app" / "main.py").write_text("print('new commit')\n", encoding="utf-8")
+        _git(wt_path, "commit", "-am", "unapplied followup")
+        new_head = git.get_git_head(wt_path)
+        clean_err = io.StringIO()
+        with redirect_stdout(clean_err), self.assertRaises(SystemExit) as ctx:
+            lifecycle.cmd_cleanup(argparse.Namespace(allow_nested=True, task_id="wt-keep", force=False, purge=False))
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("error", json.loads(clean_err.getvalue()))
+        self.assertEqual(git.get_git_head(wt_path), new_head)
+        with redirect_stdout(io.StringIO()):
+            lifecycle.cmd_cleanup(argparse.Namespace(allow_nested=True, task_id="wt-keep", force=True, purge=False))
+        self.assertFalse(wt_path.exists())
+
+    def test_patch_and_apply_git_timeouts(self) -> None:
+        info = self._run_init(self.repo, task_id="wt-to", scope="app/", worktree=True)
+        wt_path = Path(info["cwd"])
+        tdir = Path(info["task_dir"])
+        base_commit = info["worktree"]["base_commit"]
+        real_run = subprocess.run
+
+        def timeout_add(cmd, *args, **kwargs):
+            if "add" in cmd:
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 120))
+            return real_run(cmd, *args, **kwargs)
+
+        before = set(tdir.iterdir())
+        with mock.patch.object(worktree.subprocess, "run", side_effect=timeout_add):
+            with self.assertRaisesRegex(SystemExit, "timed out"):
+                worktree.build_worktree_patch(wt_path, base_commit, tdir)
+        self.assertEqual(set(tdir.iterdir()), before)
+
+
+
+class TestWorktreeAndApply(DispatchTestBase):
+    def test_apply_scope_guard_dry_run_preserves_index_and_cleanup(self) -> None:
+        repo = self.tmp_path / "repo_apply"
+        repo.mkdir()
+        _init_git_repo(repo)
+
+        init_info = self._run_init(
+            repo, task_id="wt-apply", scope="app/", worktree=True
+        )
+        wt_path = Path(init_info["cwd"])
+        (wt_path / "app" / "main.py").write_text("print('from wt')\n", encoding="utf-8")
+        (wt_path / "README.md").write_text("# Out of scope\n", encoding="utf-8")
+
+        apply_args = argparse.Namespace(
+            allow_nested=True,
+            task_id="wt-apply",
+            dry_run=True,
+            allow_out_of_scope=False,
+        )
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx:
+            with redirect_stdout(buf):
+                lifecycle.cmd_apply(apply_args)
+        self.assertEqual(ctx.exception.code, 1)
+        err_obj = json.loads(buf.getvalue())
+        self.assertEqual(err_obj["reason"], "out_of_scope_files")
+
+        (wt_path / "README.md").write_text("# Repo\n", encoding="utf-8")
+        (repo / "README.md").write_text("# Repo\nmoved head\n", encoding="utf-8")
+        _git(repo, "commit", "-am", "move head")
+        (repo / "staged_unrelated.txt").write_text("keep staged\n", encoding="utf-8")
+        _git(repo, "add", "staged_unrelated.txt")
+
+        buf = io.StringIO()
+        dry_args = argparse.Namespace(
+            allow_nested=True,
+            task_id="wt-apply",
+            dry_run=True,
+            allow_out_of_scope=False,
+        )
+        with redirect_stdout(buf):
+            lifecycle.cmd_apply(dry_args)
+        dry_obj = json.loads(buf.getvalue())
+        self.assertTrue(dry_obj["check_passed"])
+        self.assertTrue(dry_obj["head_drifted"])
+        self.assertEqual(dry_obj["changed_files"], ["app/main.py"])
+        self.assertIn("main.py", dry_obj["patch_stat"])
+
+        buf = io.StringIO()
+        real_args = argparse.Namespace(
+            allow_nested=True,
+            task_id="wt-apply",
+            dry_run=False,
+            allow_out_of_scope=False,
+        )
+        with redirect_stdout(buf):
+            lifecycle.cmd_apply(real_args)
+        app_obj = json.loads(buf.getvalue())
+        self.assertTrue(app_obj["applied"])
+        self.assertTrue(wt_path.is_dir())
+        with redirect_stdout(io.StringIO()):
+            lifecycle.cmd_cleanup(argparse.Namespace(allow_nested=True, task_id="wt-apply", force=True, purge=False))
+        self.assertEqual((repo / "app" / "main.py").read_text(), "print('from wt')\n")
+
+        staged = _git(repo, "diff", "--cached", "--name-only").stdout.splitlines()
+        self.assertEqual(staged, ["staged_unrelated.txt"])
+
+        buf_st = io.StringIO()
+        with redirect_stdout(buf_st):
+            lifecycle.cmd_status(argparse.Namespace(task_id="wt-apply"))
+        st_obj = json.loads(buf_st.getvalue())
+        self.assertTrue(st_obj["workspace_missing"])
+        self.assertEqual(st_obj["current_changed_files"], ["app/main.py"])
+
+        buf_rp = io.StringIO()
+        with redirect_stdout(buf_rp):
+            lifecycle.cmd_report(argparse.Namespace(task_id="wt-apply"))
+        self.assertIn("`app/main.py`", buf_rp.getvalue())
+
+        with self.assertRaises(SystemExit):
+            lifecycle.cmd_apply(dry_args)
+
+    def test_cleanup_handles_deleted_source_repo_and_prune_lifecycle(self) -> None:
+        repo = self.tmp_path / "repo_gone"
+        repo.mkdir()
+        _init_git_repo(repo)
+        self._run_init(repo, task_id="wt-gone", worktree=True)
+        shutil.rmtree(repo)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit):
+            lifecycle.cmd_cleanup(argparse.Namespace(allow_nested=True, task_id="wt-gone", force=True, purge=True))
+        self.assertTrue((store.task_dir_for("wt-gone") / "worktree").is_dir())
+
+        repo2 = self.tmp_path / "repo_prune"
+        repo2.mkdir()
+        _init_git_repo(repo2)
+        self._run_init(repo2, task_id="recent-task")
+        self._run_init(repo2, task_id="old-task")
+        self._run_init(repo2, task_id="old-active-wt", worktree=True)
+
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for tid in ("old-task", "old-active-wt"):
+            sp = store.task_dir_for(tid) / "state.json"
+            data = json.loads(sp.read_text(encoding="utf-8"))
+            data["updated_at"] = old_ts
+            sp.write_text(json.dumps(data), encoding="utf-8")
+
+        buf_dry = io.StringIO()
+        with redirect_stdout(buf_dry):
+            lifecycle.cmd_prune(argparse.Namespace(allow_nested=True, older_than_days=7, dry_run=True))
+        dry_res = json.loads(buf_dry.getvalue())
+        self.assertEqual([p["task_id"] for p in dry_res["pruned"]], ["old-task"])
+        self.assertIn("old-active-wt", dry_res["skipped_active_worktrees"])
+        self.assertIn("recent-task", dry_res["skipped_recent"])
+        self.assertTrue(store.task_dir_for("old-task").exists())
+
+        buf_real = io.StringIO()
+        with redirect_stdout(buf_real):
+            lifecycle.cmd_prune(argparse.Namespace(allow_nested=True, older_than_days=7, dry_run=False))
+        real_res = json.loads(buf_real.getvalue())
+        self.assertEqual(real_res["pruned_count"], 1)
+        self.assertFalse(store.task_dir_for("old-task").exists())
+        self.assertTrue(store.task_dir_for("old-active-wt").exists())
+        self.assertTrue(store.task_dir_for("recent-task").exists())
+
+    def test_worktree_lock_decoupled_and_wait_retry(self) -> None:
+        import threading
+
+        repo = self.tmp_path / "repo_wt_lock"
+        repo.mkdir()
+        _init_git_repo(repo)
+
+        with store.cwd_lock(repo, shared=False):
+            wt_init = self._run_init(repo, task_id="wt-free", scope="app/", worktree=True)
+            self.assertTrue(wt_init["use_worktree"])
+            with redirect_stdout(io.StringIO()):
+                lifecycle.cmd_cleanup(
+                    argparse.Namespace(allow_nested=True, task_id="wt-free", force=True, purge=False)
+                )
+
+        lock_file = self.state_home / ".locks" / "retry-test.lock"
+        ready = threading.Event()
+
+        def _holder() -> None:
+            with store.acquire_lock(lock_file, "retry-test"):
+                ready.set()
+                time.sleep(0.15)
+
+        holder = threading.Thread(target=_holder)
+        holder.start()
+        ready.wait(timeout=2.0)
+        with store.acquire_lock(lock_file, "retry-test", wait_sec=2.0):
+            acquired = True
+        holder.join(timeout=2.0)
+        self.assertTrue(acquired)

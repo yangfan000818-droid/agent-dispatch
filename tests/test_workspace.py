@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest import mock
+
+from support import DispatchTestBase, _git, _init_git_repo
+from dispatch_lib import workspace
+from dispatch_lib.workspace import compare_snapshots, matches_scope, observe_workspace, render_diff, snapshot_freshness
+
+
+class TestScopeMatching(unittest.TestCase):
+    def test_glob_depth_and_anchor(self):
+        self.assertTrue(matches_scope('src/foo.py', ['src/*.py']))
+        self.assertFalse(matches_scope('src/sub/foo.py', ['src/*.py']))
+        self.assertTrue(matches_scope('src/a.py', ['src/**/*.py']))
+        self.assertTrue(matches_scope('src/x/y/a.py', ['src/**/*.py']))
+        self.assertFalse(matches_scope('other/a.py', ['src/**/*.py']))
+        self.assertTrue(matches_scope('pkg/sub/test_app.py', ['test_*.py']))
+        self.assertTrue(matches_scope('test_app.py', ['./test_*.py']))
+        self.assertFalse(matches_scope('pkg/test_app.py', ['./test_*.py']))
+        self.assertTrue(matches_scope('pkg/test_a.py', ['test_[a-c].py']))
+        self.assertFalse(matches_scope('pkg/test_a.py', ['test_[!a-c].py']))
+        self.assertTrue(matches_scope('src', ['src/**']))
+        self.assertTrue(matches_scope('src/a/b', ['src/**']))
+
+    def test_subdir_cwd_prefix_no_double_prefix_ambiguity(self):
+        self.assertFalse(matches_scope('app/main.py', ['app/main.py'], cwd_prefix='app'))
+        self.assertTrue(matches_scope('app/app/main.py', ['app/main.py'], cwd_prefix='app'))
+        self.assertTrue(matches_scope('app/main.py', ['main.py'], cwd_prefix='app'))
+        self.assertFalse(matches_scope('other/main.py', ['.'], cwd_prefix='app'))
+
+    def test_directory_glob_and_invalid_patterns(self):
+        self.assertTrue(matches_scope('foobar', ['foo*/']))
+        self.assertTrue(matches_scope('foobar/a', ['foo*/']))
+        self.assertFalse(matches_scope('nested/foobar/a', ['foo*/']))
+        self.assertTrue(matches_scope('nested/foobar', ['nested/foo*/']))
+        self.assertTrue(matches_scope('docs/sub/a.md', ['docs/*/']))
+        self.assertFalse(matches_scope('docs/a.md', ['docs/*/']))
+        for pattern in ('docs/[z-a].md', '/app/*.py', 'app/../etc', '..\\etc'):
+            with self.subTest(pattern=pattern), self.assertRaises(SystemExit):
+                workspace.validate_scope_patterns([pattern])
+
+
+class TestWorkspace(DispatchTestBase):
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp_path / 'workspace'
+        self.root.mkdir()
+        self.task = self.tmp_path / 'task'
+
+    def test_metadata_changes_and_freshness_in_git_and_non_git(self):
+        target = self.root / 'pending'
+        for git in (False, True):
+            if git:
+                _init_git_repo(self.root)
+            target.write_text('symlink:relative')
+            target.chmod(0o644)
+            before = observe_workspace(self.root, self.task)
+            self.assertEqual(snapshot_freshness(before, observe_workspace(self.root)), 'fresh')
+            target.chmod(0o755)
+            after = observe_workspace(self.root)
+            self.assertTrue(after['files']['pending']['is_exec'])
+            self.assertEqual(compare_snapshots(before, after)['modified_files'], ['pending'])
+            self.assertEqual(snapshot_freshness(before, after), 'stale')
+            target.unlink()
+            target.symlink_to('relative')
+            link = observe_workspace(self.root)
+            self.assertEqual(link['files']['pending']['file_type'], 'symlink')
+            self.assertEqual(compare_snapshots(after, link)['modified_files'], ['pending'])
+            target.unlink()
+
+    def test_plain_metadata_only_file_uses_size_and_mtime(self):
+        self.assertEqual(workspace.MAX_FILES, 2000)
+        self.assertEqual(workspace.MAX_HASH_FILE_BYTES, 10 * 1024 * 1024)
+        self.assertEqual(workspace.MAX_HASH_TOTAL_BYTES, 100 * 1024 * 1024)
+        target = self.root / 'large'
+        target.write_text('abcdef')
+        with mock.patch.object(workspace, 'MAX_HASH_FILE_BYTES', 5), \
+                mock.patch.object(workspace, 'sha256_file') as sha256:
+            before = observe_workspace(self.root, self.task)
+            old = before['files']['large']
+            self.assertEqual(old['fingerprint_kind'], 'metadata')
+            self.assertTrue(old['hash_skipped'])
+            self.assertEqual(old['size'], 6)
+            self.assertEqual(before['coverage'], 'full')
+            self.assertEqual(snapshot_freshness(before, before), 'unknown')
+            os.utime(target, ns=(old['mtime_ns'], old['mtime_ns'] + 1_000_000_000))
+            after = observe_workspace(self.root)
+            self.assertEqual(compare_snapshots(before, after)['modified_files'], ['large'])
+            sha256.assert_not_called()
+        self.assertFalse(self.task.exists())
+
+    def test_plain_partial_coverage_never_infers_missing_paths(self):
+        for name in ('b', 'c'):
+            (self.root / name).write_text('initial')
+        full = observe_workspace(self.root)
+        (self.root / 'a').write_text('added')
+        (self.root / 'b').write_text('updated')
+        for budget, limit in [('MAX_FILES', 2), ('MAX_HASH_TOTAL_BYTES', 12)]:
+            with mock.patch.object(workspace, budget, limit):
+                partial = observe_workspace(self.root)
+            self.assertEqual(partial['coverage'], 'partial')
+            self.assertEqual(sorted(partial['files']), ['a', 'b'])
+            self.assertEqual(snapshot_freshness(partial, full), 'unknown')
+            with mock.patch.object(Path, 'lstat', side_effect=AssertionError('unexpected disk recheck')):
+                forward = compare_snapshots(full, partial)
+                reverse = compare_snapshots(partial, full)
+            self.assertEqual(forward['added_files'], ['a'])
+            self.assertEqual(forward['modified_files'], ['b'])
+            self.assertEqual(forward['deleted_files'], [])
+            self.assertEqual(reverse['added_files'], [])
+            self.assertEqual(reverse['deleted_files'], ['a'])
+            self.assertEqual(reverse['coverage'], 'partial')
+
+    def test_plain_ignored_directories_symlinks_and_sensitive_preview(self):
+        build = self.root / 'nested/build'
+        build.mkdir(parents=True)
+        (build / 'artifact').write_text('ignored')
+        (self.root / 'link').symlink_to(build, target_is_directory=True)
+        before = observe_workspace(self.root)
+        self.assertEqual(list(before['files']), ['link'])
+        (self.root / 'api.key').write_text('PLAIN-KEY')
+        (self.root / 'file').write_text('public')
+        after = observe_workspace(self.root)
+        delta = compare_snapshots(before, after, ['file'])
+        self.assertEqual(delta['out_of_scope_files'], ['api.key'])
+        text = render_diff(before, after, delta)
+        self.assertIn('public', text)
+        self.assertNotIn('PLAIN-KEY', text)
+        self.assertIn('sensitive file', text)
+
+    def test_git_symlink_parent_skips_external_hash_backup_and_diff(self):
+        _init_git_repo(self.root)
+        (self.root / 'app/main.py').write_text('dirty')
+        before = observe_workspace(self.root, self.task)
+        outside = self.tmp_path / 'outside'
+        (self.root / 'app').rename(outside)
+        (outside / 'main.py').write_text('outside marker')
+        (self.root / 'app').symlink_to(outside, target_is_directory=True)
+        after = observe_workspace(self.root, self.tmp_path / 'second')
+        entry = after['files']['app/main.py']
+        self.assertIsNone(entry['sha256'])
+        self.assertFalse(entry['exists'])
+        self.assertIsNone(entry['backup'])
+        delta = compare_snapshots(before, after)
+        self.assertIn('app/main.py', delta['deleted_files'])
+        self.assertNotIn('outside marker', render_diff(before, after, delta, self.task))
+
+    def test_git_pre_dirty_hash_isolation_backup_and_subdir_scope(self):
+        _init_git_repo(self.root)
+        (self.root / 'README.md').write_text('pre-existing\n')
+        app = self.root / 'app'
+        (app / 'main.py').write_text('initial edits\n')
+        before = observe_workspace(app, self.task)
+        self.assertEqual(before['cwd_prefix'], 'app')
+        (app / 'main.py').write_text('new edits\n')
+        (app / 'broken').symlink_to('/nonexistent/target')
+        (self.root / 'outside').write_text('out of scope')
+        after = observe_workspace(app)
+        delta = compare_snapshots(json.loads(json.dumps(before)), after, ['.'])
+        self.assertEqual(delta['pre_dirty_untouched'], ['README.md'])
+        self.assertEqual(delta['pre_dirty_touched'], ['app/main.py'])
+        self.assertEqual(delta['out_of_scope_files'], ['outside'])
+        text = render_diff(before, after, delta, self.task)
+        self.assertNotIn('pre-existing', text)
+        self.assertIn('-initial edits', text)
+        self.assertIn('+new edits', text)
+        self.assertIn('New symlink: app/broken -> /nonexistent/target', text)
+
+    def test_git_backup_cap_and_sensitive_files(self):
+        _init_git_repo(self.root)
+        for name in ('secrets.json', 'cert.key'):
+            (self.root / name).write_text('PRIVATE-OLD')
+        _git(self.root, 'add', '-A')
+        _git(self.root, 'commit', '-m', 'tracked sensitive')
+        for name in ('first', 'second'):
+            (self.root / name).write_text('x' * 200)
+        (self.root / '.env').write_text('PRIVATE-ENV')
+        (self.root / 'link').symlink_to(self.root / '.env')
+        with mock.patch.object(workspace, 'MAX_TOTAL_BACKUP_BYTES', 250):
+            before = observe_workspace(self.root, self.task)
+        self.assertEqual([name for name, entry in before['files'].items() if entry['backup']], ['first'])
+        self.assertTrue(before['warnings'])
+        (self.root / 'cert.key').unlink()
+        for name in ('secrets.json', '.env', 'app/deploy.pem'):
+            (self.root / name).write_text('PRIVATE-NEW')
+        after = observe_workspace(self.root)
+        text = render_diff(before, after, compare_snapshots(before, after), self.task)
+        self.assertEqual(text.count('sensitive file'), 4)
+        self.assertNotIn('PRIVATE-', text)
+
+    def test_committed_rename_preserves_exact_paths_and_diff_errors(self):
+        _init_git_repo(self.root)
+        before = observe_workspace(self.root)
+        special = ' name\nwith\ttabs '
+        (self.root / 'README.md').rename(self.root / special)
+        _git(self.root, 'add', '-A')
+        _git(self.root, 'commit', '-m', 'rename')
+        after = observe_workspace(self.root)
+        delta = compare_snapshots(before, after)
+        self.assertEqual(delta['changed_files'], [special, 'README.md'])
+        self.assertEqual(delta['added_files'], [special])
+        self.assertEqual(delta['deleted_files'], ['README.md'])
+        self.assertEqual(snapshot_freshness(before, after), 'stale')
+        with self.assertRaisesRegex(SystemExit, 'git diff failed'):
+            compare_snapshots({**before, 'head': 'no-such-head'}, after)
+        (self.root / 'README.md').write_text('recreated')
+        _git(self.root, 'add', 'README.md')
+        self.assertEqual(compare_snapshots(before, observe_workspace(self.root))['deleted_files'], [])
+
+    def test_literal_git_diff_and_config_controls(self):
+        _init_git_repo(self.root)
+        for name in ('*.txt', 'other.txt'):
+            (self.root / name).write_text('initial')
+        _git(self.root, 'add', '-A')
+        _git(self.root, 'commit', '-m', 'literal')
+        for option, value in [('diff.noprefix', 'true'), ('color.diff', 'always'),
+                              ('diff.mnemonicPrefix', 'true'), ('diff.external', 'no-such-program')]:
+            _git(self.root, 'config', option, value)
+        (self.root / 'other.txt').write_text('other marker')
+        before = observe_workspace(self.root)
+        (self.root / '*.txt').write_text('literal marker')
+        after = observe_workspace(self.root)
+        text = render_diff(before, after, compare_snapshots(before, after))
+        self.assertIn('diff --git a/*.txt b/*.txt', text)
+        self.assertIn('literal marker', text)
+        self.assertNotIn('other marker', text)
+        self.assertNotIn('\x1b', text)
+
+    def test_unborn_staged_and_modified_then_first_commit(self):
+        for algorithm in ('sha1', 'sha256'):
+            repo = self.root / algorithm
+            repo.mkdir()
+            try:
+                _git(repo, 'init', '--object-format=' + algorithm)
+            except subprocess.CalledProcessError:
+                self.skipTest('git lacks object format support')
+            _git(repo, 'config', 'user.email', 'test@example.com')
+            _git(repo, 'config', 'user.name', 'Test User')
+            before = observe_workspace(repo)
+            (repo / 'first').write_text('first line\n')
+            (repo / 'second').write_text('second line\n')
+            _git(repo, 'add', '-A')
+            (repo / 'second').write_text('updated line\n')
+            after = observe_workspace(repo)
+            text = render_diff(before, after, compare_snapshots(before, after))
+            self.assertIn('+first line', text)
+            self.assertIn('+updated line', text)
+            _git(repo, 'commit', '-am', 'first commit')
+            self.assertEqual(compare_snapshots(before, observe_workspace(repo))['added_files'], ['first', 'second'])
+
+    def test_git_hash_failure_and_timeout(self):
+        _init_git_repo(self.root)
+        (self.root / 'README.md').write_text('dirty')
+        with mock.patch.object(workspace, 'sha256_file', return_value=None):
+            before = observe_workspace(self.root)
+            after = observe_workspace(self.root)
+        self.assertEqual(compare_snapshots(before, after)['pre_dirty_touched'], ['README.md'])
+        self.assertEqual(snapshot_freshness(before, after), 'unknown')
+        with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 1)):
+            with self.assertRaisesRegex(SystemExit, 'git status timed out'):
+                workspace.parse_git_status_porcelain(self.root)
+
+    def test_git_discovery_error_not_downgraded_to_plain(self):
+        error = subprocess.CompletedProcess(['git'], 128, '', 'fatal: detected dubious ownership')
+        with mock.patch.object(workspace, 'run_git', return_value=error):
+            with self.assertRaisesRegex(SystemExit, 'dubious ownership'):
+                observe_workspace(self.root)
+
+    def test_untracked_ignored_omitted_but_tracked_visible(self):
+        _init_git_repo(self.root)
+        (self.root / '.gitignore').write_text('*.py\n')
+        before = observe_workspace(self.root)
+        (self.root / 'app/main.py').write_text('tracked')
+        (self.root / 'app/other.py').write_text('ignored')
+        after = observe_workspace(self.root)
+        self.assertEqual(compare_snapshots(before, after)['changed_files'], ['app/main.py'])
+
+    def test_preview_redacts_before_truncation(self):
+        before = observe_workspace(self.root)
+        (self.root / 'data').write_text('password="PRIVATE DATA"\n' + 'x' * 50)
+        after = observe_workspace(self.root)
+        with mock.patch.object(workspace, 'MAX_NEW_FILE_CHARS', 18):
+            text = render_diff(before, after, compare_snapshots(before, after))
+        self.assertNotIn('PRIVATE', text)
+        self.assertIn('password=[REDACT', text)
+        self.assertIn('[truncated]', text)

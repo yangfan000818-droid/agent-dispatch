@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+import io
+import json
+import os
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from fixtures_protocol import MESSAGE, MODEL, SAMPLES, SESSION_ID, UNICODE_MESSAGE, USAGE
+from support import DispatchTestBase, SKILL_DIR, _init_git_repo, _mock_process
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from dispatch_lib import agents, state, parsing, process
+
+
+class ProtocolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cwd = Path(temp.name)
+        self.stdout = self.cwd / "stdout"
+        self.stderr = self.cwd / "stderr"
+        self.last = self.cwd / "last"
+
+    def invoke(self, agent, data, *, final=None, role="reviewer", options=None, **overrides):
+        def run(cmd, *, stdout_path, stderr_path, progress_label, **kwargs):
+            self.command = cmd
+            self.assertEqual((stdout_path, stderr_path, progress_label), (self.stdout, self.stderr, "test"))
+            if data is not None:
+                stdout_path.write_bytes(data)
+            if agent == "codex":
+                self.assertFalse(self.last.exists())
+                self.assertEqual(cmd[cmd.index("-o") + 1], str(self.last))
+                if final is not None:
+                    self.last.write_bytes(final)
+            values = dict(exit_code=0, timed_out=False, interrupted=False, duration_sec=1,
+                          stdout_path=stdout_path, stderr_path=stderr_path, stdout_size=len(data or b""),
+                          stderr_size=0, output_complete=True)
+            return process.ProcessResult(**{**values, **overrides})
+
+        options = dict(options or {})
+        if agent == "codex":
+            options["out_last_msg"] = self.last
+        with mock.patch.object(state, "resolve_bin", return_value=agent), \
+                mock.patch.object(agents, "detect_configured_model", return_value=None), \
+                mock.patch.object(process, "run_subprocess_managed", side_effect=run):
+            return getattr(agents, f"invoke_{agent}")(
+                "prompt", self.cwd, role, "task", stdout_path=self.stdout,
+                stderr_path=self.stderr, progress_label="test", **options,
+            )
+
+    def test_review_flags_fresh_and_resumed(self):
+        for session in (None, SESSION_ID):
+            options = {"resume_session": session, "sandbox": "workspace-write"}
+            self.invoke("codex", SAMPLES["codex"]["success"], options=options)
+            self.assertEqual(self.command[1:6], ["-s", "read-only", "-a", "never", "exec"])
+            self.assertEqual("resume" in self.command, bool(session))
+            self.assertIn("--json", self.command)
+            self.invoke("codex", SAMPLES["codex"]["success"], role="worker", options=options)
+            self.assertEqual(self.command[1:3], ["-s", "workspace-write"])
+            self.invoke("claude", SAMPLES["claude"]["success"], options={"resume_session": session})
+            self.assertEqual(self.command[self.command.index("--permission-mode") + 1], "plan")
+            self.assertIn("--disallowed-tools=" + ",".join(agents.CLAUDE_READONLY_DISALLOWED_TOOLS), self.command)
+            self.assertIn("--verbose", self.command)
+            self.assertIn("stream-json", self.command)
+            self.invoke("agy", SAMPLES["agy"]["success"], options={"resume_session": session})
+            self.assertEqual(self.command[self.command.index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", self.command)
+
+    def test_fixtures(self):
+        for agent, samples in SAMPLES.items():
+            for name, data in samples.items():
+                with self.subTest(agent=agent, name=name):
+                    result = self.invoke(agent, data)
+                    self.assertNotIn("raw_stdout", result)
+                    self.assertNotIn("raw_stderr", result)
+                    self.assertEqual(result["is_error"], name not in ("success", "unicode"))
+                    if not result["is_error"]:
+                        self.assertEqual(result["session_id"], SESSION_ID)
+                        self.assertEqual(result["models_used"], [MODEL])
+                        self.assertEqual(result["usage"], USAGE)
+                        self.assertEqual(result["result_text"], UNICODE_MESSAGE if name == "unicode" else MESSAGE)
+
+    def test_process_failures_override_success(self):
+        for agent, samples in SAMPLES.items():
+            for failure in ({"exit_code": 1}, {"timed_out": True}, {"interrupted": True}, {"output_complete": False}):
+                with self.subTest(agent=agent, failure=failure):
+                    self.assertTrue(self.invoke(agent, samples["success"], **failure)["is_error"])
+
+    def test_frames_and_read_failures(self):
+        for agent, samples in SAMPLES.items():
+            with self.subTest(agent=agent):
+                self.stdout.unlink(missing_ok=True)
+                self.assertTrue(self.invoke(agent, None)["is_error"])
+                errors = self.invoke(agent, samples["error"] + b"{")["errors"]
+                self.assertTrue(any("invalid NDJSON" in error for error in errors))
+                valid = samples["success"]
+                self.assertFalse(self.invoke(agent, valid.rstrip(b"\n"))["is_error"])
+                for corrupt in (b"{", b"[]", b'{"type":"\xff","event":"init"}', b"garbage", b'{"type":NaN}'):
+                    self.assertTrue(self.invoke(agent, valid + corrupt)["is_error"])
+                    self.assertTrue(self.invoke(agent, corrupt + b"\n" + valid)["is_error"])
+                frame = b'{"type":"init","event":"init"}'.ljust(parsing.MAX_NDJSON_FRAME_BYTES)
+                self.assertFalse(self.invoke(agent, frame + b"\n" + valid)["is_error"])
+                self.assertTrue(self.invoke(agent, frame + b" \n" + valid)["is_error"])
+
+    def test_terminal_payload_requirements(self):
+        claude = {"session_id": SESSION_ID, "type": "result", "result": MESSAGE}
+        agy = {"event": "result", "response": MESSAGE}
+        for agent, cases in (
+            ("claude", [{"session_id": " "}, {"is_error": True}, {"subtype": "error_max_turns"}, {"result": " "}]),
+            ("agy", [{"status": "FAIL"}, {"error": "failure"}, {"response": " "}]),
+        ):
+            terminal = claude if agent == "claude" else agy
+            for override in cases:
+                with self.subTest(agent=agent, override=override):
+                    self.assertTrue(self.invoke(agent, json.dumps({**terminal, **override}).encode())["is_error"])
+            envelope = {"session_id": SESSION_ID, "result": MESSAGE, "response": MESSAGE}
+            self.assertTrue(self.invoke(agent, json.dumps(envelope).encode())["is_error"])
+            structured = {"structured_output": {"status": "PASS"}, "session_id": SESSION_ID,
+                          "type" if agent == "claude" else "event": "result"}
+            self.assertFalse(self.invoke(agent, json.dumps(structured).encode())["is_error"])
+            structured["structured_output"] = {}
+            self.assertTrue(self.invoke(agent, json.dumps(structured).encode())["is_error"])
+        self.assertFalse(self.invoke("agy", b'{"event":"result","status":"success","response":"ok"}')["is_error"])
+
+    def test_codex_terminal_and_warnings(self):
+        samples = SAMPLES["codex"]
+        commentary = samples["missing_terminal"] + b'{"type":"turn.completed"}'
+        self.assertTrue(self.invoke("codex", commentary)["is_error"])
+        self.assertFalse(self.invoke("codex", commentary, final=b"done")["is_error"])
+        self.assertTrue(self.invoke("codex", samples["missing_terminal"], final=b"done")["is_error"])
+        self.assertTrue(self.invoke("codex", samples["error"] + samples["success"])["is_error"])
+        recovered = self.invoke("codex", b'{"type":"error"}\n' + samples["success"])
+        self.assertFalse(recovered["is_error"])
+        self.assertTrue(recovered["warnings"])
+
+    def test_codex_file_precedence_and_bounds(self):
+        data = SAMPLES["codex"]["success"]
+        self.last.write_bytes(b"stale")
+        self.assertEqual(self.invoke("codex", data)["result_text"], MESSAGE)
+        for final in (b"", b" \n", b"\xff", b"a" * (agents.MAX_FINAL_MESSAGE_BYTES + 1)):
+            result = self.invoke("codex", data, final=final)
+            self.assertFalse(result["is_error"])
+            self.assertEqual(result["result_text"], MESSAGE)
+        boundary = b"a" * agents.MAX_FINAL_MESSAGE_BYTES
+        self.assertEqual(self.invoke("codex", data, final=boundary)["result_text"], boundary.decode())
+
+    def test_agy_null_response_uses_result(self):
+        data = b'{"event":"result","result":{"response":null,"result":"fallback"}}\n'
+        self.assertEqual(self.invoke("agy", data)["result_text"], "fallback")
+
+
+class TestEffort(DispatchTestBase):
+    def test_effort_and_claude_model_fallback(self):
+        self.assertEqual(agents.validate_effort("none", "agy"), "none")
+        self.assertEqual(agents.validate_effort("custom", "codex"), "custom")
+        for agent, effort in (("agy", "custom"), ("claude", "none")):
+            with self.assertRaises(SystemExit):
+                agents.validate_effort(effort, agent)
+        settings = self.tmp_path / ".claude/settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"env":{"ANTHROPIC_MODEL":"fallback"}}')
+        with mock.patch.object(Path, "home", return_value=self.tmp_path):
+            self.assertEqual(agents.detect_configured_model("claude"), "fallback")
+
+class TestStrictPayloadFields(unittest.TestCase):
+    def setUp(self) -> None:
+        self.review = {
+            "verdict": "REQUEST_CHANGES",
+            "summary": "bug",
+            "dod_checks": [{"criterion": "works", "status": "FAIL", "evidence": "error"}],
+            "findings": [{"severity": "high", "file": "a.py", "line": "1", "issue": "bug", "suggestion": "fix"}],
+            "verification": {"commands_run": [], "notes": ""},
+        }
+
+    def test_missing_line_is_not_normalized_to_empty_string(self) -> None:
+        del self.review["findings"][0]["line"]
+        normalized = parsing.normalize_review_payload(self.review)
+        self.assertNotIn("line", normalized["findings"][0])
+        valid, errors = parsing.validate_review_payload(normalized)
+        self.assertFalse(valid)
+        self.assertIn("findings[0].line", " ".join(errors))
+
+    def test_unknown_review_fields(self) -> None:
+        payload = self.review
+        self.assertEqual(parsing.validate_review_payload(payload), (True, []))
+        for path, target in (
+            ("", payload),
+            ("dod_checks[0].", payload["dod_checks"][0]),
+            ("findings[0].", payload["findings"][0]),
+            ("verification.", payload["verification"]),
+        ):
+            with self.subTest(path=path):
+                target["extra"] = None
+                valid, errors = parsing.validate_review_payload(payload)
+                del target["extra"]
+                self.assertFalse(valid)
+                self.assertIn(path + "extra", " ".join(errors))
+
+class TestParsingAndConsistency(unittest.TestCase):
+    def test_parse_json_robust_prefers_fenced_block_and_required_keys(self) -> None:
+        raw = (
+            'Here is review:\n```json\n'
+            '{"verdict":"PASS","summary":"ok","dod_checks":[],"findings":[],"verification":{"commands_run":[],"notes":"ok"}}\n'
+            '```\nTrailing debug snippet: {"debug": true}'
+        )
+        parsed = parsing.parse_json_robust(
+            raw,
+            required_keys=("verdict", "summary", "dod_checks", "findings", "verification"),
+        )
+        self.assertIsInstance(parsed, dict)
+        self.assertEqual(parsed["verdict"], "PASS")
+
+        # Even without required_keys, fenced block must beat trailing inline JSON
+        parsed_no_req = parsing.parse_json_robust(raw)
+        self.assertEqual(parsed_no_req["verdict"], "PASS")
+
+    def test_normalize_review_line(self) -> None:
+        payload = {
+            "verdict": "REQUEST_CHANGES",
+            "summary": "bug",
+            "dod_checks": [],
+            "findings": [
+                {"severity": "high", "file": "a.py", "line": 42, "issue": "bad", "suggestion": "fix"},
+                {"severity": "low", "file": "b.py", "line": None, "issue": "note", "suggestion": "fix"},
+            ],
+            "verification": {"commands_run": [], "notes": ""},
+        }
+        norm = parsing.normalize_review_payload(payload)
+        ok, errs = parsing.validate_review_payload(norm)
+        self.assertTrue(ok, errs)
+        self.assertEqual(norm["findings"][0]["line"], "42")
+        self.assertEqual(norm["findings"][1]["line"], "")
+
+    def test_consistency_checks_flag_false_green(self) -> None:
+        rev_warn = parsing.check_review_consistency(
+            {
+                "verdict": "PASS",
+                "findings": [{"severity": "high"}],
+                "dod_checks": [{"status": "FAIL"}, {"status": "UNVERIFIED"}],
+            }
+        )
+        self.assertEqual(len(rev_warn), 3)
+
+        rev_empty_req = parsing.check_review_consistency(
+            {"verdict": "REQUEST_CHANGES", "findings": [], "dod_checks": [{"status": "PASS"}]}
+        )
+        self.assertEqual(len(rev_empty_req), 1)
+
+    def test_consistency_advisories_and_fenced_backticks_in_json_string(self) -> None:
+        raw = (
+            "Review:\n```json\n"
+            '{"verdict":"PASS","summary":"example ```py\\ncode\\n``` end","dod_checks":[],"findings":[{"severity":"medium","file":"a.py","line":"1","issue":"m","suggestion":"s"}],"verification":{"commands_run":[],"notes":"ok"}}\n'
+            "\n```\n"
+        )
+        parsed = parsing.parse_json_robust(
+            raw,
+            required_keys=("verdict", "summary", "dod_checks", "findings", "verification"),
+        )
+        self.assertIsInstance(parsed, dict)
+        self.assertEqual(parsed["verdict"], "PASS")
+        self.assertIn("```py", parsed["summary"])
+
+        adv_pass = parsing.check_review_consistency(parsed)
+        self.assertTrue(any("medium finding" in w for w in adv_pass))
+
+        adv_req = parsing.check_review_consistency(
+            {
+                "verdict": "REQUEST_CHANGES",
+                "dod_checks": [{"status": "PASS"}],
+                "findings": [{"severity": "low", "file": "a.py", "line": "1", "issue": "nit", "suggestion": "x"}],
+            }
+        )
+        self.assertTrue(any("low-severity finding" in w for w in adv_req))
+
+class TestAgentConfiguration(DispatchTestBase):
+    def test_invoke_agy_uses_stdin_stream_json_and_sandbox(self) -> None:
+        captured = {}
+
+        def fake_run(cmd, *, input_text, cwd, env, timeout):
+            captured["cmd"] = cmd
+            captured["input_text"] = input_text
+            ndjson = "\n".join(
+                [
+                    json.dumps({"event": "init", "conversation_id": "c-99", "init": {"model": "gemini-test"}}),
+                    json.dumps({"event": "result", "result": {"conversation_id": "c-99", "status": "SUCCESS", "response": "done"}}),
+                ]
+            )
+            return 0, ndjson, "", False
+
+        with mock.patch.object(state, "resolve_bin", return_value="/usr/local/bin/agy"):
+            with _mock_process(fake_run):
+                out = agents.invoke_agy(
+                    prompt="BIG_PROMPT_PAYLOAD",
+                    stdout_path=self.tmp_path / "out", stderr_path=self.tmp_path / "err", progress_label="agy",
+                    cwd=self.tmp_path,
+                    role="reviewer",
+                    task_id="t1",
+                    mode="plan",
+                    sandbox=True,
+                    resume_session="prev-conv",
+                )
+        self.assertNotIn("BIG_PROMPT_PAYLOAD", " ".join(captured["cmd"]))
+        self.assertIn("--input-format", captured["cmd"])
+        self.assertIn("--disable-slash-commands", captured["cmd"])
+        self.assertIn("--sandbox", captured["cmd"])
+        self.assertIn("--conversation", captured["cmd"])
+        self.assertEqual(
+            json.loads(captured["input_text"]),
+            {"event": "user", "message": {"content": "BIG_PROMPT_PAYLOAD"}},
+        )
+        self.assertEqual(out["models_used"], ["gemini-test"])
+        self.assertFalse(out["is_error"])
+
+    def test_claude_settings_precedence(self) -> None:
+        repo = self.tmp_path / "repo_perm"
+        repo.mkdir()
+        _init_git_repo(repo)
+        fake_home = self.tmp_path / "fake_home"
+        (fake_home / ".claude").mkdir(parents=True)
+        (fake_home / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}), encoding="utf-8"
+        )
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"defaultMode": "dontAsk"}}), encoding="utf-8"
+        )
+        (repo / "app" / ".claude").mkdir()
+        (repo / "app" / ".claude" / "settings.local.json").write_text(
+            json.dumps({"permissions": {"defaultMode": "auto"}}), encoding="utf-8"
+        )
+
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            self.assertEqual(agents.detect_claude_default_permission_mode(repo / "app"), "auto")
+            (repo / "app" / ".claude" / "settings.local.json").unlink()
+            self.assertEqual(agents.detect_claude_default_permission_mode(repo / "app"), "dontAsk")
+            (repo / ".claude" / "settings.json").unlink()
+            self.assertEqual(agents.detect_claude_default_permission_mode(repo / "app"), "bypassPermissions")
+
+    def test_strict_required_keys_and_deep_json(self):
+        required = ("verdict", "summary")
+        partial = '{"verdict":"PASS"}'
+        for text in (partial, f"noise {partial}", f"```json\n{partial}\n```"):
+            self.assertEqual(parsing.parse_json_robust(text, required), {"verdict": "PASS"})
+            self.assertIsNone(parsing.parse_json_robust(text, required, strict_required=True))
+        deep = "[" * 1500 + "]" * 1500
+        self.assertIsNone(parsing.parse_json_robust(deep, required, strict_required=True))
+        complete = {"verdict": "PASS", "summary": "ok"}
+        text = f"```json\n{deep}\n```\n{json.dumps(complete)}"
+        self.assertEqual(parsing.parse_json_robust(text, required, strict_required=True), complete)
+
+    def test_configured_model_priority(self):
+        settings = self.tmp_path / ".claude/settings.json"
+        settings.parent.mkdir()
+        env = {f"ANTHROPIC_DEFAULT_{family}_MODEL": family for family in ("SONNET", "OPUS", "HAIKU")}
+        with mock.patch.object(Path, "home", return_value=self.tmp_path):
+            for family in ("SONNET", "OPUS", "HAIKU"):
+                settings.write_text(json.dumps({"model": "  ", "env": env}))
+                self.assertEqual(agents.detect_configured_model("claude"), family)
+                del env[f"ANTHROPIC_DEFAULT_{family}_MODEL"]
+        config = self.tmp_path / "config.toml"
+        with mock.patch.dict(os.environ, CODEX_HOME=str(self.tmp_path)):
+            config.write_text("model = 'top' # comment\n[profiles.dev]\nmodel = 'nested'\n")
+            self.assertEqual(agents.detect_configured_model("codex"), "top")
+            config.write_text("[profiles.dev]\nmodel = 'nested'\n")
+            self.assertIsNone(agents.detect_configured_model("codex"))
+
+
+@unittest.skipUnless(
+    os.environ.get("AGENT_DISPATCH_LIVE_TESTS") == "1",
+    "Set AGENT_DISPATCH_LIVE_TESTS=1 to run live CLI smoke checks",
+)
+class TestLiveCliSmoke(unittest.TestCase):
+    def test_doctor_and_cli_help_flags(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            from dispatch_lib import lifecycle
+            lifecycle.cmd_doctor(argparse.Namespace(cwd=str(SKILL_DIR)))
+        doc = json.loads(buf.getvalue())
+        self.assertEqual(doc["claude_default_permission_mode"], agents.detect_claude_default_permission_mode(SKILL_DIR))
+        for agent in ("claude", "codex", "agy"):
+            self.assertEqual(doc["configured_models"][agent], agents.detect_configured_model(agent))
+            self.assertEqual(doc["tools"][agent]["path"], state.resolve_bin(agent))
+        stream_flags = ("--output-format", "--json-schema", "--disable-slash-commands", "--effort", "--model", "stream-json")
+        codex_exec = ["-s", "read-only", "-a", "never", "exec"]
+        exec_flags = ("--json", "--output-last-message", "--model", "--config")
+        schema_flags = (*exec_flags, "--output-schema", "--skip-git-repo-check")
+        for cli_name, check_args, flags in (
+            ("claude", [], (*stream_flags, "--print", "--verbose", "--permission-prompts", "--permission-mode", "--disallowed-tools", "--resume")),
+            ("codex", [], ("--sandbox", "--ask-for-approval")),
+            ("codex", codex_exec, schema_flags),
+            ("codex", [*codex_exec, "resume"], schema_flags),
+            ("codex", [*codex_exec, "review"], (*exec_flags, "--uncommitted")),
+            ("agy", [], (*stream_flags, "--input-format", "--mode", "--sandbox", "--conversation")),
+        ):
+            bin_path = state.resolve_bin(cli_name)
+            with self.subTest(cli=cli_name, args=check_args):
+                if not bin_path:
+                    self.skipTest(f"{cli_name} not installed")
+                res = subprocess.run([bin_path, *check_args, "--help"], capture_output=True, text=True, timeout=10)
+                self.assertEqual(res.returncode, 0, f"{cli_name} {check_args} failed: {res.stderr}")
+                for flag in flags:
+                    self.assertIn(flag, res.stdout + res.stderr)
+
