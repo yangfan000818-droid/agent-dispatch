@@ -320,6 +320,8 @@ class RoundRunner:
             )
         if self.agent == "claude":
             return agents.invoke_claude(**common, permission_mode=self.policy["permission_mode"], json_schema_path=schema)
+        if self.agent == "pi":
+            return agents.invoke_pi(**common)
         return agents.invoke_agy(**common, mode=self.policy["permission_mode"], sandbox=self.policy["sandbox"],
                                  json_schema_path=schema)
 

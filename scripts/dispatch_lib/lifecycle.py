@@ -93,12 +93,12 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         "state_root": str(state_root),
         "tools": {},
         "schemas": {},
-        "configured_models": {tool: agents.detect_configured_model(tool) for tool in ("claude", "codex", "agy")},
+        "configured_models": {tool: agents.detect_configured_model(tool) for tool in agents.AGENT_NAMES},
         "claude_default_permission_mode": agents.detect_claude_default_permission_mode(cwd=cwd),
         "cache_stats": _collect_cache_stats(state_root),
         "warnings": [],
     }
-    for tool in ("claude", "codex", "agy", "magpie", "git"):
+    for tool in (*agents.AGENT_NAMES, "magpie", "git"):
         path = store.resolve_bin(tool)
         version = None
         if path:

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from unittest import mock
 
-from support import DispatchTestBase, _init_git_repo
+from support import DispatchTestBase, _init_git_repo, _mock_process
 from dispatch_lib import agents, cli, process, prompts, state, workspace
 
 
@@ -85,6 +85,7 @@ class TestRounds(DispatchTestBase):
 
     def test_preflight_no_side_effects(self):
         for flags in (["--effort", "bad"], ["--timeout", "0"],
+                      ["--agent", "pi", "--permission-mode", "auto"],
                       ["--extra-file", "/nonexistent/file"], ["--permission-mode", "invalid"]):
             with self.subTest(flags=flags), self.assertRaises(SystemExit):
                 self.command("work", *flags)
@@ -95,6 +96,45 @@ class TestRounds(DispatchTestBase):
         self.assertEqual(state.load_state("t1")["rounds"], [])
         self.assertFalse(list(self.directory.glob("*-pre.json")))
         self.assertFalse(self.calls)
+
+    def test_pi_worker_and_reviewer_resume_separately(self):
+        args = self.parser.parse_args([
+            "init", "--task-id", "dual", "--cwd", str(self.repo), "--title", "Pi", "--spec", "Check file",
+            "--worker", "pi", "--reviewer", "pi",
+        ])
+        with redirect_stdout(io.StringIO()):
+            args.func(args)
+
+        def run(cmd, *, input_text, cwd, env, timeout):
+            role = env["AGENT_DISPATCH_ROLE"]
+            session_id = f"{role}-id"
+            self.assertEqual(cwd, self.repo.resolve())
+            self.assertIn("Check file", input_text)
+            self.assertNotIn(input_text, cmd)
+            if "--session" in cmd:
+                self.assertEqual(cmd[cmd.index("--session") + 1], session_id)
+            self.calls.append((role, "--session" in cmd))
+            text = json.dumps(self.payload) if role == "reviewer" else "done"
+            events = [
+                {"type": "session", "id": session_id},
+                {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop",
+                                                    "content": [{"type": "text", "text": text}]}},
+                {"type": "agent_settled", "aborted": False},
+            ]
+            return 0, "\n".join(map(json.dumps, events)), "", False
+
+        with _mock_process(run):
+            self.command("work", task_id="dual")
+            review = self.command("review", task_id="dual")
+            retry = self.command("rework", "--agent", "pi", "--feedback", "fix", task_id="dual")
+            resumed = self.command("review", "--resume", task_id="dual")
+            self.command("rework", "--fresh", "--feedback", "restart", task_id="dual")
+        self.assertTrue(review["policy"]["readonly"])
+        self.assertEqual(review["outcome"], "PASS")
+        self.assertEqual(retry["resumed_from_round"], 1)
+        self.assertEqual(resumed["resumed_from_round"], 2)
+        self.assertEqual(self.calls, [("worker", False), ("reviewer", False), ("worker", True),
+                                      ("reviewer", True), ("worker", False)])
 
     def test_running_round_blocks_overwrite(self):
         self.command("review")

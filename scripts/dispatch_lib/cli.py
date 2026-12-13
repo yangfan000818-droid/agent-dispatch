@@ -4,6 +4,7 @@ import argparse
 import os
 
 from . import state
+from .agents import AGENT_NAMES
 from .lifecycle import (
     cmd_apply,
     cmd_cleanup,
@@ -41,8 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Task kind for tailored worker/reviewer rubrics (default: general)",
     )
     sp_init.add_argument("--task-id", help="Optional custom task ID")
-    sp_init.add_argument("--worker", default="claude", choices=["claude", "codex", "agy"])
-    sp_init.add_argument("--reviewer", default="codex", choices=["codex", "claude", "agy"])
+    sp_init.add_argument("--worker", default="claude", choices=AGENT_NAMES)
+    sp_init.add_argument("--reviewer", default="claude", choices=AGENT_NAMES)
     sp_init.add_argument(
         "--worktree",
         action="store_true",
@@ -53,9 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_work = sub.add_parser("work", help="Dispatch implementation to worker agent (default: claude)")
     sp_work.add_argument("task_id")
-    sp_work.add_argument("--agent", choices=["claude", "codex", "agy"], help="Override worker agent")
+    sp_work.add_argument("--agent", choices=AGENT_NAMES, help="Override worker agent")
     sp_work.add_argument("--model", help="Optional model override (default: inherit magpie config)")
-    effort_help = "Optional reasoning effort override (low|medium|high|xhigh|max; agy also supports none)"
+    effort_help = "Optional reasoning effort (low|medium|high|xhigh|max, also none for agy and off|minimal for pi)"
     sp_work.add_argument("--effort", help=effort_help)
     sp_work.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
     work_extra_grp = sp_work.add_mutually_exclusive_group()
@@ -69,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     rework_fb_grp = sp_rework.add_mutually_exclusive_group()
     rework_fb_grp.add_argument("--feedback", help="Inline fix instructions")
     rework_fb_grp.add_argument("--feedback-file", help="File with fix instructions (or '-')")
-    sp_rework.add_argument("--agent", choices=["claude", "codex", "agy"], help="Switch worker agent")
+    sp_rework.add_argument("--agent", choices=AGENT_NAMES, help="Switch worker agent")
     sp_rework.add_argument("--model", help="Optional model override")
     sp_rework.add_argument("--effort", help=effort_help)
     sp_rework.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
@@ -92,9 +93,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_verify.add_argument("--timeout", type=int, default=300, help="Per-command timeout in seconds (default: 300)")
     sp_verify.set_defaults(func=cmd_round)
 
-    sp_rev = sub.add_parser("review", help="Dispatch read-only review (default: codex)")
+    sp_rev = sub.add_parser("review", help="Dispatch read-only review (default: claude)")
     sp_rev.add_argument("task_id")
-    sp_rev.add_argument("--agent", choices=["codex", "claude", "agy"], help="Override reviewer agent")
+    sp_rev.add_argument("--agent", choices=AGENT_NAMES, help="Override reviewer agent")
     sp_rev.add_argument("--model", help="Optional model override (default: inherit magpie config)")
     sp_rev.add_argument("--effort", help=effort_help)
     sp_rev.add_argument("--resume", action="store_true", help="Resume the latest successful review session (faster re-review)")

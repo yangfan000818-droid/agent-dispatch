@@ -11,6 +11,9 @@ from . import state, parsing, process
 
 MAX_FINAL_MESSAGE_BYTES = 2 * 1024 * 1024
 EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+AGENT_NAMES = ("claude", "codex", "agy", "pi")
+PI_REVIEW_TOOLS = "read,grep,find,ls"
+PI_SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 AGY_MODES = ("accept-edits", "auto", "plan")
 CLAUDE_PERMISSION_MODES = (
     "acceptEdits",
@@ -31,10 +34,12 @@ def validate_effort(effort: Optional[str], agent: Optional[str] = None) -> Optio
         return None
     if not EFFORT_RE.match(val):
         raise SystemExit(f"Invalid --effort value: {effort!r}")
-    if agent in ("claude", "agy"):
+    if agent in ("claude", "agy", "pi"):
         allowed = ("low", "medium", "high", "xhigh", "max")
         if agent == "agy":
             allowed = ("none",) + allowed
+        elif agent == "pi":
+            allowed = ("off", "minimal") + allowed
         if val not in allowed:
             raise SystemExit(f"Invalid --effort for {agent}: choose from {', '.join(allowed)}")
     return val
@@ -44,7 +49,7 @@ def effective_policy(agent: str, cwd: Path, *, review: bool, mode: Optional[str]
                      effort: Optional[str]) -> dict:
     validate_permission_mode(agent, mode)
     validate_effort(effort, agent)
-    if agent not in ("claude", "codex", "agy") or not state.resolve_bin(agent):
+    if agent not in AGENT_NAMES or not state.resolve_bin(agent):
         raise SystemExit(f"`{agent}` CLI not found in PATH.")
     sandbox = None
     if agent == "codex":
@@ -60,12 +65,23 @@ def effective_policy(agent: str, cwd: Path, *, review: bool, mode: Optional[str]
             if mode in (None, "default", "manual", "plan"):
                 mode = "acceptEdits"
             validate_permission_mode(agent, mode)
-    return {"readonly": review, "permission_mode": mode, "sandbox": sandbox}
+    policy = {"readonly": review, "permission_mode": mode, "sandbox": sandbox}
+    if agent == "pi" and review:
+        policy["tools"] = PI_REVIEW_TOOLS
+    return policy
 
 
 def detect_configured_model(agent: str) -> Optional[str]:
-    """Read-only lookup of the configured default model for claude/codex/agy (never touches secrets)."""
+    """Read-only lookup of the configured default model from agent settings."""
     try:
+        if agent == "pi":
+            agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+            directory = Path(agent_dir).expanduser() if agent_dir else Path.home() / ".pi" / "agent"
+            data = json.loads((directory / "settings.json").read_text(encoding="utf-8"))
+            model = _text(data.get("defaultModel")).strip()
+            provider = _text(data.get("defaultProvider")).strip()
+            if model:
+                return f"{provider}/{model}" if provider else model
         if agent == "claude":
             cfg = Path.home() / ".claude" / "settings.json"
             if not cfg.is_file():
@@ -162,10 +178,8 @@ def detect_claude_default_permission_mode(cwd: Optional[Path] = None) -> Optiona
 def validate_permission_mode(agent: str, permission_mode: Optional[str]) -> None:
     if permission_mode is None:
         return
-    if agent == "codex":
-        raise SystemExit(
-            "--permission-mode is not supported with --agent codex."
-        )
+    if agent in ("codex", "pi"):
+        raise SystemExit(f"--permission-mode is not supported with --agent {agent}.")
     if agent == "agy" and permission_mode not in AGY_MODES:
         raise SystemExit(
             f"Unsupported agy mode: {permission_mode!r} (allowed: {', '.join(AGY_MODES)})"
@@ -326,6 +340,63 @@ def parse_agy_stream_json(stdout_path: Path, *, expect_schema: bool = False) -> 
         "structured_output": structured,
         "permission_denials": denials + state.as_list(result.get("permission_denials")),
         "result_text": text or _text(result.get("error")),
+        "parsed_is_error": bool(errors),
+        "errors": errors,
+    }
+
+
+def parse_pi_jsonl(stdout_path: Path, resume_session: Optional[str] = None) -> Dict[str, Any]:
+    session_id = None
+    final: Dict[str, Any] = {}
+    errors: List[str] = []
+    settled = False
+    for event in _events(stdout_path, "type", errors):
+        kind = event["type"]
+        if kind == "session":
+            if session_id is not None:
+                errors.append("Pi protocol error: multiple session headers")
+            session_id = _text(event.get("id"))
+        elif kind == "agent_start":
+            final = {}
+            settled = False
+        elif kind == "message_end":
+            message = _object(event.get("message"))
+            if message.get("role") == "assistant":
+                final = message
+                settled = False
+        elif kind == "agent_settled":
+            settled = event.get("aborted") is False
+        elif kind == "auto_retry_end" and event.get("success") is False:
+            errors.append("Pi exhausted automatic retries")
+        elif kind == "error":
+            errors.append("Pi reported an error event")
+
+    if not session_id or not PI_SESSION_ID.fullmatch(session_id):
+        errors.append("Pi protocol error: missing or invalid session ID")
+        session_id = None
+    elif resume_session and session_id != resume_session:
+        errors.append("Pi resumed a different session")
+    if not settled:
+        errors.append("Pi protocol error: missing or aborted agent_settled")
+    text = "".join(
+        block["text"] for block in state.as_list(final.get("content"))
+        if _object(block).get("type") == "text" and isinstance(block.get("text"), str)
+    )
+    if final.get("stopReason") != "stop":
+        reason = _text(final.get("stopReason")) or "missing stopReason"
+        detail = _text(final.get("errorMessage"))
+        errors.append(f"Pi incomplete response ({reason}) {detail}".rstrip())
+    elif not text.strip():
+        errors.append("Pi protocol error: missing final assistant text")
+    model = _text(final.get("model"))
+    provider = _text(final.get("provider"))
+    if provider and model:
+        model = f"{provider}/{model}"
+    return {
+        "session_id": session_id,
+        "models_used": [model] if model else [],
+        "usage": final.get("usage"),
+        "result_text": text,
         "parsed_is_error": bool(errors),
         "errors": errors,
     }
@@ -510,3 +581,42 @@ def invoke_agy(
     )
     parsed = parse_agy_stream_json(run.stdout_path, expect_schema=bool(json_schema_path))
     return _agent_result("agy", run, parsed, model)
+
+
+def invoke_pi(
+    prompt: str,
+    cwd: Path,
+    role: str,
+    task_id: str,
+    resume_session: Optional[str] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    timeout: int = 900,
+    *,
+    stdout_path: Path,
+    stderr_path: Path,
+    progress_label: str,
+) -> Dict[str, Any]:
+    bin_path = state.resolve_bin("pi")
+    if not bin_path:
+        raise SystemExit("`pi` CLI not found in PATH.")
+    effort = validate_effort(effort, "pi")
+    session_dir = stdout_path.parent / f"pi-{role}"
+    state.ensure_dir_private(session_dir)
+    cmd = [bin_path, "--print", "--mode", "json", "--session-dir", str(session_dir)]
+    if role == "reviewer":
+        cmd += ["--no-approve", "--no-extensions", "--no-mcp", "--tools", PI_REVIEW_TOOLS]
+    if resume_session:
+        if not PI_SESSION_ID.fullmatch(resume_session):
+            raise SystemExit("Invalid Pi session ID.")
+        cmd += ["--session", resume_session]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--thinking", effort]
+
+    run = process.run_subprocess_managed(
+        cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
+        stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
+    )
+    return _agent_result("pi", run, parse_pi_jsonl(run.stdout_path, resume_session), model)

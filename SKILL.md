@@ -1,7 +1,7 @@
 ---
 name: agent-dispatch
 description: >-
-  主会话将编码、文档、调研、审计或迁移任务派发给外部 claude、codex 或 agy，
+  主会话将编码、文档、调研、审计或迁移任务派发给外部 claude、codex、agy 或 pi，
   直接运行验证命令，安排独立只读复核并终审交付。适用于用户要求跨 CLI 协作、
   独立 Git 工作树或文件范围审计的任务。被派发的子任务不得使用。
 ---
@@ -10,7 +10,7 @@ description: >-
 
 **仅主规划会话使用。** 如果你是被派发的 Worker / Reviewer，或 `AGENT_DISPATCH_DEPTH` 已设置且非零或无效，不得激活本技能或调用脚本。简单问答、小修直接完成；同类模型并行任务优先用宿主子 Agent。
 
-主会话负责定义目标、权限边界、验收标准和最终决策。Worker 默认 `claude`，Reviewer 默认 `codex`；可改用 `agy`，优先异构复核。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
+主会话负责定义目标、权限边界、验收标准和最终决策。Worker 和 Reviewer 默认都用 `claude`（Claude Code），也可分别改用 `codex`、`agy` 或 `pi`。用户指定两者都用 Pi 时，在 `init` 加 `--worker pi --reviewer pi`。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
 
 ## 1. 选工作目录，明确验收标准
 

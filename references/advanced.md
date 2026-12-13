@@ -33,9 +33,11 @@ dispatch prune [--older-than-days N] [--dry-run]
 | `claude` | 默认读取项目与用户配置；缺失或为 `default`、`manual`、`plan` 时用 `acceptEdits` | `plan` 并禁用常见编辑工具 |
 | `codex` | `workspace-write`，不请求审批 | `read-only`，不请求审批 |
 | `agy` | 默认 `auto` | `plan` 并启用 CLI 沙箱 |
+| `pi` | 沿用 Pi 的工具和信任配置 | 仅开放 `read,grep,find,ls`，禁用扩展、MCP 和受信任设置控制的项目资源 |
 
 - `--permission-mode` 只适用于 Claude（`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan`、`bypassPermissions`）及 agy（`accept-edits`、`auto`、`plan`）。Claude 的 `bypassPermissions` 跳过权限检查，只能在可信隔离环境使用。检查 `permission_denials`，不要为跑测试直接放宽权限。
-- 通常省略 `--model`、`--effort`。Claude 和 agy 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`；Codex 以所选模型支持的值为准。
+- 通常省略 `--model`、`--effort`。Claude、agy 和 Pi 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`，Pi 还支持 `off`、`minimal`（映射到 `--thinking`）。Codex 以所选模型支持的值为准。
+- Pi 使用 `--print --mode json`。会话按任务保存在 `pi-worker/` 和 `pi-reviewer/`，返工和复审按对应会话 ID 续接。Pi 即使请求失败也可能返回退出码 `0`，需检查 `status` 和 `warnings`。调度器要求收到正常的 `agent_settled` 和 `stopReason=stop` 的最终助手文本，审核结果还要通过 JSON 校验。
 - `work` 新开会话，`--extra` / `--extra-file` 只补充本轮提示。`rework` 默认沿用最近 Worker 的 Agent，同 Agent 时默认沿用权限策略。`--fresh` 重开会话，不重置工作区。例：`dispatch rework "$id" --agent claude --fresh --feedback '仅修复解析器，保留测试'`。
 - 续接仅检查相应角色的最近一轮，不向前找旧成功轮次。任务、目录、Agent 须匹配，上一轮须完成且有会话 ID；`review --resume` 还要求只读策略相同、Schema 合法、审计完整且无意外改动。无法续接时检查 `*_resume_fallback` 和 `resumed_from_round`。
 - `work` / `rework` 默认超时 900 秒，`review` 600 秒。`verify` 依次用 `/bin/sh -c` 执行各条 `--cmd`，每条默认 300 秒，外层等待时间要覆盖整轮。只执行审核过的命令。

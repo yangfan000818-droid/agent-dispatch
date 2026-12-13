@@ -156,12 +156,60 @@ class ProtocolTests(unittest.TestCase):
         data = b'{"event":"result","result":{"response":null,"result":"fallback"}}\n'
         self.assertEqual(self.invoke("agy", data)["result_text"], "fallback")
 
+    def test_pi_terminal_response_and_retries(self):
+        samples = SAMPLES["pi"]
+        _, progress, final, settled = samples["success"].split(b"\n")[:4]
+        for data in (
+            final + b"\n" + settled,
+            samples["missing_terminal"] + settled,
+            samples["success"].replace(b'"aborted": false', b'"aborted": true'),
+            samples["success"].replace(MESSAGE.encode(), b" "),
+            samples["success"].removesuffix(settled + b"\n"),
+            samples["success"] + b'{"type":"auto_retry_end","success":false}',
+            samples["success"] + b'{"type":"agent_start"}',
+        ):
+            with self.subTest(data=data):
+                self.assertTrue(self.invoke("pi", data)["is_error"])
+        for reason in ("error", "aborted", "length", "pending", "toolUse"):
+            with self.subTest(reason=reason):
+                result = self.invoke("pi", samples["success"].replace(b'"stop"', json.dumps(reason).encode()))
+                self.assertEqual(result["exit_code"], 0)
+                self.assertTrue(result["is_error"])
+                self.assertIn(reason, " ".join(result["errors"]))
+        retried = samples["error"] + b'{"type":"agent_start"}\n' + b"\n".join((progress, final, settled))
+        self.assertFalse(self.invoke("pi", retried)["is_error"])
+        mismatch = self.invoke("pi", samples["success"], options={"resume_session": "another-id"})
+        self.assertTrue(mismatch["is_error"])
+
+    def test_pi_role_tools_and_sessions(self):
+        for role in ("worker", "reviewer"):
+            for session in (None, SESSION_ID):
+                options = {"model": "provider/model", "effort": "minimal", "resume_session": session}
+                self.invoke("pi", SAMPLES["pi"]["success"], role=role, options=options)
+                cmd = self.command
+                self.assertIn("--print", cmd)
+                self.assertEqual(cmd[cmd.index("--mode") + 1], "json")
+                self.assertEqual(cmd[cmd.index("--model") + 1], "provider/model")
+                self.assertEqual(cmd[cmd.index("--thinking") + 1], "minimal")
+                self.assertEqual(cmd[cmd.index("--session-dir") + 1], str(self.cwd / f"pi-{role}"))
+                self.assertEqual("--session" in cmd, bool(session))
+                if session:
+                    self.assertEqual(cmd[cmd.index("--session") + 1], session)
+                if role == "reviewer":
+                    self.assertEqual(cmd[cmd.index("--tools") + 1], "read,grep,find,ls")
+                    self.assertIn("--no-extensions", cmd)
+                    self.assertIn("--no-mcp", cmd)
+                    self.assertIn("--no-approve", cmd)
+        with self.assertRaises(SystemExit):
+            self.invoke("pi", SAMPLES["pi"]["success"], options={"resume_session": "../other.jsonl"})
+
 
 class TestEffort(DispatchTestBase):
     def test_effort_and_claude_model_fallback(self):
         self.assertEqual(agents.validate_effort("none", "agy"), "none")
         self.assertEqual(agents.validate_effort("custom", "codex"), "custom")
-        for agent, effort in (("agy", "custom"), ("claude", "none")):
+        self.assertEqual(agents.validate_effort("off", "pi"), "off")
+        for agent, effort in (("agy", "custom"), ("claude", "none"), ("pi", "none")):
             with self.assertRaises(SystemExit):
                 agents.validate_effort(effort, agent)
         settings = self.tmp_path / ".claude/settings.json"
@@ -281,6 +329,16 @@ class TestParsingAndConsistency(unittest.TestCase):
         self.assertTrue(any("low-severity finding" in w for w in adv_req))
 
 class TestAgentConfiguration(DispatchTestBase):
+    def test_pi_configured_model(self):
+        settings = self.tmp_path / "settings.json"
+        with mock.patch.dict(os.environ, PI_CODING_AGENT_DIR=str(self.tmp_path)):
+            settings.write_text('{"defaultProvider":"local","defaultModel":"group/model"}')
+            self.assertEqual(agents.detect_configured_model("pi"), "local/group/model")
+            settings.write_text('{"defaultModel":"standalone"}')
+            self.assertEqual(agents.detect_configured_model("pi"), "standalone")
+            settings.write_text('{"defaultProvider":"local"}')
+            self.assertIsNone(agents.detect_configured_model("pi"))
+
     def test_invoke_agy_uses_stdin_stream_json_and_sandbox(self) -> None:
         captured = {}
 
@@ -385,7 +443,7 @@ class TestLiveCliSmoke(unittest.TestCase):
             lifecycle.cmd_doctor(argparse.Namespace(cwd=str(SKILL_DIR)))
         doc = json.loads(buf.getvalue())
         self.assertEqual(doc["claude_default_permission_mode"], agents.detect_claude_default_permission_mode(SKILL_DIR))
-        for agent in ("claude", "codex", "agy"):
+        for agent in ("claude", "codex", "agy", "pi"):
             self.assertEqual(doc["configured_models"][agent], agents.detect_configured_model(agent))
             self.assertEqual(doc["tools"][agent]["path"], state.resolve_bin(agent))
         stream_flags = ("--output-format", "--json-schema", "--disable-slash-commands", "--effort", "--model", "stream-json")
@@ -399,6 +457,8 @@ class TestLiveCliSmoke(unittest.TestCase):
             ("codex", [*codex_exec, "resume"], schema_flags),
             ("codex", [*codex_exec, "review"], (*exec_flags, "--uncommitted")),
             ("agy", [], (*stream_flags, "--input-format", "--mode", "--sandbox", "--conversation")),
+            ("pi", ["--no-approve", "--no-extensions", "--no-mcp"],
+             ("--print", "--mode", "--model", "--thinking", "--session-dir", "--session", "--tools")),
         ):
             bin_path = state.resolve_bin(cli_name)
             with self.subTest(cli=cli_name, args=check_args):

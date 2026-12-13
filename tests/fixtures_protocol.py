@@ -51,4 +51,15 @@ SAMPLES = {
         {"event": "result", "result": {"status": "SUCCESS", "response": MESSAGE, "usage": USAGE}},
         {"event": "result", "result": {"status": "ERROR", "error": ERROR}},
     ),
+    "pi": _samples(
+        {"type": "session", "id": SESSION_ID},
+        {"type": "message_end", "message": {"role": "assistant", "stopReason": "toolUse",
+                                            "content": [{"type": "text", "text": "Working"}]}},
+        {"type": "agent_settled", "aborted": False},
+        {"type": "message_end", "message": {"role": "assistant", "stopReason": "error", "errorMessage": ERROR}},
+        final_message={"type": "message_end", "message": {
+            "role": "assistant", "model": MODEL, "usage": USAGE, "stopReason": "stop",
+            "content": [{"type": "thinking", "thinking": "ignored"}, {"type": "text", "text": MESSAGE}],
+        }},
+    ),
 }
