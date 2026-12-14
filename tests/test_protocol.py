@@ -32,6 +32,7 @@ class ProtocolTests(unittest.TestCase):
     def invoke(self, agent, data, *, final=None, role="reviewer", options=None, **overrides):
         def run(cmd, *, stdout_path, stderr_path, progress_label, **kwargs):
             self.command = cmd
+            self.assertIs(kwargs["on_heartbeat"], options.get("on_heartbeat"))
             self.assertEqual((stdout_path, stderr_path, progress_label), (self.stdout, self.stderr, "test"))
             if data is not None:
                 stdout_path.write_bytes(data)
@@ -55,6 +56,11 @@ class ProtocolTests(unittest.TestCase):
                 "prompt", self.cwd, role, "task", stdout_path=self.stdout,
                 stderr_path=self.stderr, progress_label="test", **options,
             )
+
+    def test_agent_heartbeat_forwarding(self):
+        for agent in agents.AGENT_NAMES:
+            with self.subTest(agent=agent):
+                self.invoke(agent, SAMPLES[agent]["success"], options={"on_heartbeat": mock.Mock()})
 
     def test_review_flags_fresh_and_resumed(self):
         for session in (None, SESSION_ID):
@@ -342,7 +348,8 @@ class TestAgentConfiguration(DispatchTestBase):
     def test_invoke_agy_uses_stdin_stream_json_and_sandbox(self) -> None:
         captured = {}
 
-        def fake_run(cmd, *, input_text, cwd, env, timeout):
+        def fake_run(cmd, *, input_text, cwd, env, timeout, on_heartbeat):
+            self.assertIsNone(on_heartbeat)
             captured["cmd"] = cmd
             captured["input_text"] = input_text
             ndjson = "\n".join(

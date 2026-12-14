@@ -59,6 +59,20 @@ class TestProgress(DispatchTestBase):
             progress.write(self.record, "finished", 30)
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_symlinked_task_or_state_directory(self):
+        progress.write(self.record, "preparing", 30)
+        original = self.path.read_bytes()
+        for directory in (self.path.parent, self.state_home):
+            with self.subTest(directory=directory):
+                target = directory.with_suffix(".real")
+                directory.rename(target)
+                directory.symlink_to(target, target_is_directory=True)
+                self.assertIsNone(progress.read(self.task))
+                progress.write(self.record, "finished", 30)
+                self.assertEqual(self.path.read_bytes(), original)
+                directory.unlink()
+                target.rename(directory)
+
     def test_unavailable_or_mismatched_progress(self):
         self.assertIsNone(progress.read(self.task))
         progress.write(self.record, "agent_running", 30)
@@ -77,7 +91,7 @@ class TestProgress(DispatchTestBase):
 
     def test_heartbeat_age_disabled_and_finished(self):
         now = datetime(2026, 12, 14, 8, 1, 1, tzinfo=timezone.utc)
-        for interval, stage, expected in ((31, "agent_running", "61s ago"),
+        for interval, stage, expected in ((30.5, "agent_running", "61s ago"),
                                           (30, "agent_running", "no recent heartbeat"),
                                           (0, "agent_running", "disabled"), (30, "finished", "finished")):
             with self.subTest(interval=interval, stage=stage), mock.patch.object(
@@ -85,7 +99,7 @@ class TestProgress(DispatchTestBase):
                 progress.write(self.record, stage, interval)
                 text = progress.describe(progress.read(self.task), now)
                 self.assertIn(expected, text)
-                if interval == 0 or stage == "finished":
+                if expected != "no recent heartbeat":
                     self.assertNotIn("no recent heartbeat", text)
 
     def test_verify_progress_and_corrupt_resume_fallback(self):

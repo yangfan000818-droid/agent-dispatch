@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Optional
 
-from . import agents, parsing, process, prompts, state, workspace
+from . import agents, parsing, process, progress, prompts, state, workspace
 
 
 WORKER_ROLES = ("work", "rework")
@@ -214,13 +214,18 @@ class RoundRunner:
             self.record["head"] = hashlib.sha256(files).hexdigest()
         return snapshot
 
+    def _publish(self, stage: str) -> None:
+        progress.write(self.record, stage, self.heartbeat_sec)
+
     def run(self) -> dict:
         self.before = self._snapshot("pre")
         self.record["started_at"] = state.utc_now()
         self.task["rounds"].append(self.record)
         state.save_state(self.task)
         started = time.monotonic()
+        self.heartbeat_sec = process.heartbeat_interval()
         try:
+            self._publish("preparing")
             if self.role == "verify":
                 self._verify()
             else:
@@ -234,6 +239,7 @@ class RoundRunner:
             self.warnings.append(state.redact_secrets(str(exc))[:1000])
         finally:
             try:
+                self._publish("capturing_snapshot")
                 self._observe_changes()
             except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 self.warnings.append("post_snapshot_failed: " + state.redact_secrets(str(exc))[:1000])
@@ -241,6 +247,7 @@ class RoundRunner:
                     self._failure("audit")
             self.record.update(finished_at=state.utc_now(), duration_sec=round(time.monotonic() - started, 2))
             state.save_state(self.task)
+            self._publish("finished")
         output = dict(self.record)
         if self.role == "review":
             output["review"] = self.review if self.record["status"] == "completed" else None
@@ -274,11 +281,13 @@ class RoundRunner:
         self.record["output_complete"] = True
         env = state.make_child_env("verifier", self.task["task_id"])
         for index, command in enumerate(self.args.cmd, 1):
+            self._publish("verifying")
             run = process.run_subprocess_managed(
                 ["/bin/sh", "-c", command], input_text=None, cwd=self.cwd, env=env,
                 timeout=self.args.timeout, stdout_path=Path(f"{self.prefix}-c{index}.stdout"),
                 stderr_path=Path(f"{self.prefix}-c{index}.stderr"),
                 progress_label=f"verify R{self.number} [{index}/{len(self.args.cmd)}]",
+                on_heartbeat=lambda: self._publish("verifying"),
             )
             commands.append(_verify_command(command, run))
             if not run.output_complete:
@@ -324,6 +333,7 @@ class RoundRunner:
             model=self.args.model, effort=self.args.effort, timeout=self.args.timeout,
             stdout_path=Path(self.artifacts["stdout"]), stderr_path=Path(self.artifacts["stderr"]),
             progress_label=f"{self.role} R{self.number} ({self.agent})",
+            on_heartbeat=lambda: self._publish("agent_running"),
         )
         if self.agent == "codex":
             self.artifacts["last_message"] = f"{self.prefix}-last.md"
@@ -343,6 +353,7 @@ class RoundRunner:
         self.artifacts.update(prompt=f"{self.prefix}-prompt.md", stdout=f"{self.prefix}.stdout",
                               stderr=f"{self.prefix}.stderr", output=f"{self.prefix}.md")
         state.write_private_text(Path(self.artifacts["prompt"]), prompt)
+        self._publish("agent_running")
         result = self._invoke(prompt)
         for key in ("exit_code", "session_id", "models_used", "cost_usd", "usage", "permission_denials",
                     "output_complete"):

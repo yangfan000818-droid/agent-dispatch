@@ -308,10 +308,11 @@ class TestStreamingAndProgress(DispatchTestBase):
         # AGENT_DISPATCH_PROGRESS=0 silences stderr while stdout_file still streams
         quiet_log = self.tmp_path / "quiet.raw"
         quiet_err = io.StringIO()
+        heartbeat = mock.Mock(side_effect=OSError("progress unavailable"))
         with mock.patch.dict(os.environ, {"AGENT_DISPATCH_PROGRESS": "0"}, clear=False):
             with redirect_stderr(quiet_err):
                 result = process.run_subprocess_managed(
-                    [sys.executable, "-c", "print('quiet-ok')"],
+                    [sys.executable, "-c", "import time; time.sleep(0.2); print('quiet-ok')"],
                     input_text=None,
                     cwd=self.tmp_path,
                     env=os.environ.copy(),
@@ -320,7 +321,9 @@ class TestStreamingAndProgress(DispatchTestBase):
                     stderr_path=self.tmp_path / "quiet.err",
                     progress_label="work R1 (claude)",
                     heartbeat_sec=0.05,
+                    on_heartbeat=heartbeat,
                 )
+        self.assertGreater(heartbeat.call_count, 0)
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(quiet_err.getvalue(), "")
         self.assertIn("quiet-ok", quiet_log.read_text(encoding="utf-8"))

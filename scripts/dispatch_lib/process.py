@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import selectors
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import BinaryIO, Dict, List, Optional
+from typing import BinaryIO, Callable, Dict, List, Optional
 
 from . import state
 
@@ -66,16 +67,22 @@ def _signal_group(pid: int, signum: int) -> bool:
         return False
 
 
+def heartbeat_interval() -> float:
+    try:
+        interval = float(os.getenv("AGENT_DISPATCH_HEARTBEAT_SEC", "30"))
+    except ValueError:
+        return 30
+    return max(0, interval) if math.isfinite(interval) else 0
+
+
 def run_subprocess_managed(
     cmd: List[str], *, input_text: Optional[str], cwd: Path, env: Dict[str, str], timeout: float,
     stdout_path: Path, stderr_path: Path, progress_label: str, heartbeat_sec: Optional[float] = None,
+    on_heartbeat: Optional[Callable[[], None]] = None,
 ) -> ProcessResult:
     enabled = os.getenv("AGENT_DISPATCH_PROGRESS", "1").strip().lower() not in ("0", "off", "no", "false")
     if heartbeat_sec is None:
-        try:
-            heartbeat_sec = float(os.getenv("AGENT_DISPATCH_HEARTBEAT_SEC", "30"))
-        except ValueError:
-            heartbeat_sec = 30
+        heartbeat_sec = heartbeat_interval()
 
     def progress(event: str, details: str) -> None:
         if enabled:
@@ -147,6 +154,9 @@ def run_subprocess_managed(
                     complete = False
                     break
                 if heartbeat_sec > 0 and now >= next_tick:
+                    if on_heartbeat is not None:
+                        with suppress(Exception, SystemExit):
+                            on_heartbeat()
                     progress("heartbeat", f"elapsed_sec={now-start:.1f} stdout={sizes['stdout']}B "
                              f"stderr={sizes['stderr']}B idle_sec={now-last_activity:.1f} {paths}")
                     next_tick = now + heartbeat_sec

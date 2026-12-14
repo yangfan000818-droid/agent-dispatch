@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from . import state, parsing, process
 
@@ -451,6 +451,7 @@ def invoke_claude(
     stdout_path: Path,
     stderr_path: Path,
     progress_label: str,
+    on_heartbeat: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("claude")
     if not bin_path:
@@ -485,6 +486,7 @@ def invoke_claude(
     run = process.run_subprocess_managed(
         cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
+        on_heartbeat=on_heartbeat,
     )
     return _agent_result("claude", run, parse_claude_output(run.stdout_path), model)
 
@@ -506,6 +508,7 @@ def invoke_codex(
     stdout_path: Path,
     stderr_path: Path,
     progress_label: str,
+    on_heartbeat: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("codex")
     if not bin_path:
@@ -536,6 +539,7 @@ def invoke_codex(
     run = process.run_subprocess_managed(
         cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
+        on_heartbeat=on_heartbeat,
     )
     return _agent_result("codex", run, parse_codex_jsonl(run.stdout_path, out_last_msg), model)
 
@@ -556,6 +560,7 @@ def invoke_agy(
     stdout_path: Path,
     stderr_path: Path,
     progress_label: str,
+    on_heartbeat: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("agy")
     if not bin_path:
@@ -582,6 +587,7 @@ def invoke_agy(
     run = process.run_subprocess_managed(
         cmd, input_text=stdin_payload, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
+        on_heartbeat=on_heartbeat,
     )
     parsed = parse_agy_stream_json(run.stdout_path, expect_schema=bool(json_schema_path))
     return _agent_result("agy", run, parsed, model)
@@ -600,6 +606,7 @@ def invoke_pi(
     stdout_path: Path,
     stderr_path: Path,
     progress_label: str,
+    on_heartbeat: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("pi")
     if not bin_path:
@@ -622,5 +629,6 @@ def invoke_pi(
     run = process.run_subprocess_managed(
         cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
+        on_heartbeat=on_heartbeat,
     )
     return _agent_result("pi", run, parse_pi_jsonl(run.stdout_path, resume_session), model)

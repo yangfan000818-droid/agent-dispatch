@@ -52,7 +52,7 @@ def write(record: dict, stage: str, heartbeat_sec: float) -> None:
     """Best-effort publication by the round owner while it holds both write locks."""
     try:
         path = state.task_dir_for(record["task_id"]) / "progress.json"
-        if path.parent.is_symlink() or path.is_symlink():
+        if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink():
             return
         data = {key: record[key] for key in IDENTITY}
         data.update(version=VERSION, pid=os.getpid(), stage=stage, message=MESSAGES[stage],
@@ -70,7 +70,7 @@ def read(task: dict) -> Optional[dict]:
         return None
     try:
         path = state.task_dir_for(task["task_id"]) / "progress.json"
-        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        if path.parent.parent.is_symlink() or path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             return None
         flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as stream:
@@ -80,7 +80,10 @@ def read(task: dict) -> Optional[dict]:
         if len(raw) > MAX_BYTES:
             return None
         data = json.loads(raw.decode("utf-8"))
-        if _valid(data, task["rounds"][-1]) and data["task_id"] == task["task_id"]:
+        latest = task["rounds"][-1]
+        if not _valid(data, latest) or data["task_id"] != task["task_id"]:
+            return None
+        if latest["status"] == "running" or data["stage"] == "finished":
             return data
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return None

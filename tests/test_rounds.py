@@ -3,11 +3,12 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 from unittest import mock
 
 from support import DispatchTestBase, _init_git_repo, _mock_process
-from dispatch_lib import agents, cli, lifecycle, process, prompts, state, workspace
+from dispatch_lib import agents, cli, lifecycle, process, progress, prompts, state, workspace
 
 
 class TestRounds(DispatchTestBase):
@@ -208,7 +209,9 @@ class TestRounds(DispatchTestBase):
         with redirect_stdout(io.StringIO()):
             args.func(args)
 
-        def run(cmd, *, input_text, cwd, env, timeout):
+        def run(cmd, *, input_text, cwd, env, timeout, on_heartbeat):
+            on_heartbeat()
+            self.assertEqual(progress.read(state.load_state("dual"))["stage"], "agent_running")
             role = env["AGENT_DISPATCH_ROLE"]
             session_id = f"{role}-id"
             self.assertEqual(cwd, self.repo.resolve())
@@ -239,6 +242,45 @@ class TestRounds(DispatchTestBase):
         self.assertEqual(self.calls, [("worker", False), ("reviewer", False), ("worker", True),
                                       ("reviewer", True), ("worker", False)])
 
+    def test_progress_only_under_round_guards(self):
+        with mock.patch.object(progress, "write", wraps=progress.write) as publish:
+            for guard in (state.task_lock("t1"), state.cwd_lock(self.repo)):
+                with guard, self.assertRaises(state.LockContentionError):
+                    self.command("work")
+            publish.assert_not_called()
+            with mock.patch.dict(os.environ, AGENT_DISPATCH_HEARTBEAT_SEC="0"):
+                self.command("work")
+            self.assertEqual([call.args[1] for call in publish.call_args_list],
+                             ["preparing", "agent_running", "capturing_snapshot", "finished"])
+        saved = progress.read(state.load_state("t1"))
+        self.assertEqual(saved["stage"], "finished")
+        self.assertEqual(saved["heartbeat_sec"], 0)
+        self.assertIn("periodic heartbeat disabled", self.handoff())
+
+    def test_verify_heartbeats_survive_quiet_mode_and_failed_final_write(self):
+        stages = []
+        write = state.write_private_text
+
+        def observe(path, text):
+            if path.name == "progress.json":
+                stage = json.loads(text)["stage"]
+                stages.append(stage)
+                if stage == "finished":
+                    raise OSError("disk full")
+            write(path, text)
+
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_PROGRESS="0", AGENT_DISPATCH_HEARTBEAT_SEC="0.05"), \
+                mock.patch.object(state, "write_private_text", side_effect=observe):
+            result = self.command("verify", "--cmd", "sleep 0.25")
+        self.assertEqual(self.logs, "")
+        self.assertGreater(stages.count("verifying"), 1)
+        self.assertEqual(stages[-2:], ["capturing_snapshot", "finished"])
+        self.assertEqual(result["outcome"], "PASS")
+        self.assertNotIn("stage", result)
+        task = state.load_state("t1")
+        self.assertEqual(task["rounds"][-1], result)
+        self.assertIsNone(progress.read(task))
+
     def test_running_round_blocks_overwrite(self):
         self.command("review")
         task = state.load_state("t1")
@@ -265,6 +307,7 @@ class TestRounds(DispatchTestBase):
                 self.assertEqual(scan.call_count, 2)
                 record = state.load_state("t1")["rounds"][-1]
                 self.assertEqual(record["status"], "interrupted")
+                self.assertEqual(progress.read(state.load_state("t1"))["stage"], "finished")
                 observation = record["observation"]
                 self.assertFalse(observation["audit_complete"])
                 self.assertEqual(observation["touched_files"], ["outside"])
