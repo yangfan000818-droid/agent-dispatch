@@ -50,6 +50,19 @@ def _resume_reason(previous: Optional[dict], record: dict) -> Optional[str]:
     return None
 
 
+def saved_resume_reason(task: dict, previous: dict) -> Optional[str]:
+    """Check the default continuation against saved metadata without CLI preflight."""
+    review = previous["role"] == "review"
+    agent = task["default_reviewer"] if review else previous.get("agent")
+    if agent not in agents.AGENT_NAMES:
+        return "unknown agent"
+    target = {"task_id": task["task_id"], "cwd": task["cwd"], "agent": agent,
+              "role": "review" if review else "rework"}
+    if review:
+        target["policy"] = agents.policy_settings(agent, Path(task["cwd"]), review=True, mode=None)
+    return _resume_reason(previous, target)
+
+
 def _diagnostics(entry: dict) -> dict:
     fields = ("round", "agent", "status", "outcome", "error_kind", "exit_code", "stderr_preview")
     evidence = {key: entry[key] for key in fields if key in entry}

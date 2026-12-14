@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from support import DispatchTestBase, _init_git_repo, _mock_process
-from dispatch_lib import agents, cli, process, prompts, state, workspace
+from dispatch_lib import agents, cli, lifecycle, process, prompts, state, workspace
 
 
 class TestRounds(DispatchTestBase):
@@ -55,6 +55,109 @@ class TestRounds(DispatchTestBase):
                 args.func(args)
         self.logs = logs.getvalue()
         return json.loads(output.getvalue())
+
+    def handoff(self):
+        args = self.parser.parse_args(["resume", "t1"])
+        with redirect_stdout(io.StringIO()) as output, \
+                mock.patch.object(workspace, "observe_workspace", side_effect=AssertionError), \
+                mock.patch.object(state, "cwd_lock", side_effect=AssertionError), \
+                mock.patch.object(state, "save_state", side_effect=AssertionError), \
+                mock.patch.object(state, "resolve_bin", side_effect=AssertionError):
+            args.func(args)
+        return output.getvalue()
+
+    def test_resume_idle_v2_and_short_shared_lock(self):
+        path = self.directory / "state.json"
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        self.assertFalse((self.directory / "progress.json").exists())
+        load = state.load_state
+
+        def locked_load(task_id):
+            with self.assertRaises(state.LockContentionError), state.task_lock(task_id):
+                self.fail("exclusive lock overlapped reader")
+            with state.task_lock(task_id, shared=True):
+                return load(task_id)
+
+        render = lifecycle._handoff_lines
+
+        def unlocked_render(task):
+            with state.task_lock("t1"):
+                return render(task)
+
+        with mock.patch.object(lifecycle, "_handoff_lines", side_effect=unlocked_render), \
+                mock.patch.object(state, "load_state", side_effect=locked_load) as read:
+            text = self.handoff()
+            read.assert_called_once_with("t1")
+        self.assertEqual(before, (path.read_bytes(), path.stat().st_mtime_ns))
+        for field in ("Test Task", str(self.repo.resolve()), str(self.directory), "progress: unavailable",
+                      "freshness: not_checked", "dispatch work t1"):
+            self.assertIn(field, text)
+        self.assertEqual(self.calls, [])
+
+    def test_resume_busy_never_loads_task(self):
+        with state.task_lock("t1"), mock.patch.object(state, "load_state", side_effect=AssertionError):
+            text = self.handoff()
+        self.assertIn("dispatch operation active", text)
+        self.assertIn("retry dispatch resume t1", text)
+        self.assertNotIn("Test Task", text)
+        self.assertNotIn("progress", text)
+
+    def test_resume_free_lock_any_running_round_blocks_actions(self):
+        self.command("work")
+        self.command("verify", "--cmd", "true")
+        task = state.load_state("t1")
+        task["rounds"][0].update(status="running", outcome=None, warnings=["saved warning"])
+        state.save_state(task)
+        text = self.handoff()
+        self.assertIn("R1 work running", text)
+        self.assertIn("saved warning", text)
+        self.assertIn("blocked", text)
+        self.assertNotIn("dispatch ", text)
+        self.assertEqual(state.load_state("t1"), task)
+
+    def test_resume_saved_evidence_needs_explicit_refresh(self):
+        self.command("verify", "--cmd", "true")
+        self.command("review")
+        (self.repo / "edited").write_text("changed")
+        text = self.handoff()
+        for field in ("R1 verify completed PASS", "R2 review completed PASS", "sample-session", "Review summary: reviewed",
+                      "freshness: not_checked", "dispatch status t1 --refresh"):
+            self.assertIn(field, text)
+        self.assertNotIn("dispatch review", text)
+        with mock.patch.object(state, "task_lock", side_effect=AssertionError), \
+                mock.patch.object(state, "cwd_lock", side_effect=AssertionError):
+            evidence = self.command("status", "--refresh")["evidence_summary"]
+        self.assertEqual(evidence["review"]["freshness"], "stale")
+        self.assertEqual(evidence["verify"]["freshness"], "stale")
+
+    def test_resume_only_latest_role_sessions_qualify(self):
+        self.command("work", "--agent", "agy")
+        self.command("review")
+        self.command("rework", "--feedback", "fix")
+        self.command("review")
+        task = state.load_state("t1")
+        worker, review = task["rounds"][-2:]
+        for verdict in ("PASS", "REQUEST_CHANGES", "BLOCKED"):
+            review["outcome"] = verdict
+            state.save_state(task)
+            text = self.handoff()
+            self.assertIn("Worker R3 eligible", text)
+            self.assertIn("Reviewer R4 eligible", text)
+        for record, changes, label in (
+            (worker, {"status": "failed", "outcome": "ERROR"}, "Worker"),
+            (worker, {"session_id": None}, "Worker"),
+            (worker, {"cwd": "/other"}, "Worker"),
+            (review, {"agent": "agy"}, "Reviewer"),
+            (review, {"policy": {}}, "Reviewer"),
+            (review, {"schema_valid": False}, "Reviewer"),
+            (review, {"observation": {"audit_complete": False, "unexpected_edits": []}}, "Reviewer"),
+            (review, {"observation": {"audit_complete": True, "unexpected_edits": ["x"]}}, "Reviewer"),
+        ):
+            with self.subTest(changes=changes), mock.patch.dict(record, changes):
+                state.save_state(task)
+                text = self.handoff()
+                self.assertIn(f"{label} R{record['round']} ineligible", text)
+                self.assertNotRegex(text, rf"{label} R\d+ eligible")
 
     def test_ordered_rounds_and_resumption(self):
         self.results = {"result_text": "initial work"}

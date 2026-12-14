@@ -51,6 +51,10 @@ def effective_policy(agent: str, cwd: Path, *, review: bool, mode: Optional[str]
     validate_effort(effort, agent)
     if agent not in AGENT_NAMES or not state.resolve_bin(agent):
         raise SystemExit(f"`{agent}` CLI not found in PATH.")
+    return policy_settings(agent, cwd, review=review, mode=mode)
+
+
+def policy_settings(agent: str, cwd: Path, *, review: bool, mode: Optional[str]) -> dict:
     sandbox = None
     if agent == "codex":
         sandbox = "read-only" if review else "workspace-write"

@@ -243,13 +243,14 @@ def acquire_lock(
 
 
 @contextmanager
-def task_lock(task_id: str, *, wait_sec: float = 0.0) -> Iterator[None]:
+def task_lock(task_id: str, *, shared: bool = False, wait_sec: float = 0.0) -> Iterator[None]:
     root = get_state_root()
     ensure_dir_private(root)
     valid_id = validate_task_id(task_id)
     with acquire_lock(
         root / ".locks" / f"task-{valid_id}.lock",
         f"Task {valid_id}",
+        shared=shared,
         wait_sec=wait_sec,
     ):
         yield

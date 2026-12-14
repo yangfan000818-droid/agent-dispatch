@@ -147,7 +147,7 @@ class TestStateDirAndLocks(DispatchTestBase):
         self.assertEqual(item["status"], "[legacy v1 - unsupported]")
         self.assertEqual(item["worktree_path"], "/old/tree")
         for command in (lifecycle.cmd_status, lifecycle.cmd_cleanup, lifecycle.cmd_apply,
-                        lifecycle.cmd_report, lifecycle.cmd_diff):
+                        lifecycle.cmd_report, lifecycle.cmd_diff, lifecycle.cmd_resume):
             with self.subTest(command=command), self.assertRaises(SystemExit) as raised:
                 command(argparse.Namespace(task_id="legacy"))
             self.assertIn(str(directory), str(raised.exception))

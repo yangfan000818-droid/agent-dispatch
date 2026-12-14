@@ -14,6 +14,7 @@ from .lifecycle import (
     cmd_list,
     cmd_prune,
     cmd_report,
+    cmd_resume,
     cmd_status,
 )
 from .rounds import cmd_round
@@ -107,6 +108,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_diff.add_argument("task_id")
     sp_diff.add_argument("--stat", action="store_true", help="Output JSON change summary instead of diff")
     sp_diff.set_defaults(func=cmd_diff)
+
+    sp_resume = sub.add_parser(
+        "resume", help="Show saved handoff without scanning the workspace or starting a round",
+        description="Briefly share the task lock to read saved metadata. Concurrent exclusive commands "
+                    "can fail immediately with LockContentionError, and prune can skip this task.",
+    )
+    sp_resume.add_argument("task_id")
+    sp_resume.set_defaults(func=cmd_resume)
 
     sp_status = sub.add_parser("status", help="Show task status JSON")
     sp_status.add_argument("task_id")

@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import agents, state as store, workspace, worktree
+from . import agents, rounds, state as store, workspace, worktree
 
 _DOCTOR_SIZE_ENTRY_LIMIT = 10_000
 
@@ -669,6 +669,67 @@ def _inspect(state: dict, refresh: bool = False) -> dict:
         "warnings": delta.get("warnings", []),
         "task_dir": str(store.task_dir_for(state["task_id"])),
     }
+
+
+def _handoff_lines(state: dict) -> list[str]:
+    task_id = state["task_id"]
+    records = state["rounds"]
+    summary = _round_summary(state)
+    worker = summary["latest_worker"]
+    review = summary["latest_review"]
+    lines = [
+        f"{task_id} — {state['title']}", f"Source: {state['source_cwd']}", f"Workspace: {state['cwd']}",
+        f"Task directory: {store.task_dir_for(task_id)}", "Runtime progress: unavailable",
+        "Saved rounds (latest per role) — evidence freshness: not_checked",
+    ]
+    if not records:
+        lines.append("No rounds yet.")
+    latest = {entry["round"] for entry in (worker, review, summary["latest_verify"]) if entry}
+    for record in records:
+        if record["round"] in latest or record["status"] == "running":
+            label = "Last" if record is records[-1] else "Saved"
+            lines.append(f"{label}: R{record['round']} {record['role']} {record['status']} "
+                         f"{record['outcome'] or '-'} agent={record.get('agent') or '-'} "
+                         f"session={record.get('session_id') or '-'}")
+    if review and review.get("summary"):
+        lines.append(f"Review summary: {review['summary']}")
+    for warning in state["baseline"]["warnings"]:
+        lines.append(f"Baseline warning: {warning}")
+    for record in records:
+        for warning in record.get("warnings", []):
+            lines.append(f"R{record['round']} warning: {warning}")
+    if _audit_incomplete(state):
+        lines.append("Warning: incomplete audit")
+
+    tree = state.get("worktree") or {}
+    if any(record["status"] == "running" for record in records):
+        lines.append("Next: task blocked by saved running state. Inspect processes and workspace. "
+                     "A free lock does not prove the child stopped. Leave blocked or start a new task "
+                     "from current files only after confirming all writers stopped.")
+    elif tree.get("applied") or tree.get("cleaned"):
+        lines.append("Next: worktree already applied or cleaned. Start a new task for further changes.")
+    else:
+        for label, role, previous in (("Worker", "rework", worker), ("Reviewer", "review --resume", review)):
+            if not previous:
+                continue
+            reason = rounds.saved_resume_reason(state, previous)
+            eligibility = f"ineligible ({reason})" if reason else "eligible"
+            lines.append(f"{label} R{previous['round']} {eligibility} for {role} session reuse")
+        if records:
+            lines.append(f"Next: confirm no round is active, then check freshness with dispatch status {task_id} --refresh")
+        else:
+            lines.append(f"Next: dispatch work {task_id}")
+    return lines
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    try:
+        with store.task_lock(args.task_id, shared=True):
+            state = store.load_state(args.task_id)
+    except store.LockContentionError:
+        print(f"{args.task_id}: dispatch operation active; retry dispatch resume {args.task_id}")
+        return
+    print("\n".join(_handoff_lines(state)))
 
 
 def cmd_status(args: argparse.Namespace) -> None:
