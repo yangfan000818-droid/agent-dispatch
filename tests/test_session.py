@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from unittest import mock
+
+from support import DispatchTestBase
+from dispatch_lib import board, cli, progress, state, workspace
+
+
+class TestMainSession(DispatchTestBase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="", CODEX_THREAD_ID="thread-a",
+                              CODEX_SESSION_ID="fallback")
+        env.start()
+        self.addCleanup(env.stop)
+        super().setUp()
+        self.repo = self.tmp_path / "repo"
+        self.repo.mkdir()
+        self.parser = cli.build_parser()
+
+    def command(self, *argv):
+        args = self.parser.parse_args(argv)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            args.func(args)
+        return output.getvalue()
+
+    def init(self, name, *flags):
+        return json.loads(self.command("init", "--cwd", str(self.repo), "--task-id", name,
+                                       "--title", name, "--spec", "test", *flags))
+
+    def ids(self, *flags):
+        return {row["task_id"] for row in json.loads(self.command("list", *flags))}
+
+    def test_same_directory_different_sessions_and_explicit_override(self):
+        self.assertEqual(self.init("alpha")["main_session_id"], "thread-a")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="thread-b"):
+            self.init("beta")
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="manual"):
+            self.init("gamma")
+            self.init("delta", "--session", "thread-a")
+            self.assertEqual(self.ids("--current-session"), {"gamma"})
+        self.assertEqual(self.ids(), {"alpha", "beta", "gamma", "delta"})
+        self.assertEqual(self.ids("--current-session"), {"alpha", "delta"})
+        self.assertEqual(self.ids("--session", "thread-b"), {"beta"})
+        self.assertEqual(self.ids("--current-session", "--active-worktrees"), set())
+        self.assertIn("alpha", self.command("board"))
+        self.assertNotIn("beta", self.command("board", "--details"))
+        self.assertIn("beta", self.command("board", "--all"))
+        self.assertNotIn("alpha", self.command("board", "--session", "thread-b"))
+
+    def test_no_session_never_broadens_explicit_filter(self):
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
+            self.assertEqual(self.init("fallback-task")["main_session_id"], "fallback")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
+            self.assertNotIn("main_session_id", self.init("old"))
+            self.assertIn("old", self.command("board"))
+            for command in ("list", "board"):
+                with self.assertRaisesRegex(SystemExit, "--session"):
+                    self.command(command, "--current-session")
+            with self.assertRaises(SystemExit):
+                self.command("attach", "old")
+            with self.assertRaises(SystemExit):
+                self.init("invalid", "--session", " ")
+        self.assertEqual(self.ids("--current-session"), set())
+        self.assertNotIn("old", self.command("board"))
+        self.command("attach", "old")
+        self.assertEqual(self.ids("--current-session"), {"old"})
+
+    def test_handoff_is_explicit_and_locked(self):
+        self.init("alpha")
+        original = state.load_state("alpha")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="thread-b"):
+            self.command("resume", "alpha")
+            self.command("status", "alpha")
+            self.assertEqual(state.load_state("alpha"), original)
+            with self.assertRaises(SystemExit):
+                self.command("finish", "alpha")
+            with state.task_lock("alpha"):
+                with self.assertRaises(state.LockContentionError):
+                    self.command("attach", "alpha")
+            self.command("attach", "alpha")
+            self.assertEqual(self.ids("--current-session"), {"alpha"})
+        self.assertEqual(self.ids("--current-session"), set())
+        saved = state.load_state("alpha")
+        self.assertEqual(saved["baseline"], original["baseline"])
+        self.assertEqual(saved["rounds"], original["rounds"])
+        saved["rounds"].append(dict(round=1, role="verify", status="running", outcome=None, observation={}))
+        state.save_state(saved)
+        for command in ("attach", "finish"):
+            with self.assertRaisesRegex(SystemExit, "running"):
+                self.command(command, "alpha", "--session", "thread-b")
+        self.assertEqual(state.load_state("alpha"), saved)
+
+    def test_finish_hides_only_from_active_session_and_new_round_reopens(self):
+        self.init("alpha")
+        self.command("verify", "alpha", "--cmd", "true")
+        self.assertEqual(self.ids("--current-session"), {"alpha"})
+        self.command("finish", "alpha")
+        self.assertEqual(self.ids("--current-session"), set())
+        self.assertNotIn("alpha", self.command("board"))
+        self.assertIn("alpha", self.command("board", "--include-finished"))
+        self.assertEqual(self.ids("--current-session", "--include-finished"), {"alpha"})
+        self.assertEqual(self.ids(), {"alpha"})
+        self.command("verify", "alpha", "--cmd", "true")
+        self.assertEqual(self.ids("--current-session"), {"alpha"})
+
+    def test_attach_reopens_finished_task_in_selected_session(self):
+        self.init("alpha")
+        for target in ("thread-a", "thread-b"):
+            with self.subTest(target=target):
+                self.command("finish", "alpha")
+                self.assertNotIn("alpha", self.command("board"))
+                with mock.patch.dict(os.environ, CODEX_THREAD_ID=target):
+                    self.command("attach", "alpha")
+                    self.assertNotIn("session_finished_round", state.load_state("alpha"))
+                    self.assertEqual(self.ids("--current-session"), {"alpha"})
+                    self.assertIn("alpha", self.command("board", "--current-session"))
+        self.assertEqual(self.ids("--current-session"), set())
+
+    def test_watch_filters_before_progress_and_reloads_membership(self):
+        self.init("alpha")
+        self.init("beta", "--session", "thread-b")
+        saved = state.load_state("alpha")
+        reads = []
+
+        def tick(seconds):
+            if reads == ["alpha", "beta"]:
+                raise KeyboardInterrupt
+            self.assertEqual(reads, ["alpha"])
+            self.command("attach", "alpha", "--session", "thread-b")
+            self.command("attach", "beta")
+
+        with mock.patch.object(board.time, "sleep", side_effect=tick), \
+                mock.patch.object(progress, "read", side_effect=lambda task: reads.append(task["task_id"])), \
+                mock.patch.object(workspace, "observe_workspace", side_effect=AssertionError), \
+                mock.patch.object(state, "cwd_lock", side_effect=AssertionError):
+            text = self.command("board", "--details", "--watch")
+        self.assertEqual(reads, ["alpha", "beta"])
+        self.assertEqual(text.count("alpha | alpha |"), 1)
+        self.assertEqual(text.count("beta | beta |"), 1)
+        self.assertEqual(state.load_state("alpha")["rounds"], saved["rounds"])

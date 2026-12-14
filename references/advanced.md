@@ -30,7 +30,7 @@
 ```text
 dispatch doctor [--cwd DIR]
 dispatch init [--cwd DIR] --title TEXT (--spec TEXT | --spec-file FILE)
-              [--kind general|code|docs|research] [--scope GLOBS] [--task-id ID]
+              [--kind general|code|docs|research] [--scope GLOBS] [--task-id ID] [--session SID]
               [--worker AGENT] [--reviewer AGENT] [--worktree [--base-ref REF]]
 dispatch work ID [--agent AGENT] [--model M] [--effort E] [--permission-mode P]
                  [--extra TEXT | --extra-file FILE] [--timeout SEC]
@@ -38,7 +38,11 @@ dispatch verify ID --cmd CMD [--cmd CMD ...] [--readonly] [--timeout SEC]
 dispatch review ID [--agent AGENT] [--model M] [--effort E] [--focus TEXT] [--resume] [--timeout SEC]
 dispatch rework ID (--feedback TEXT | --feedback-file FILE) [--agent AGENT] [--fresh]
                    [--model M] [--effort E] [--permission-mode P] [--timeout SEC]
-dispatch list [--active-worktrees]
+dispatch list [--active-worktrees] [--current-session | --session SID] [--include-finished]
+dispatch board [--current-session | --session SID | --all] [--include-finished] [--details] [--watch]
+dispatch attach ID [--session SID]
+dispatch finish ID [--session SID]
+dispatch resume ID
 dispatch status ID [--refresh]
 dispatch report ID [--refresh]
 dispatch diff ID [--stat]
@@ -79,6 +83,13 @@ dispatch prune [--older-than-days N] [--dry-run]
 Git 观察已跟踪文件和未忽略的未跟踪文件；忽略规则不会隐藏已跟踪文件。检查 `observation.touched_files`、`out_of_scope_files`、`audit_complete`，特别留意原有脏文件和 `HEAD` 变化。非 Git 复核只提供变化清单与可预览的当前内容，没有修改前或删除内容的 diff。
 
 Reviewer 的 CLI 只读策略是尽力限制，`verify --readonly` 只标记异常。两者通过前后快照记录 `observation.unexpected_edits`；写后还原或观察范围外的修改可能漏报，不能替代操作系统沙箱。
+
+## 主会话归组
+
+- 主会话标识依次取 `--session SID`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`。标识以 ASCII 字母或数字开头，限 128 个 ASCII 字母、数字、点、下划线、冒号或连字符。用独立的非敏感标识，同一主会话跨项目复用；Worker 和 Reviewer 的续接 ID 各自独立。
+- `init` 将标识存为 `main_session_id`，可从立项结果或 `status ID` 获取。没有标识的任务归入全局列表。旧任务由 `attach ID` 显式接手，转入目标会话并恢复编排。只读的 `resume ID`、`status ID` 和 `board` 不会变更归属。
+- 已识别主会话时，`board` 默认只看该会话正在编排的任务。独立终端没有会话标识时默认显示全局，使用 `board --session SID --watch` 每 2 秒查看指定会话，`--details` 显示完整 ID 和路径。`board --all` 与无会话筛选的 `list` 显示全部记录。`--current-session` 缺少标识时直接报错，避免误报其他会话的任务。
+- `finish ID` 只结束本会话对该任务的编排，保留历史和审计记录。会话查询加 `--include-finished` 可查看已结束任务。再次启动新轮次后自动恢复在所属会话中显示。任务锁忙或有未结束的 `running` 轮次时，`attach` 和 `finish` 都会拒绝操作。
 
 ## 查询与判读
 

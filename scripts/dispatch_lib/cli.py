@@ -5,6 +5,7 @@ import os
 
 from . import state
 from .agents import AGENT_NAMES
+from .board import cmd_board
 from .lifecycle import (
     cmd_apply,
     cmd_cleanup,
@@ -15,6 +16,7 @@ from .lifecycle import (
     cmd_prune,
     cmd_report,
     cmd_resume,
+    cmd_session,
     cmd_status,
 )
 from .rounds import cmd_round
@@ -52,6 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_init.add_argument("--base-ref", default="HEAD", help="Starting ref for the detached worktree (default: HEAD)")
     sp_init.set_defaults(func=cmd_init)
+
+    sp_attach = sub.add_parser("attach", help="Move a task to this main session and mark it active")
+    sp_finish = sub.add_parser("finish", help="End orchestration in this session, keeping task history")
+    for command in (sp_attach, sp_finish):
+        command.add_argument("task_id")
+        command.set_defaults(func=cmd_session)
+    for command in (sp_init, sp_attach, sp_finish):
+        command.add_argument("--session", metavar="ID", help="Override the main session ID")
 
     sp_work = sub.add_parser("work", help="Dispatch implementation to worker agent (default: claude)")
     sp_work.add_argument("task_id")
@@ -159,6 +169,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only list tasks that still have an uncleaned worktree",
     )
     sp_list.set_defaults(func=cmd_list)
+
+    sp_board = sub.add_parser("board", help="Show active tasks in this main session, or all tasks outside a session")
+    sp_board.add_argument("--details", action="store_true", help="Show full task IDs, paths and saved results")
+    sp_board.add_argument("--watch", action="store_true", help="Refresh every 2 seconds until Ctrl-C")
+    sp_board.set_defaults(func=cmd_board)
+
+    for query in (sp_list, sp_board):
+        scope = query.add_mutually_exclusive_group()
+        scope.add_argument("--current-session", action="store_true", help="Require the current main session")
+        scope.add_argument("--session", metavar="ID", help="Filter by main session ID")
+        if query is sp_board:
+            scope.add_argument("--all", action="store_true", help="Include all sessions and unassigned tasks")
+        query.add_argument("--include-finished", action="store_true", help="Include finished tasks in the session")
 
     return p
 

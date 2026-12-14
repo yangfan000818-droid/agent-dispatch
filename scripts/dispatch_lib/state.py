@@ -108,6 +108,20 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def main_session_id(explicit: Optional[str] = None, *, required: bool = False) -> Optional[str]:
+    value = explicit
+    if value is None:
+        value = (os.getenv("AGENT_DISPATCH_SESSION_ID") or os.getenv("CODEX_THREAD_ID")
+                 or os.getenv("CODEX_SESSION_ID") or None)
+    if value is None:
+        if required:
+            raise SystemExit("No main session detected. Supply --session ID or AGENT_DISPATCH_SESSION_ID.")
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value):
+        raise SystemExit("Invalid main session ID. Use 1-128 letters, digits, dots, underscores, colons or hyphens.")
+    return value
+
+
 def check_recursion_guard(allow_nested: bool) -> None:
     if allow_nested:
         return

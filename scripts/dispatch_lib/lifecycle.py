@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from . import agents, progress, rounds, state as store, workspace, worktree
 
@@ -183,6 +183,7 @@ def _rollback_init(repo_root: Path, tdir: Path, phase: str, created_files: list[
 
 def cmd_init(args: argparse.Namespace) -> None:
     store.check_recursion_guard(args.allow_nested)
+    session_id = store.main_session_id(getattr(args, "session", None))
     source_cwd = Path(args.cwd).resolve()
     if not source_cwd.is_dir():
         raise SystemExit(f"Working directory does not exist: {source_cwd}")
@@ -299,6 +300,8 @@ def cmd_init(args: argparse.Namespace) -> None:
                     "rounds": [],
                     "baseline": baseline,
                 }
+                if session_id:
+                    state["main_session_id"] = session_id
                 state_path = tdir / "state.json"
                 if os.path.lexists(state_path):
                     raise SystemExit(f"State already exists: {state_path}")
@@ -584,9 +587,39 @@ def _round_summary(state: dict) -> dict:
     return summary
 
 
-def cmd_list(args: argparse.Namespace) -> None:
+def cmd_session(args: argparse.Namespace) -> None:
+    store.check_recursion_guard(args.allow_nested)
+    session_id = store.main_session_id(args.session, required=True)
+    with store.task_lock(args.task_id):
+        task = store.load_state(args.task_id)
+        if any(record["status"] == "running" for record in task["rounds"]):
+            raise SystemExit("Task has an unfinished running round. Inspect it before changing sessions.")
+        owner = task.get("main_session_id")
+        if args.command == "attach":
+            if owner != session_id or "session_finished_round" in task:
+                task["main_session_id"] = session_id
+                task.pop("session_finished_round", None)
+                store.save_state(task)
+        elif owner != session_id:
+            raise SystemExit("Task does not belong to this main session.")
+        elif task.get("session_finished_round") != len(task["rounds"]):
+            task["session_finished_round"] = len(task["rounds"])
+            store.save_state(task)
+    _emit({"task_id": args.task_id, "main_session_id": session_id, "finished": args.command == "finish"})
+
+
+def query_session(args: argparse.Namespace) -> Optional[str]:
+    if getattr(args, "all", False):
+        return None
+    current = getattr(args, "current_session", False)
+    session = getattr(args, "session", None)
+    if current or session is not None or getattr(args, "command", None) == "board":
+        return store.main_session_id(session, required=current)
+    return None
+
+
+def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = False) -> Iterator[tuple[Path, dict, bool]]:
     root = store.get_state_root()
-    items = []
     for entry in root.iterdir() if root.is_dir() else ():
         path = entry / "state.json"
         if entry.name.startswith(".") or entry.is_symlink() or path.is_symlink() or not path.is_file():
@@ -597,10 +630,22 @@ def cmd_list(args: argparse.Namespace) -> None:
                 continue
             version = state.get("state_version", 1)
             supported = type(version) is int and version == store.STATE_VERSION
+            if session_id and (not supported or state.get("main_session_id") != session_id):
+                continue
             if supported:
                 store.validate_state(state, entry.name)
+                if session_id and not include_finished and state.get("session_finished_round") == len(state["rounds"]):
+                    continue
         except (OSError, ValueError, RecursionError):
             continue
+        yield entry, state, supported
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    items = []
+    session_id = query_session(args)
+    for entry, state, supported in saved_tasks(session_id, include_finished=getattr(args, "include_finished", False)):
+        version = state.get("state_version", 1)
         tree = state.get("worktree")
         metadata = tree if isinstance(tree, dict) else {}
         active = bool(state.get("use_worktree") or tree) and metadata.get("cleaned") is not True

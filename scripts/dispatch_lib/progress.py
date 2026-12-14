@@ -90,14 +90,20 @@ def read(task: dict) -> Optional[dict]:
     return None
 
 
+def heartbeat(data: dict, now: datetime) -> tuple[int, bool]:
+    elapsed = max(0, (now - _timestamp(data["last_heartbeat_at"])).total_seconds())
+    interval = data["heartbeat_sec"]
+    stale = data["stage"] != "finished" and interval > 0 and elapsed > 2 * interval
+    return int(elapsed), stale
+
+
 def describe(data: Optional[dict], now: datetime) -> str:
     if data is None:
         return "unavailable"
-    elapsed = max(0, (now - _timestamp(data["last_heartbeat_at"])).total_seconds())
-    summary = f"{data['stage']} (updated {int(elapsed)}s ago)"
-    interval = data["heartbeat_sec"]
-    if interval == 0:
+    elapsed, stale = heartbeat(data, now)
+    summary = f"{data['stage']} (updated {elapsed}s ago)"
+    if data["heartbeat_sec"] == 0:
         return summary + ", periodic heartbeat disabled"
-    if data["stage"] != "finished" and elapsed > 2 * interval:
+    if stale:
         return summary + ", no recent heartbeat"
     return summary

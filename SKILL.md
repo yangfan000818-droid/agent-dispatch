@@ -12,6 +12,13 @@ description: >-
 
 主会话负责定义目标、权限边界、验收标准和最终决策。Worker 和 Reviewer 默认都用 `claude`（Claude Code），也可分别改用 `codex`、`agy` 或 `pi`。用户指定两者都用 Pi 时，在 `init` 加 `--worker pi --reviewer pi`。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
 
+## 主会话进度
+
+- `dispatch init` 自动按主会话归组。宿主未提供稳定标识时，在主会话首次派发时生成并记住一个唯一标识，后续每次调用都传同一个 `AGENT_DISPATCH_SESSION_ID`。仅在明确接手其他会话或旧任务时执行 `dispatch attach TASK_ID`，只读查看用 `dispatch resume TASK_ID`。
+- 用户询问进度或主动汇报时，默认直接在对话中只列本次会话仍在编排的任务，简述当前步骤、执行者、阻塞点和下一步。验证、复核和等待处理的任务也算在内。没有进行中的任务时直接说明。
+- 脚本任务先用 `dispatch list --current-session` 获取任务 ID，按需用 `dispatch board --current-session` 看进度或用 `dispatch status TASK_ID` 核对轮次。原生轮次按本次会话的宿主记录补充。仅在用户明确要求时扩大到已结束任务、历史记录或全局看板。
+- 终审交付或明确结束编排时执行 `dispatch finish TASK_ID`。仍待复核、返工或用户处理时保留在本次会话中。[会话筛选和接手规则](references/advanced.md#主会话归组)见进阶参考。
+
 ## 派发前选择执行方式
 
 首次编辑前规划 Worker、验证和 Reviewer 的完整流程，每轮派发前再核对目标。**原生轮次由主会话调用宿主工具，脚本只记录脚本执行的轮次。**
