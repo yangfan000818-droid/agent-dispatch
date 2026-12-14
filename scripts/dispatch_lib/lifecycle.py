@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import agents, rounds, state as store, workspace, worktree
+from . import agents, progress, rounds, state as store, workspace, worktree
 
 _DOCTOR_SIZE_ENTRY_LIMIT = 10_000
 
@@ -679,7 +679,8 @@ def _handoff_lines(state: dict) -> list[str]:
     review = summary["latest_review"]
     lines = [
         f"{task_id} — {state['title']}", f"Source: {state['source_cwd']}", f"Workspace: {state['cwd']}",
-        f"Task directory: {store.task_dir_for(task_id)}", "Runtime progress: unavailable",
+        f"Task directory: {store.task_dir_for(task_id)}",
+        f"Runtime progress: {progress.describe(state.get('progress'), datetime.now(timezone.utc))}",
         "Saved rounds (latest per role) — evidence freshness: not_checked",
     ]
     if not records:
@@ -726,10 +727,11 @@ def cmd_resume(args: argparse.Namespace) -> None:
     try:
         with store.task_lock(args.task_id, shared=True):
             state = store.load_state(args.task_id)
+            runtime = progress.read(state)
     except store.LockContentionError:
         print(f"{args.task_id}: dispatch operation active; retry dispatch resume {args.task_id}")
         return
-    print("\n".join(_handoff_lines(state)))
+    print("\n".join(_handoff_lines({**state, "progress": runtime})))
 
 
 def cmd_status(args: argparse.Namespace) -> None:
