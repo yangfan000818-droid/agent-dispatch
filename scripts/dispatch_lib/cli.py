@@ -6,17 +6,18 @@ import os
 from . import state
 from .agents import AGENT_NAMES
 from .board import cmd_board
+from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
 from .lifecycle import (
-    cmd_apply,
-    cmd_cleanup,
-    cmd_diff,
     cmd_doctor,
     cmd_init,
     cmd_list,
     cmd_prune,
+    cmd_session,
+)
+from .reporting import (
+    cmd_diff,
     cmd_report,
     cmd_resume,
-    cmd_session,
     cmd_status,
 )
 from .rounds import cmd_round
@@ -66,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_work = sub.add_parser("work", help="Dispatch implementation to worker agent (default: claude)")
     sp_work.add_argument("task_id")
     sp_work.add_argument("--agent", choices=AGENT_NAMES, help="Override worker agent")
-    sp_work.add_argument("--model", help="Optional model override (default: inherit magpie config)")
+    sp_work.add_argument("--model", help="Optional model override (default: inherit agent CLI config)")
     effort_help = "Optional reasoning effort (low|medium|high|xhigh|max, also none for agy and off|minimal for pi)"
     sp_work.add_argument("--effort", help=effort_help)
     sp_work.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
@@ -107,7 +108,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev = sub.add_parser("review", help="Dispatch read-only review (default: claude)")
     sp_rev.add_argument("task_id")
     sp_rev.add_argument("--agent", choices=AGENT_NAMES, help="Override reviewer agent")
-    sp_rev.add_argument("--model", help="Optional model override (default: inherit magpie config)")
+    sp_rev.add_argument("--model", help="Optional model override (default: inherit agent CLI config)")
     sp_rev.add_argument("--effort", help=effort_help)
     sp_rev.add_argument("--resume", action="store_true", help="Resume the latest successful review session (faster re-review)")
     sp_rev.add_argument("--focus", default="", help="Extra review focus points from main agent")
@@ -149,6 +150,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow out-of-scope paths only; all other checks still apply",
     )
+    sp_apply.add_argument(
+        "--allow-incomplete-audit",
+        action="store_true",
+        help="Allow historical incomplete-audit rounds only when live workspace observation is complete",
+    )
+    sp_apply.add_argument(
+        "--allow-readonly-edits",
+        action="store_true",
+        help="Allow historical readonly unexpected_edits after inspecting final diff",
+    )
     sp_apply.set_defaults(func=cmd_apply)
 
     sp_clean = sub.add_parser("cleanup", help="Remove a task's detached worktree")
@@ -157,6 +168,23 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Discard uncommitted edits and ignored files. Running rounds still block cleanup.")
     sp_clean.add_argument("--purge", action="store_true", help="Also delete task metadata under ~/.cache/agent-dispatch/<task-id> (or $AGENT_DISPATCH_HOME)")
     sp_clean.set_defaults(func=cmd_cleanup)
+
+    sp_reconcile = sub.add_parser(
+        "reconcile",
+        help="Mark stuck running rounds interrupted after confirming the runner and child stopped",
+    )
+    sp_reconcile.add_argument("task_id")
+    sp_reconcile.add_argument(
+        "--terminate-child",
+        action="store_true",
+        help="Terminate the recorded child process group if it is still alive",
+    )
+    sp_reconcile.add_argument(
+        "--confirm-stopped",
+        action="store_true",
+        help="Confirm no writer is still active when child status cannot be proved automatically",
+    )
+    sp_reconcile.set_defaults(func=cmd_reconcile)
 
     sp_prune = sub.add_parser("prune", help="Prune old cached tasks, preserving active sessions and worktrees")
     sp_prune.add_argument("--older-than-days", type=int, default=7, help="Only prune tasks older than N days (default: 7)")

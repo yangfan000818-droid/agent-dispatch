@@ -14,7 +14,7 @@ import time
 from unittest import mock
 
 from support import DispatchTestBase, _git, _init_git_repo
-from dispatch_lib import lifecycle, state as store, workspace as git, worktree
+from dispatch_lib import lifecycle, reporting, state as store, workspace as git, worktree
 
 
 class TestWorktreeLifecycleRegressions(DispatchTestBase):
@@ -419,9 +419,9 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
         patch = Path(info["task_dir"]) / "worktree.patch"
         for key, value in (("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("color.diff", "always")):
             _git(workspace, "config", key, value)
-        stale = lifecycle._observe(store.load_state("t1"))
+        stale = reporting.observe(store.load_state("t1"))
         (workspace / "README.md").write_text("edited")
-        with mock.patch.object(lifecycle, "_observe", return_value=stale):
+        with mock.patch.object(reporting, "observe", return_value=stale):
             self.assertEqual(self._apply(failure=True)["unreported_patch_paths"], ["README.md"])
         self.assertTrue(self._apply()["check_passed"])
         built = worktree.build_worktree_patch(workspace, self.base, Path(info["task_dir"]))
@@ -546,6 +546,11 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
         self.assertEqual(store.load_state("t1")["worktree"]["applied_changed_files"], ["proof"])
         self.assertEqual(_git(root, "show", ":README.md").stdout, "staged")
         self.assertEqual(_git(root, "ls-files", "--", "app/main.py").stdout, "")
+        # H1: divergent staged changes must block automatic non-force cleanup
+        cleanup_res = worktree.remove_worktree_resources(store.load_state("t1"))
+        self.assertIn("staged changes diverging", cleanup_res["error"])
+        self.assertIn("README.md", cleanup_res["staged_divergent_files"])
+        self.assertTrue((root / "proof").exists())
 
     def test_empty_patch_never_cleans_changed_workspace(self):
         info = self._run_init(self.repo, worktree=True)
@@ -615,6 +620,233 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
             with self.assertRaisesRegex(SystemExit, "timed out"):
                 worktree.build_worktree_patch(wt_path, base_commit, tdir)
         self.assertEqual(set(tdir.iterdir()), before)
+
+    def test_cleanup_without_force_succeeds_for_verified_delivered_dirty_worktree(self) -> None:
+        root = Path(self._run_init(self.repo, task_id="wt-clean-dirty", worktree=True)["cwd"])
+        (root / "README.md").write_text("# Updated\n", encoding="utf-8")
+        (root / "new_file.py").write_text("x = 1\n", encoding="utf-8")
+        applied = self._apply(dry=False, task_id="wt-clean-dirty")
+        self.assertTrue(applied["applied"])
+        self.assertTrue(store.load_state("wt-clean-dirty")["worktree"].get("applied_index_tree"))
+        with redirect_stdout(io.StringIO()) as out:
+            lifecycle.cmd_cleanup(argparse.Namespace(
+                allow_nested=True, task_id="wt-clean-dirty", force=False, purge=True,
+            ))
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["worktree_removed"])
+        self.assertTrue(result["artifacts_purged"])
+        self.assertFalse(root.exists())
+        self.assertFalse(store.task_dir_for("wt-clean-dirty").exists())
+        self.assertFalse(store.task_lock_path("wt-clean-dirty").exists())
+
+    def test_cleanup_rejects_post_apply_edits_index_change_and_sensitive_file_without_object_write(self) -> None:
+        root = Path(self._run_init(self.repo, task_id="wt-post-edit", worktree=True)["cwd"])
+        (root / "README.md").write_text("# Delivered\n", encoding="utf-8")
+        self._apply(dry=False, task_id="wt-post-edit")
+        # 1. File edit after apply
+        (root / "README.md").write_text("# Tampered\n", encoding="utf-8")
+        res = worktree.remove_worktree_resources(store.load_state("wt-post-edit"))
+        self.assertIn("changed after delivery", res["error"])
+        self.assertIn("README.md", res["dirty_files"])
+        (root / "README.md").write_text("# Delivered\n", encoding="utf-8")
+        # 2. Index change after apply while working tree matches delivered content
+        _git(root, "add", "README.md")
+        res_idx = worktree.remove_worktree_resources(store.load_state("wt-post-edit"))
+        self.assertIn("index changed after delivery", res_idx["error"])
+        self.assertIn("README.md", res_idx["dirty_files"])
+        _git(root, "restore", "--staged", "README.md")
+        # 3. Sensitive file created after apply: never hashed into repo object store
+        (root / ".env").write_text("SECRET_NEVER_HASH=1\n", encoding="utf-8")
+        env_blob = _git(root, "hash-object", ".env").stdout.strip()
+        res_sens = worktree.remove_worktree_resources(store.load_state("wt-post-edit"))
+        self.assertIn("sensitive", res_sens["error"])
+        self.assertIn(".env", res_sens["dirty_files"])
+        self.assertNotEqual(git.run_git(self.repo, ["cat-file", "-e", env_blob]).returncode, 0)
+        (root / ".env").unlink()
+        # Now matches delivered state again -> cleans without --force
+        self.assertTrue(worktree.remove_worktree_resources(store.load_state("wt-post-edit"))["worktree_removed"])
+
+    def test_cleanup_ignored_files_reports_details_and_prune_unlinks_lock(self) -> None:
+        (self.repo / ".gitignore").write_text("cache/\n")
+        _git(self.repo, "add", ".gitignore")
+        _git(self.repo, "commit", "-m", "gitignore")
+        root = Path(self._run_init(self.repo, task_id="wt-ign", worktree=True)["cwd"])
+        (root / "cache").mkdir()
+        (root / "cache" / "keep.bin").write_text("data")
+        res = worktree.remove_worktree_resources(store.load_state("wt-ign"))
+        self.assertIn("ignored", res["error"])
+        self.assertEqual(res["ignored_file_count"], 1)
+        self.assertIn("cache/", res["ignored_files"])
+        self.assertTrue(worktree.remove_worktree_resources(store.load_state("wt-ign"), force=True)["worktree_removed"])
+        self.assertTrue(store.task_lock_path("wt-ign").exists())
+        self.assertEqual(self._prune()["pruned_count"], 1)
+        self.assertFalse(store.task_lock_path("wt-ign").exists())
+
+    def test_apply_granular_audit_overrides_and_hard_guards(self) -> None:
+        root = Path(self._run_init(self.repo, task_id="wt-ovr", worktree=True)["cwd"])
+        (root / "README.md").write_text("fixed\n")
+        state = store.load_state("wt-ovr")
+        obs = dict(audit_complete=True, touched_files=["README.md"], out_of_scope_files=[],
+                   unexpected_edits=[], coverage="full", pre_snapshot=None, post_snapshot=None)
+        state["rounds"] = [
+            dict(round=1, role="verify", status="interrupted", outcome="ERROR", policy={"readonly": True},
+                 observation=dict(obs, audit_complete=False, unexpected_edits=["README.md"])),
+            dict(round=2, role="work", status="completed", outcome=None, observation=obs),
+        ]
+        store.save_state(state)
+
+        def call_apply(dry=True, inc=False, ro=False, scope=False, failure=False):
+            args = argparse.Namespace(
+                task_id="wt-ovr", allow_nested=True, dry_run=dry,
+                allow_out_of_scope=scope, allow_incomplete_audit=inc, allow_readonly_edits=ro,
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                if failure:
+                    with self.assertRaises(SystemExit):
+                        lifecycle.cmd_apply(args)
+                else:
+                    lifecycle.cmd_apply(args)
+            return json.loads(buf.getvalue())
+
+        # Default and scope-only still block
+        self.assertEqual(call_apply(scope=True, failure=True)["reason"], "audit_incomplete")
+        # Incomplete audit override alone still blocks readonly edits
+        self.assertEqual(call_apply(inc=True, failure=True)["reason"], "readonly_unexpected_edits")
+        # Partial live observation blocks even with both flags
+        partial_snap = {**state["baseline"], "coverage": "partial"}
+        with mock.patch.object(git, "observe_workspace", return_value=partial_snap):
+            self.assertEqual(call_apply(inc=True, ro=True, failure=True)["reason"], "audit_incomplete")
+        # Both flags with full live observation succeed and record overrides
+        applied = call_apply(dry=False, inc=True, ro=True)
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["applied_overrides"], ["incomplete_audit", "readonly_edits"])
+        self.assertTrue(any(w.startswith("override_incomplete_audit: R1") for w in applied["warnings"]))
+        self.assertTrue(any(w.startswith("override_readonly_edits: README.md") for w in applied["warnings"]))
+        self.assertEqual(
+            store.load_state("wt-ovr")["worktree"]["applied_overrides"],
+            ["incomplete_audit", "readonly_edits"],
+        )
+
+    def test_cleanup_legacy_dirty_missing_fingerprints_refused(self) -> None:
+        root = Path(self._run_init(self.repo, task_id="wt-legacy-fp", worktree=True)["cwd"])
+        (root / "README.md").write_text("# Delivered\n", encoding="utf-8")
+        self._apply(dry=False, task_id="wt-legacy-fp")
+        for key in ("applied_index_tree", "applied_observation_sha256"):
+            state = store.load_state("wt-legacy-fp")
+            state["worktree"].pop(key, None)
+            store.save_state(state)
+            res = worktree.remove_worktree_resources(store.load_state("wt-legacy-fp"))
+            self.assertIn("missing saved delivery fingerprints", res["error"])
+            self.assertTrue(root.exists())
+
+    def test_cleanup_refuses_submodule_hidden_flags_and_clean_filter(self) -> None:
+        # 1. assume-unchanged index flag
+        root = Path(self._run_init(self.repo, task_id="wt-flags", worktree=True)["cwd"])
+        (root / "README.md").write_text("# Delivered\n", encoding="utf-8")
+        self._apply(dry=False, task_id="wt-flags")
+        _git(root, "update-index", "--assume-unchanged", "app/main.py")
+        res_flag = worktree.remove_worktree_resources(store.load_state("wt-flags"))
+        self.assertIn("assume-unchanged", res_flag["error"])
+        _git(root, "update-index", "--no-assume-unchanged", "app/main.py")
+        # 2. Raw observation digest catches direct post-delivery byte mismatch
+        (root / "README.md").write_text("# Changed raw bytes\n", encoding="utf-8")
+        res_obs = worktree.remove_worktree_resources(store.load_state("wt-flags"))
+        self.assertIn("changed after delivery", res_obs["error"])
+        (root / "README.md").write_text("# Delivered\n", encoding="utf-8")
+        # 3. Clean filter attribute blocks automatic cleanup
+        (root / ".gitattributes").write_text("*.py filter=strip\n")
+        res_flt = worktree.remove_worktree_resources(store.load_state("wt-flags"))
+        self.assertIn("Git-filtered", res_flt["error"])
+        (root / ".gitattributes").unlink()
+        self.assertTrue(worktree.remove_worktree_resources(store.load_state("wt-flags"))["worktree_removed"])
+        # 4. Initialized submodule gitlink (160000) blocks automatic dirty cleanup
+        sub = self.tmp_path / "subrepo"
+        sub.mkdir()
+        sub_head = _init_git_repo(sub)
+        repo_sub = self.tmp_path / "repo_sub"
+        repo_sub.mkdir()
+        _init_git_repo(repo_sub)
+        _git(repo_sub, "update-index", "--add", "--cacheinfo", f"160000,{sub_head},vendor")
+        (repo_sub / "vendor").mkdir()
+        _git(repo_sub, "commit", "-m", "add gitlink")
+        wt_sub = Path(self._run_init(repo_sub, task_id="wt-sub", worktree=True)["cwd"])
+        (wt_sub / "README.md").write_text("# Parent edit\n", encoding="utf-8")
+        self._apply(dry=False, task_id="wt-sub")
+        res_sub = worktree.remove_worktree_resources(store.load_state("wt-sub"))
+        self.assertIn("submodule", res_sub["error"])
+        self.assertTrue(wt_sub.exists())
+
+    def test_worktree_repo_path_with_colon_applies_and_cleans_up(self) -> None:
+        colon_repo = self.tmp_path / "repo:demo"
+        colon_repo.mkdir()
+        _init_git_repo(colon_repo)
+        root = Path(self._run_init(colon_repo, task_id="wt-colon", worktree=True)["cwd"])
+        (root / "README.md").write_text("# Colon path\n", encoding="utf-8")
+        applied = self._apply(dry=False, task_id="wt-colon")
+        self.assertTrue(applied["applied"])
+        res = worktree.remove_worktree_resources(store.load_state("wt-colon"))
+        self.assertTrue(res["worktree_removed"])
+        self.assertFalse(root.exists())
+
+    def test_apply_combined_overrides_block_unobserved_and_drifted_paths(self) -> None:
+        root = Path(self._run_init(self.repo, task_id="wt-h8", worktree=True)["cwd"])
+        (root / "README.md").write_text("initial\n")
+        state = store.load_state("wt-h8")
+        obs = dict(audit_complete=True, touched_files=["README.md"], out_of_scope_files=[],
+                   unexpected_edits=[], coverage="full", pre_snapshot=None, post_snapshot=None)
+        state["rounds"] = [
+            dict(round=1, role="work", status="interrupted", outcome="ERROR",
+                 observation=dict(obs, audit_complete=False)),
+        ]
+        store.save_state(state)
+        stale_obs = reporting.observe(state)
+        # 1. New file appears between observation and patch construction
+        (root / "sneaky.txt").write_text("unobserved\n")
+        args = argparse.Namespace(
+            task_id="wt-h8", allow_nested=True, dry_run=True,
+            allow_out_of_scope=True, allow_incomplete_audit=True, allow_readonly_edits=False,
+        )
+        with mock.patch.object(reporting, "observe", return_value=stale_obs):
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(SystemExit):
+                lifecycle.cmd_apply(args)
+            res = json.loads(buf.getvalue())
+        self.assertEqual(res["reason"], "audit_incomplete")
+        self.assertEqual(res["unreported_patch_paths"], ["sneaky.txt"])
+        # Without allow_incomplete_audit (on a complete audit), allow_out_of_scope still blocks unobserved_patch_paths
+        state_ok = store.load_state("wt-h8")
+        state_ok["rounds"][0]["status"] = "completed"
+        state_ok["rounds"][0]["observation"]["audit_complete"] = True
+        store.save_state(state_ok)
+        args_scope = argparse.Namespace(
+            task_id="wt-h8", allow_nested=True, dry_run=True,
+            allow_out_of_scope=True, allow_incomplete_audit=False, allow_readonly_edits=False,
+        )
+        with mock.patch.object(reporting, "observe", return_value=stale_obs):
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(SystemExit):
+                lifecycle.cmd_apply(args_scope)
+            res_scope = json.loads(buf.getvalue())
+        self.assertEqual(res_scope["reason"], "unobserved_patch_paths")
+        self.assertEqual(res_scope["unreported_patch_paths"], ["sneaky.txt"])
+        store.save_state(state)
+        (root / "sneaky.txt").unlink()
+        # 2. Same-path edit between observation and recheck under allow_incomplete_audit
+        real_build = worktree.build_worktree_patch
+
+        def mutate_during_build(*bargs, **bkwargs):
+            patch = real_build(*bargs, **bkwargs)
+            (root / "README.md").write_text("mutated-after-observe\n")
+            return patch
+
+        with mock.patch.object(worktree, "build_worktree_patch", side_effect=mutate_during_build):
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(SystemExit):
+                lifecycle.cmd_apply(args)
+            res_drift = json.loads(buf.getvalue())
+        self.assertEqual(res_drift["reason"], "audit_incomplete")
+        self.assertFalse(res_drift["live_observation_complete"])
 
 
 

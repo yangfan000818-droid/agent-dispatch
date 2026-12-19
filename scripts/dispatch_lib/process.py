@@ -18,6 +18,7 @@ from . import state
 
 MAX_LOG_BYTES_PER_STREAM = 50 * 1024 * 1024
 VERIFY_PREVIEW_BYTES = 16 * 1024
+MAX_PID = 0x7FFFFFFF
 _BLOCK = 64 * 1024
 
 
@@ -59,6 +60,31 @@ def read_tail_preview(path: Path, max_bytes: int = VERIFY_PREVIEW_BYTES) -> str:
     return clean.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
 
 
+def pgid_lstart(pgid: int) -> Optional[str]:
+    """Return the process group leader's start timestamp from ps, or None if unavailable."""
+    if type(pgid) is not int or pgid <= 1 or pgid > MAX_PID:
+        return None
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pgid)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    val = lines[0]
+    if 1 <= len(val) <= 64 and all(0x20 <= ord(ch) < 0x7F for ch in val):
+        return val
+    return None
+
+
 def _signal_group(pid: int, signum: int) -> bool:
     try:
         os.killpg(pid, signum)
@@ -79,6 +105,7 @@ def run_subprocess_managed(
     cmd: List[str], *, input_text: Optional[str], cwd: Path, env: Dict[str, str], timeout: float,
     stdout_path: Path, stderr_path: Path, progress_label: str, heartbeat_sec: Optional[float] = None,
     on_heartbeat: Optional[Callable[[], None]] = None,
+    on_start: Optional[Callable[[int], None]] = None,
 ) -> ProcessResult:
     enabled = os.getenv("AGENT_DISPATCH_PROGRESS", "1").strip().lower() not in ("0", "off", "no", "false")
     if heartbeat_sec is None:
@@ -117,6 +144,9 @@ def run_subprocess_managed(
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         try:
+            if on_start is not None:
+                with suppress(Exception, SystemExit):
+                    on_start(proc.pid)
             for name in ("stdout", "stderr", "stdin"):
                 pipe = getattr(proc, name)
                 if pipe is not None:

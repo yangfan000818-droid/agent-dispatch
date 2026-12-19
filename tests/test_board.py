@@ -143,7 +143,7 @@ class TestBoard(DispatchTestBase):
         self.assertIn("验证通过", text)
         self.assertIn("需关注 0", text)
         self.assertNotIn("需修改", text)
-        self.assertIn("review=REQUEST_CHANGES", self.query("board", "--details"))
+        self.assertIn("review=REQUEST_CHANGES (prior R2)", self.query("board", "--details"))
 
     def test_saved_delivery_problems_survive_later_passes(self):
         task = self.running_task()

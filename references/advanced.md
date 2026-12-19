@@ -47,11 +47,13 @@ dispatch status ID [--refresh]
 dispatch report ID [--refresh]
 dispatch diff ID [--stat]
 dispatch apply ID [--dry-run] [--allow-out-of-scope]
+                  [--allow-incomplete-audit] [--allow-readonly-edits]
 dispatch cleanup ID [--force] [--purge]
+dispatch reconcile ID [--terminate-child] [--confirm-stopped]
 dispatch prune [--older-than-days N] [--dry-run]
 ```
 
-`doctor` 检查 CLI、模型、项目权限、复核 Schema 和存储积压。`init` 默认使用当前目录；`--worktree` 仅适用于 Git，基准 `--base-ref` 默认 `HEAD`，以 detached HEAD 检出，不创建任务分支。自定义 ID 须唯一，以字母或数字开头，限 64 个 ASCII 字母、数字、点、下划线或连字符，不含 `..`。
+`doctor` 检查 CLI、模型、当前主会话标识、项目权限、状态目录是否与工作区重叠、复核 Schema 和存储积压。`init` 默认使用当前目录；`--worktree` 仅适用于 Git，基准 `--base-ref` 默认 `HEAD`，以 detached HEAD 检出，不创建任务分支。自定义 ID 须唯一，以字母或数字开头，限 64 个 ASCII 字母、数字、点、下划线或连字符，不含 `..`。
 
 ## 轮次与权限
 
@@ -68,7 +70,8 @@ dispatch prune [--older-than-days N] [--dry-run]
 - `work` 新开会话，`--extra` / `--extra-file` 只补充本轮提示。`rework` 默认沿用最近 Worker 的 Agent，同 Agent 时默认沿用权限策略。`--fresh` 重开会话，不重置工作区。例：`dispatch rework "$id" --agent claude --fresh --feedback '仅修复解析器，保留测试'`。
 - 续接仅检查相应角色的最近一轮，不向前找旧成功轮次。任务、目录、Agent 须匹配，上一轮须完成且有会话 ID；`review --resume` 还要求只读策略相同、Schema 合法、审计完整且无意外改动。无法续接时检查 `*_resume_fallback` 和 `resumed_from_round`。
 - `work` / `rework` 默认超时 900 秒，`review` 600 秒。`verify` 依次用 `/bin/sh -c` 执行各条 `--cmd`，每条默认 300 秒，外层等待时间要覆盖整轮。只执行审核过的命令。
-- Reviewer 会收到最近一轮验证中每条命令的退出码和脱敏输出，标准输出与标准错误各取末尾最多 500 个字符。`verify` 在输出预览中识别到 `Ran 0 tests` 等常见提示时记录 `zero_tests`，保留原退出码。
+- Reviewer 会收到最近一轮验证中每条命令的退出码和脱敏输出，标准输出与标准错误各取末尾最多 2000 个字符（失败命令放宽至 4000 个字符）。`verify` 在输出预览中识别到 `Ran 0 tests` 等常见提示时记录 `zero_tests`，保留原退出码。
+- Review diff 总长超过 60,000 字符时，优先保留范围内业务文件、后置 lockfile 和生成文件，按文件公平分配预算并在提示词末尾列出被截断或省略的文件路径。`review --resume` 保留全量证据，同时补充自上一轮复核以来的变更文件清单。
 - 复核摘要、验收清单或单项证据为空时记录 `review_evidence_missing`。核对 `verdict_inconsistency` 指出的矛盾及 `verdict_advisory` 提示的未验证项。告警保留 Reviewer 的原始结论。
 
 ## 范围与观察盲区
@@ -102,6 +105,7 @@ Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。�
 - 新复核轮次保存 JSON 文件的 `review_sha256`。`status --refresh` 和 `apply` 核对最新复核产物，`report --refresh` 逐轮核对并展示验收项与发现。文件缺失、损坏或内容变化时，分别提示 `review_artifact_missing`、`review_artifact_invalid` 或 `review_artifact_changed`，报告省略该轮详情。旧记录缺少摘要时仅做基本格式和结论检查。
 - `diff` 实时对比立项基线，`--stat` 仅输出 JSON 摘要。立项时干净的路径若暂存内容和工作区不同，`diff` 与 Reviewer 提示会另列暂存区相对 HEAD 的差异。立项前已有改动的路径若发生暂存变化，脚本标记该变化，并按立项备份比对工作区内容。缺少备份时提示差异不可用。工作树清理前完成核对。
 - 轮次执行错误或验证失败返回非零，复核仅 Schema 失败返回 `2`。`REQUEST_CHANGES`、`BLOCKED` 可正常退出；检查 `outcome`、`review.verdict`、`dod_checks`、`findings` 和告警，不能只看退出码。
+- `status` 与 `report` 都会汇总任务 `totals`（`rounds`、`duration_sec`、`cost_usd`、`models_used`）及 `evidence_warnings`。`resume` 在任务锁忙时不读取 `state.json`，若 `progress.json` 有效则只读展示当前运行轮次阶段和心跳。
 
 ## 回灌与数据保留
 
@@ -110,11 +114,14 @@ Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。�
 - `--dry-run` 检查通过后返回补丁摘要 `patch_sha256`。实际回灌时重新生成补丁，成功后返回 `applied_patch_sha256`，供主会话比对。源仓配置 `apply.whitespace=fix` 或 `strip` 时，本次应用采用 `warn` 保留空白，`error` 和 `error-all` 仍按配置检查。
 - 预演和实写通过 `git ls-files --eol` 核对补丁路径。对工作树中由 Git 规范化的文本文件，优先按显式 `eol` 属性判定，只有 `text` 或 `text=auto` 时结合 `core.autocrlf` 和 `core.eol` 判断。预计换行会转换时提示 `eol_conversion`，检查失败时提示 `eol_check_unavailable`。即使补丁摘要一致，源仓文件字节也可能变化。
 - `source_head_drifted` 提示源仓 HEAD 漂移，`source_dirty` 提示与补丁路径无重叠的其他改动数量。核对源仓依赖和基准差异。已有验证或复核证据为 `stale` 或 `unknown` 时，`warnings` 标明角色和轮次。
-- **仅范围告警可放行**：逐项确认越界改动有授权后才用 `--allow-out-of-scope`。验证和复核结论供主会话决策，不是自动回灌门槛。
-- **不可放行**：敏感路径、运行中或中断轮次、审计不完整、只读轮意外修改、补丁与源仓脏路径重叠、补丁超限、Git 检查冲突、交付状态为 `applying` 或结果不确定。保留现场，核对源仓与工作树，不要盲目重试。
-- 真正写入前保存 `applying`、补丁 SHA-256 和目标路径。成功后标记 `applied`，写入失败标记 `uncertain`。
-- 回灌后单独执行 `cleanup`。默认拒绝清理含忽略文件或未提交修改的工作树（包括已回灌的修改）、未交付的 detached 提交或交付后 HEAD / 内容指纹变化的工作树。先备份并确认可丢弃，才考虑 `--force`。`--purge` 还删除任务记录与日志。
-- 只要有轮次仍标记为 `running`，即使任务锁已释放，`cleanup` 也会拒绝清理。`--force` 和 `--purge` 同样受此限制。
+- **可显式放行（仅限主会话核对现场后）**：
+  - `--allow-out-of-scope`：逐项确认越界改动有授权后放行。
+  - `--allow-incomplete-audit`：仅当无 `running` 轮次且**当前现场观察**为 `coverage=full` 且 `hash_skipped=false` 时，允许放行历史轮次的审计缺口，并在 `applied_overrides` 与 `warnings` 留痕。
+  - `--allow-readonly-edits`：确认历史只读轮次意外改动已处置且当前差异符合预期后放行，并在 `applied_overrides` 与 `warnings` 留痕。
+- **不可放行**：敏感路径、运行中轮次、当前现场观察不完整、补丁与源仓脏路径重叠、补丁超限、Git 检查冲突、交付状态为 `applying` 或结果不确定。保留现场，核对源仓与工作树，不要盲目重试。
+- 真正写入前保存 `applying`、补丁 SHA-256 和目标路径。成功后标记 `applied`（同时保存 `applied_tree_fingerprint`、`applied_index_tree`、`applied_observation_sha256` 与 `applied_overrides`），写入失败标记 `uncertain`。
+- 回灌后单独执行 `cleanup`。若已回灌脏工作树的 `HEAD`、原始磁盘观察指纹、工作树指纹和索引 tree 均与 `applied` 记录完全一致，且无忽略文件、无暂存与工作区不一致路径、无 submodule/嵌入仓库、无 `assume-unchanged`/`skip-worktree` 标志、无 Git clean filter，无需 `--force` 即可安全清理（内部禁用 hooks/fsmonitor，并在移除前紧邻复检忽略文件与原始磁盘指纹）。未交付脏改动、缺失历史指纹的旧脏任务、未交付 detached 提交、含忽略文件或交付后发生变化的工作树默认拒绝清理，并在输出中返回 `dirty_files` / `ignored_files` 明细（截断前 20 条）。先备份并确认可丢弃，才考虑 `--force`。`--purge` 还删除任务记录、日志和对应的 `.locks/task-<id>.lock`。
+- 只要有轮次仍标记为 `running`，即使任务锁已释放，`cleanup` 也会拒绝清理。`--force` 和 `--purge` 同样受此限制。若父进程被强杀导致僵死，先运行 `dispatch reconcile ID`：仅在单条 `running` 轮次、任务锁空闲、`state.json` 与 `progress.json` 的 `child_seq` 严格匹配且 `child_pgid` 已退出时自动补拍快照并标为 `interrupted`（`error_kind=reconciled`，`audit_complete=false`）；若 `child_pgid` 仍存活（包括多条 `running` 记录场景），须先排查后显式加 `--terminate-child`（发送信号和升级 `SIGKILL` 前都会校验 `child_lstart`）；若无法证明全部子进程已停，须确认工作区无残留写入进程后显式加 `--confirm-stopped`。
 - 状态、产物和工作树共用 `AGENT_DISPATCH_HOME`，默认 `~/.cache/agent-dispatch`。使用不与项目或仓库重叠的持久私有目录，避免直接清空缓存。先运行 `dispatch prune --older-than-days 7 --dry-run`，确认后去掉 `--dry-run`。默认 7 天，天数非负。活跃工作树、运行中、锁定或无法确认安全的任务都会保留。
 - 已归属主会话的任务须经 `finish` 才可过期清理，启动新轮次后重新受保护。`skipped_active_sessions` 列出因会话仍在编排而跳过的任务 ID。
 

@@ -61,12 +61,17 @@ def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[s
         fields.append("idle")
     fields.append("progress=" + progress.describe(progress.read(task), now))
     evidence = workspace.evidence_summary(task, None)
-    verify = (evidence["verify"] or {}).get("outcome") or "-"
-    review = (evidence["review"] or {}).get("verdict") or "-"
-    fields.append(f"verify={verify} review={review}")
+    cur_verify, cur_review = rounds.current_checks(records)
+    verify_entry = evidence["verify"] or {}
+    review_entry = evidence["review"] or {}
+    verify = verify_entry.get("outcome") or "-"
+    review = review_entry.get("verdict") or "-"
+    verify_label = f"{verify} (prior R{verify_entry['round']})" if verify_entry and not cur_verify else verify
+    review_label = f"{review} (prior R{review_entry['round']})" if review_entry and not cur_review else review
+    fields.append(f"verify={verify_label} review={review_label}")
     tree = task.get("worktree") or {}
     phase = _unresolved_apply(task)
-    concern, reason = _attention(task, *rounds.current_checks(records))
+    concern, reason = _attention(task, cur_verify, cur_review)
     if phase:
         fields.append(f"回灌待查 (apply_state={phase})")
     elif any(record["status"] == "running" for record in records):

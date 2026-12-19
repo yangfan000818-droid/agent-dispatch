@@ -12,7 +12,21 @@ import subprocess
 import tempfile
 from typing import Any, Optional, Sequence, TypedDict
 
-from .state import clean_git_env, is_sensitive_filename, redact_secrets, strip_dot_slash_prefix, write_private_bytes
+from .state import (
+    MAX_DIFF_CHARS_FOR_REVIEW,
+    clean_git_env,
+    is_sensitive_filename,
+    redact_secrets,
+    strip_dot_slash_prefix,
+    write_private_bytes,
+)
+
+
+BULKY_REVIEW_NAMES = {
+    'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'Cargo.lock',
+    'uv.lock', 'poetry.lock', 'Gemfile.lock', 'composer.lock', 'go.sum',
+}
+BULKY_REVIEW_EXTS = ('.min.js', '.min.css', '.snap', '.map')
 
 
 MAX_FILES = 2000
@@ -41,7 +55,8 @@ class WorkspaceSnapshot(TypedDict):
 
 def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: bool = False,
             timeout: int = 120, *, input_bytes: Optional[bytes] = None,
-            index: Optional[Path] = None) -> subprocess.CompletedProcess:
+            index: Optional[Path] = None,
+            extra_env: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess:
     command = ['git', '-c', 'core.quotepath=false']
     if literal_pathspecs:
         command.append('--literal-pathspecs')
@@ -49,6 +64,8 @@ def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: 
         env = {**clean_git_env(), 'LC_ALL': 'C', 'GIT_OPTIONAL_LOCKS': '0'}
         if index is not None:
             env['GIT_INDEX_FILE'] = str(index)
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(command + args, cwd=str(cwd), env=env, timeout=timeout,
                                 capture_output=True, input=input_bytes, check=check)
         result.stdout = os.fsdecode(result.stdout)
@@ -585,58 +602,243 @@ def _file_diff(root: Path, revision: str, paths: list[str], parents: set[str]) -
     return ''.join(patches)
 
 
-def render_diff(before: WorkspaceSnapshot, after: WorkspaceSnapshot, delta: dict[str, Any],
-                backup_root: Optional[Path] = None) -> str:
+def _is_bulky_diff_file(rel: str) -> bool:
+    name = Path(rel).name
+    lower = name.lower()
+    return name in BULKY_REVIEW_NAMES or any(lower.endswith(ext) for ext in BULKY_REVIEW_EXTS)
+
+
+def _render_single_path_diff(
+    rel: str,
+    before: WorkspaceSnapshot,
+    after: WorkspaceSnapshot,
+    delta: dict[str, Any],
+    parents: set[str],
+    backup_root: Optional[Path] = None,
+) -> str:
     root = Path(after['root'])
     added, deleted = set(delta['added_files']), set(delta['deleted_files'])
-    chunks = []
-    tracked = []
-    staged = []
+    label = 'New' if rel in added else 'Deleted' if rel in deleted else 'Modified'
+    if is_sensitive_filename(rel):
+        return f'{label} file: {rel} (diff skipped: sensitive file)\n'
+    if has_symlink_parent(root, rel):
+        return f'{label} file: {rel} (diff skipped: symlink parent)\n'
+    if not before['is_git']:
+        return f'Deleted file: {rel}\n' if rel in deleted else _preview(root, rel, label)
+
+    chunks: list[str] = []
+    staged = False
+    old = before['files'].get(rel)
+    new = after['files'].get(rel, {'index': None})
+    if old and _index_changed(old, new):
+        chunks.append(f'# Index changed: {rel} (pre-existing edits, staged content omitted)\n')
+        if 'status' not in new:
+            new = _git_entry(root, rel)
+        if not old['hash_skipped'] and _fingerprint(old) == _fingerprint(new):
+            return '\n'.join(chunks)
+        if not old.get('backup') or backup_root is None:
+            chunks.append(f'Pre-dirty file: {rel} (diff unavailable)\n')
+            return '\n'.join(chunks)
+    elif not old and new.get('index') and new['status'][1] != ' ':
+        staged = True
+
+    if old and old.get('backup') and backup_root is not None:
+        chunks.append(_dirty_diff(root, backup_root / 'baseline_files', rel, rel in deleted))
+    elif new.get('status') == '??':
+        chunks.append(_preview(root, rel, label))
+    else:
+        if old:
+            chunks.append(f'# Note: {rel} had pre-existing edits before this task\n')
+        base = before['head'] or git_empty_tree(root)
+        patch = _file_diff(root, base, [rel], parents)
+        if patch:
+            chunks.append(patch)
+    if staged:
+        patch = _file_diff(root, '--cached', [rel], parents)
+        if patch:
+            chunks.append('# Staged changes (index vs HEAD)\n' + patch)
+    return '\n'.join(chunks)
+
+
+def _split_unified_git_diff(patch: str, expected_paths: list[str]) -> Optional[dict[str, str]]:
+    if not patch:
+        return {}
+    if any(any(ch in path for ch in ('\n', '\r', '"', '\\')) for path in expected_paths):
+        return None
+    header_map = {f'diff --git a/{path} b/{path}': path for path in expected_paths}
+    sections: dict[str, str] = {}
+    current_path: Optional[str] = None
+    buf: list[str] = []
+    for line in patch.splitlines(keepends=True):
+        if line.startswith('diff --git '):
+            if current_path is not None:
+                sections[current_path] = ''.join(buf)
+                buf = []
+            header = line.rstrip('\r\n')
+            matched = header_map.get(header)
+            if matched is None or matched in sections:
+                return None
+            current_path = matched
+        elif current_path is None:
+            return None
+        buf.append(line)
+    if current_path is not None:
+        sections[current_path] = ''.join(buf)
+    return sections
+
+
+def _render_diff_parts(
+    before: WorkspaceSnapshot,
+    after: WorkspaceSnapshot,
+    delta: dict[str, Any],
+    backup_root: Optional[Path] = None,
+) -> tuple[list[str], dict[str, list[str]], list[str], list[str], str, str, set[str]]:
+    root = Path(after['root'])
+    added, deleted = set(delta['added_files']), set(delta['deleted_files'])
+    chunks: list[str] = []
+    inline_by_path: dict[str, list[str]] = {}
+    tracked: list[str] = []
+    staged: list[str] = []
     for rel in delta['changed_files']:
         label = 'New' if rel in added else 'Deleted' if rel in deleted else 'Modified'
+        local: list[str] = []
         if is_sensitive_filename(rel):
-            chunks.append(f'{label} file: {rel} (diff skipped: sensitive file)\n')
+            msg = f'{label} file: {rel} (diff skipped: sensitive file)\n'
+            chunks.append(msg)
+            inline_by_path[rel] = [msg]
             continue
         if has_symlink_parent(root, rel):
-            chunks.append(f'{label} file: {rel} (diff skipped: symlink parent)\n')
+            msg = f'{label} file: {rel} (diff skipped: symlink parent)\n'
+            chunks.append(msg)
+            inline_by_path[rel] = [msg]
             continue
         if not before['is_git']:
-            chunks.append(f'Deleted file: {rel}\n' if rel in deleted else _preview(root, rel, label))
+            msg = f'Deleted file: {rel}\n' if rel in deleted else _preview(root, rel, label)
+            chunks.append(msg)
+            inline_by_path[rel] = [msg]
             continue
 
         old = before['files'].get(rel)
         new = after['files'].get(rel, {'index': None})
         if old and _index_changed(old, new):
-            chunks.append(f'# Index changed: {rel} (pre-existing edits, staged content omitted)\n')
+            msg = f'# Index changed: {rel} (pre-existing edits, staged content omitted)\n'
+            chunks.append(msg)
+            local.append(msg)
             if 'status' not in new:
                 new = _git_entry(root, rel)
             if not old['hash_skipped'] and _fingerprint(old) == _fingerprint(new):
+                inline_by_path[rel] = local
                 continue
             if not old.get('backup') or backup_root is None:
-                chunks.append(f'Pre-dirty file: {rel} (diff unavailable)\n')
+                msg2 = f'Pre-dirty file: {rel} (diff unavailable)\n'
+                chunks.append(msg2)
+                local.append(msg2)
+                inline_by_path[rel] = local
                 continue
         elif not old and new.get('index') and new['status'][1] != ' ':
             # The working file may undo part or all of the staged patch.
             staged.append(rel)
 
         if old and old.get('backup') and backup_root is not None:
-            chunks.append(_dirty_diff(root, backup_root / 'baseline_files', rel, rel in deleted))
+            msg = _dirty_diff(root, backup_root / 'baseline_files', rel, rel in deleted)
+            chunks.append(msg)
+            local.append(msg)
         elif new.get('status') == '??':
-            chunks.append(_preview(root, rel, label))
+            msg = _preview(root, rel, label)
+            chunks.append(msg)
+            local.append(msg)
         else:
             if old:
-                chunks.append(f'# Note: {rel} had pre-existing edits before this task\n')
+                msg = f'# Note: {rel} had pre-existing edits before this task\n'
+                chunks.append(msg)
+                local.append(msg)
             tracked.append(rel)
+        if local:
+            inline_by_path[rel] = local
+
+    parents: set[str] = set()
+    tracked_patch = ''
+    staged_patch = ''
     if tracked or staged:
         paths = after['files'].keys() | set(delta['changed_files'])
         parents = {str(parent) for path in paths for parent in Path(path).parents}
     if tracked:
         base = before['head'] or git_empty_tree(root)
-        patch = _file_diff(root, base, tracked, parents)
-        if patch:
-            chunks.append(patch)
+        tracked_patch = _file_diff(root, base, tracked, parents)
+        if tracked_patch:
+            chunks.append(tracked_patch)
     if staged:
-        patch = _file_diff(root, '--cached', staged, parents)
-        if patch:
-            chunks.append('# Staged changes (index vs HEAD)\n' + patch)
+        staged_patch = _file_diff(root, '--cached', staged, parents)
+        if staged_patch:
+            chunks.append('# Staged changes (index vs HEAD)\n' + staged_patch)
+    return chunks, inline_by_path, tracked, staged, tracked_patch, staged_patch, parents
+
+
+def render_diff_for_review(
+    before: WorkspaceSnapshot,
+    after: WorkspaceSnapshot,
+    delta: dict[str, Any],
+    backup_root: Optional[Path] = None,
+    *,
+    max_chars: int = MAX_DIFF_CHARS_FOR_REVIEW,
+) -> tuple[str, list[str]]:
+    chunks, inline_by_path, tracked, staged, tracked_patch, staged_patch, parents = _render_diff_parts(
+        before, after, delta, backup_root,
+    )
+    full = '\n'.join(chunks)
+    redacted_full = '\n'.join(redact_secrets(line) for line in full.splitlines())
+    if len(redacted_full) <= max_chars:
+        return redacted_full, []
+
+    changed = list(delta['changed_files'])
+    out_of_scope = set(delta.get('out_of_scope_files', []))
+    ordered = sorted(
+        changed,
+        key=lambda p: (2 if _is_bulky_diff_file(p) else (1 if p in out_of_scope else 0), p),
+    )
+    tracked_set = set(tracked)
+    staged_set = set(staged)
+    tracked_map = _split_unified_git_diff(tracked_patch, tracked) if tracked else {}
+    staged_map = _split_unified_git_diff(staged_patch, staged) if staged else {}
+    selected: list[str] = []
+    manifest: list[str] = []
+    used = 0
+    total = len(ordered)
+    for idx, rel in enumerate(ordered):
+        remaining_files = total - idx
+        remaining = max_chars - used - (1 if selected else 0)
+        if remaining < 500:
+            manifest.append(f'{rel} (omitted)')
+            continue
+        needs_fallback = (rel in tracked_set and tracked_map is None) or (rel in staged_set and staged_map is None)
+        if needs_fallback:
+            raw_chunk = _render_single_path_diff(rel, before, after, delta, parents, backup_root)
+        else:
+            parts = list(inline_by_path.get(rel, ()))
+            if rel in tracked_set and tracked_map and rel in tracked_map:
+                parts.append(tracked_map[rel])
+            if rel in staged_set and staged_map and rel in staged_map:
+                parts.append('# Staged changes (index vs HEAD)\n' + staged_map[rel])
+            raw_chunk = '\n'.join(parts)
+        chunk = '\n'.join(redact_secrets(line) for line in raw_chunk.splitlines())
+        if not chunk:
+            continue
+        per_file_cap = min(15_000, max(500, remaining // remaining_files))
+        cap = min(per_file_cap, remaining)
+        if len(chunk) > cap:
+            marker = '\n... [file diff truncated]'
+            slice_len = max(0, cap - len(marker))
+            piece = chunk[:slice_len] + marker if slice_len else marker.lstrip()
+            selected.append(piece)
+            used += len(piece) + (1 if len(selected) > 1 else 0)
+            manifest.append(f'{rel} (truncated at {slice_len}/{len(chunk)} chars)')
+        else:
+            selected.append(chunk)
+            used += len(chunk) + (1 if len(selected) > 1 else 0)
+    return '\n'.join(selected), manifest
+
+
+def render_diff(before: WorkspaceSnapshot, after: WorkspaceSnapshot, delta: dict[str, Any],
+                backup_root: Optional[Path] = None) -> str:
+    chunks, *_ = _render_diff_parts(before, after, delta, backup_root)
     return '\n'.join(chunks)

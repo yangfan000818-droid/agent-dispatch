@@ -92,4 +92,4 @@ dispatch apply "$id" --dry-run
 dispatch apply "$id"
 ```
 
-预演时检查 `warnings`，留意源仓其他改动、验收证据和换行转换。回灌后比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。若有 `eol_conversion`，按需复验依赖文件字节的行为。最后单独运行 `dispatch cleanup "$id"`。若拒绝清理，先保留现场并检查未交付改动。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。
+预演时检查 `warnings`，留意源仓其他改动、验收证据和换行转换。回灌后比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。若有 `eol_conversion`，按需复验依赖文件字节的行为。最后单独运行 `dispatch cleanup "$id"`：若工作树与已回灌补丁指纹一致且无忽略文件，无需 `--force` 即可安全清理；若拒绝清理，先查看返回的 `dirty_files` / `ignored_files` 并保留现场。若运行中进程被强杀导致 `running` 僵死，先用 `dispatch reconcile "$id"` 检查并恢复。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。

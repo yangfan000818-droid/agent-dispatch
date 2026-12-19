@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import redirect_stdout
+import inspect
 import io
 import json
 import os
@@ -20,7 +21,14 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 from dispatch_lib import process
 
 def _mock_process(respond):
+    params = inspect.signature(respond).parameters
+    accepts_on_start = "on_start" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
     def run(cmd, *, stdout_path, stderr_path, progress_label, **kwargs):
+        if not accepts_on_start:
+            kwargs.pop("on_start", None)
         code, stdout, stderr, timed_out = respond(cmd, **kwargs)
         return process.ProcessResult(
             code, timed_out, False, 0.1, stdout_path, stderr_path,

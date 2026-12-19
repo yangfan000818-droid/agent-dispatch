@@ -155,3 +155,170 @@ class TestLifecycle(DispatchTestBase):
             with self.assertRaises(SystemExit) as ctx_lock:
                 self._run_init(repo, task_id="lock-blocked")
             self.assertIn("locked", str(ctx_lock.exception))
+
+    def test_doctor_neutral_session_and_overlap_check(self) -> None:
+        args = argparse.Namespace(cwd=str(self.tmp_path))
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="sess-123"), \
+                mock.patch.object(store, "resolve_bin", return_value=None), redirect_stdout(output):
+            lifecycle.cmd_doctor(args)
+        report = json.loads(output.getvalue())
+        self.assertNotIn("magpie", report["tools"])
+        self.assertFalse(report["state_root_is_default"])
+        self.assertTrue(report["state_root_overlaps_workspace"])
+        self.assertEqual(report["session"], {
+            "detected": True, "source": "AGENT_DISPATCH_SESSION_ID", "session_id": "sess-123",
+        })
+        self.assertTrue(any("state_root_overlaps_workspace" in w for w in report["warnings"]))
+
+    def test_report_includes_evidence_warnings_and_totals(self) -> None:
+        info = self._run_init(self.repo)
+        task = store.load_state("t1")
+        snap = Path(info["task_dir"]) / "snap.json"
+        snap.write_text(json.dumps(task["baseline"]))
+        obs = dict(pre_snapshot=str(snap), post_snapshot=str(snap), coverage="full",
+                   audit_complete=True, touched_files=[], out_of_scope_files=[], unexpected_edits=[])
+        task["rounds"] = [
+            dict(round=1, role="verify", status="completed", outcome="PASS", duration_sec=1.5,
+                 warnings=["zero_tests: verify command 1 reported zero tests"], observation=obs),
+            dict(round=2, role="review", status="completed", outcome="PASS", duration_sec=2.25,
+                 cost_usd=0.05, models_used=["test-model"], schema_valid=True,
+                 warnings=["verdict_inconsistency: verdict=PASS despite 1 FAIL dod_checks item(s)"],
+                 observation=obs),
+        ]
+        store.save_state(task)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            lifecycle.cmd_report(argparse.Namespace(task_id="t1", refresh=False))
+        text = output.getvalue()
+        self.assertIn("**Totals**: rounds=2, duration=3.75s, cost=$0.05, models=test-model", text)
+        header = text.split("## Verify Rounds", 1)[0]
+        self.assertIn("zero_tests: verify command 1 reported zero tests", header)
+        self.assertIn("verdict_inconsistency: verdict=PASS despite 1 FAIL dod_checks item(s)", header)
+        # L2: partial cost and duration counts labeled clearly
+        task["rounds"].append(
+            dict(round=3, role="work", status="interrupted", outcome="ERROR", duration_sec=None,
+                 cost_usd=None, observation=obs),
+        )
+        store.save_state(task)
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            lifecycle.cmd_report(argparse.Namespace(task_id="t1", refresh=False))
+        text2 = out2.getvalue()
+        self.assertIn("duration=3.75s (2/3 rounds)", text2)
+        self.assertIn("cost=$0.05 (1/2 agent rounds)", text2)
+
+    def test_reconcile_dead_live_and_unknown_child_pgid(self) -> None:
+        import signal
+        import sys
+        from dispatch_lib import process, progress
+
+        self._run_init(self.repo, task_id="rec")
+        task = store.load_state("rec")
+        pre = Path(store.task_dir_for("rec")) / "work-r1-pre.json"
+        pre.write_text(json.dumps(task["baseline"]))
+        record = dict(
+            task_id="rec", round=1, role="work", agent="codex", status="running", outcome=None,
+            started_at="2026-12-14T08:00:00Z", child_seq=1,
+            observation={"pre_snapshot": str(pre), "audit_complete": False},
+            warnings=[],
+        )
+        task["rounds"] = [record]
+        store.save_state(task)
+
+        def call_reconcile(*, terminate=False, confirm=False, failure=False):
+            buf = io.StringIO()
+            ns = argparse.Namespace(
+                task_id="rec", allow_nested=True, terminate_child=terminate, confirm_stopped=confirm,
+            )
+            with redirect_stdout(buf):
+                if failure:
+                    with self.assertRaises(SystemExit):
+                        lifecycle.cmd_reconcile(ns)
+                else:
+                    lifecycle.cmd_reconcile(ns)
+            return json.loads(buf.getvalue())
+
+        # Busy lock rejects reconcile
+        with store.task_lock("rec"):
+            with self.assertRaises(store.LockContentionError):
+                call_reconcile(confirm=True)
+
+        # Missing child_pgid requires --confirm-stopped
+        self.assertEqual(call_reconcile(failure=True)["reason"], "child_status_unknown")
+
+        # Live orphaned child_pgid (reparented when launcher exits, matching real SIGKILL)
+        launcher = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            "print(p.pid, flush=True)"
+        )
+        orphan_pid = int(subprocess.check_output([sys.executable, "-c", launcher], text=True).strip())
+        try:
+            lstart = process.pgid_lstart(orphan_pid)
+            self.assertTrue(lstart)
+            # H6: mismatched lstart refuses to terminate (PGID reuse protection)
+            progress.write(record, "agent_running", 30, child_pgid=orphan_pid, child_seq=1, child_lstart="BAD LSTART")
+            self.assertEqual(call_reconcile(terminate=True, failure=True)["reason"], "child_identity_mismatch")
+            # M1: two running rounds with --confirm-stopped still refuse when matched child_pgid is alive
+            task_multi = store.load_state("rec")
+            task_multi["rounds"].append(dict(
+                task_id="rec", round=2, role="verify", agent=None, status="running", outcome=None,
+                started_at="2026-12-14T08:30:00Z", observation={"audit_complete": False}, warnings=[],
+            ))
+            store.save_state(task_multi)
+            progress.write(record, "agent_running", 30, child_pgid=orphan_pid, child_seq=1, child_lstart=lstart)
+            self.assertEqual(call_reconcile(confirm=True, failure=True)["reason"], "child_group_still_alive")
+            # Restore single running round and terminate cleanly
+            store.save_state(task)
+            self.assertEqual(call_reconcile(failure=True)["reason"], "child_group_still_alive")
+            (self.repo / "partial.txt").write_text("left behind")
+            res = call_reconcile(terminate=True)
+            self.assertTrue(res["reconciled"])
+            self.assertEqual(res["reconciled_rounds"], [1])
+            self.assertEqual(res["terminated_child_pgid"], orphan_pid)
+        finally:
+            try:
+                os.killpg(orphan_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        updated = store.load_state("rec")
+        r1 = updated["rounds"][0]
+        self.assertEqual(r1["status"], "interrupted")
+        self.assertEqual(r1["error_kind"], "reconciled")
+        self.assertFalse(r1["observation"]["audit_complete"])
+        self.assertEqual(r1["observation"]["touched_files"], ["partial.txt"])
+        self.assertEqual(progress.read(updated)["stage"], "finished")
+
+        # Dead child_pgid with matching child_seq reconciles automatically without flags
+        task2 = store.load_state("rec")
+        dead_rec = dict(record, round=2, started_at="2026-12-14T09:00:00Z", status="running", child_seq=1,
+                        observation={"pre_snapshot": str(pre), "audit_complete": False}, warnings=[])
+        task2["rounds"].append(dead_rec)
+        store.save_state(task2)
+        progress.write(dead_rec, "agent_running", 30, child_pgid=orphan_pid, child_seq=1)
+        res2 = call_reconcile()
+        self.assertTrue(res2["reconciled"])
+        self.assertEqual(res2["reconciled_rounds"], [2])
+        self.assertIsNone(res2["terminated_child_pgid"])
+
+        # H7: stale child_seq in progress.json refuses automatic reconcile until --confirm-stopped
+        task3 = store.load_state("rec")
+        stale_seq_rec = dict(record, round=3, started_at="2026-12-14T10:00:00Z", status="running", child_seq=2,
+                             observation={"pre_snapshot": str(pre), "audit_complete": False}, warnings=[])
+        task3["rounds"].append(stale_seq_rec)
+        store.save_state(task3)
+        progress.write(stale_seq_rec, "agent_running", 30, child_pgid=orphan_pid, child_seq=1)
+        self.assertEqual(call_reconcile(failure=True)["reason"], "child_status_unknown")
+        self.assertTrue(call_reconcile(confirm=True)["reconciled"])
+
+    def test_doctor_handles_missing_git_gracefully(self) -> None:
+        args = argparse.Namespace(cwd=str(self.repo))
+        output = io.StringIO()
+        with mock.patch.object(git, "is_git_repo", side_effect=FileNotFoundError("git missing")), \
+                mock.patch.object(store, "resolve_bin", return_value=None), redirect_stdout(output):
+            lifecycle.cmd_doctor(args)
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["state_root_overlaps_workspace"])
+        self.assertTrue(any("git_repo_check_unavailable" in w for w in report["warnings"]))

@@ -13,8 +13,9 @@ from . import agents, parsing, process, progress, prompts, state, workspace
 
 
 WORKER_ROLES = ("work", "rework")
-PREVIEW_BYTES = 1500
-REVIEW_STREAM_CHARS = 500
+PREVIEW_BYTES = 16_000
+REVIEW_STREAM_CHARS = 2000
+REVIEW_FAIL_STREAM_CHARS = 4000
 ZERO_TESTS = re.compile(r"\b(?:ran 0 tests?|collected 0 items?|no tests (?:ran|found))\b", re.IGNORECASE)
 
 
@@ -128,12 +129,13 @@ def _verify_evidence(task: dict, current: dict) -> Optional[dict]:
     commands = []
     for item in verify["commands"]:
         command = {key: item[key] for key in fields}
+        limit = REVIEW_FAIL_STREAM_CHARS if item.get("outcome") != "PASS" else REVIEW_STREAM_CHARS
         # output_preview falls back to stderr for commands such as unittest.
         stdout = item["output_preview"] if item.get("stdout_size", 1) else ""
         for stream, preview in (("stdout", stdout), ("stderr", item["stderr_preview"])):
             if preview:
-                command[stream] = state.redact_secrets(preview)[-REVIEW_STREAM_CHARS:]
-                if len(preview) > REVIEW_STREAM_CHARS:
+                command[stream] = state.redact_secrets(preview)[-limit:]
+                if len(preview) > limit:
                     command["truncated"] = True
         commands.append(command)
     evidence["commands"] = commands
@@ -176,6 +178,9 @@ class RoundRunner:
         self.session = None
         self.review = None
         self.instructions = ""
+        self.child_pgid: Optional[int] = None
+        self.child_seq: int = 0
+        self.child_lstart: Optional[str] = None
 
     def _agent(self) -> Optional[str]:
         if self.role == "verify":
@@ -251,7 +256,29 @@ class RoundRunner:
         return snapshot
 
     def _publish(self, stage: str) -> None:
-        progress.write(self.record, stage, self.heartbeat_sec)
+        if stage in ("preparing", "capturing_snapshot", "finished"):
+            self.child_pgid = None
+            self.child_lstart = None
+        progress.write(
+            self.record,
+            stage,
+            self.heartbeat_sec,
+            child_pgid=self.child_pgid,
+            child_seq=self.child_seq or None,
+            child_lstart=self.child_lstart,
+        )
+
+    def _next_child_seq(self) -> None:
+        self.child_seq += 1
+        self.record["child_seq"] = self.child_seq
+        self.child_pgid = None
+        self.child_lstart = None
+        state.save_state(self.task)
+
+    def _on_child_start(self, pgid: int) -> None:
+        self.child_pgid = pgid
+        self.child_lstart = process.pgid_lstart(pgid)
+        self._publish("verifying" if self.role == "verify" else "agent_running")
 
     def run(self) -> dict:
         self.before = self._snapshot("pre")
@@ -315,8 +342,10 @@ class RoundRunner:
     def _verify(self) -> None:
         commands = self.record["commands"]
         self.record["output_complete"] = True
+        timed_out_code: Optional[int] = None
         env = state.make_child_env("verifier", self.task["task_id"])
         for index, command in enumerate(self.args.cmd, 1):
+            self._next_child_seq()
             self._publish("verifying")
             run = process.run_subprocess_managed(
                 ["/bin/sh", "-c", command], input_text=None, cwd=self.cwd, env=env,
@@ -324,6 +353,7 @@ class RoundRunner:
                 stderr_path=Path(f"{self.prefix}-c{index}.stderr"),
                 progress_label=f"verify R{self.number} [{index}/{len(self.args.cmd)}]",
                 on_heartbeat=lambda: self._publish("verifying"),
+                on_start=self._on_child_start,
             )
             result = _verify_command(command, run)
             commands.append(result)
@@ -337,9 +367,11 @@ class RoundRunner:
                 self.record["exit_code"] = run.exit_code or 130
                 return
             if run.timed_out:
-                self._failure("timeout", "timeout")
-                self.record["exit_code"] = run.exit_code or 124
-        if self.record["status"] == "running":
+                timed_out_code = run.exit_code or 124
+        if timed_out_code is not None:
+            self._failure("timeout", "timeout")
+            self.record["exit_code"] = timed_out_code
+        elif self.record["status"] == "running":
             code = next((item["exit_code"] for item in commands if item["exit_code"]), 0)
             self.record.update(status="completed", exit_code=code, outcome="FAIL" if code else "PASS")
 
@@ -353,14 +385,37 @@ class RoundRunner:
             )
         baseline = self.task["baseline"]
         changes = workspace.compare_snapshots(baseline, current, self.task["scope"])
-        diff = workspace.render_diff(baseline, current, changes, self.directory)
+        diff, truncated_files = workspace.render_diff_for_review(
+            baseline, current, changes, self.directory, max_chars=state.MAX_DIFF_CHARS_FOR_REVIEW,
+        )
+        since_resumed = None
+        resumed_round = self.record["resumed_from_round"]
+        if resumed_round is not None:
+            prev = next((r for r in self.task["rounds"] if r["round"] == resumed_round), None)
+            prev_post = workspace.read_snapshot((prev or {}).get("observation", {}).get("post_snapshot"))
+            if prev_post and all(prev_post.get(k) == current.get(k) for k in ("is_git", "root", "cwd_prefix")):
+                try:
+                    delta = workspace.compare_snapshots(prev_post, current, self.task["scope"])
+                    since_resumed = {
+                        "from_round": resumed_round,
+                        "head_changed": delta["head_changed"],
+                        "changed_files": delta["changed_files"],
+                        "added_files": delta["added_files"],
+                        "modified_files": delta["modified_files"],
+                        "deleted_files": delta["deleted_files"],
+                    }
+                except (Exception, SystemExit) as exc:
+                    self.warnings.append(
+                        "resumed_delta_unavailable: " + state.redact_secrets(str(exc))[:300]
+                    )
         verify = _verify_evidence(self.task, current)
         if verify and verify.get("freshness") != "fresh":
             self.warnings.append(f"verify R{verify['round']} freshness: {verify.get('freshness', 'unknown')}")
         context = prompts.ReviewContext(
             **common, focus=self.args.focus, schema=self.schema, is_git=current["is_git"],
             changes=changes, diff=diff, worker=_worker_evidence(self.task), verify=verify,
-            resumed_from_round=self.record["resumed_from_round"],
+            resumed_from_round=resumed_round, diff_truncated_files=truncated_files,
+            since_resumed=since_resumed,
         )
         return prompts.build_review_prompt(context)
 
@@ -373,6 +428,7 @@ class RoundRunner:
             stdout_path=Path(self.artifacts["stdout"]), stderr_path=Path(self.artifacts["stderr"]),
             progress_label=f"{self.role} R{self.number} ({self.agent})",
             on_heartbeat=lambda: self._publish("agent_running"),
+            on_start=self._on_child_start,
         )
         if self.agent == "codex":
             self.artifacts["last_message"] = f"{self.prefix}-last.md"
@@ -392,6 +448,7 @@ class RoundRunner:
         self.artifacts.update(prompt=f"{self.prefix}-prompt.md", stdout=f"{self.prefix}.stdout",
                               stderr=f"{self.prefix}.stderr", output=f"{self.prefix}.md")
         state.write_private_text(Path(self.artifacts["prompt"]), prompt)
+        self._next_child_seq()
         self._publish("agent_running")
         result = self._invoke(prompt)
         for key in ("exit_code", "session_id", "models_used", "cost_usd", "usage", "permission_denials",
@@ -436,7 +493,8 @@ class RoundRunner:
                 self._failure("schema")
         elif self.record["status"] == "completed":
             self.review = payload
-            self.record.update(outcome=payload["verdict"], summary=state.redact_secrets(payload["summary"])[:2000])
+            summary_text = state.redact_secrets(payload["summary"])[:2000]
+            self.record.update(outcome=payload["verdict"], summary=summary_text, result_preview=summary_text)
             self.warnings.extend(parsing.check_review_consistency(payload))
             self.artifacts["review"] = f"{self.prefix}.json"
             data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")

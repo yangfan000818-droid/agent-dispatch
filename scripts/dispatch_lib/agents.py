@@ -452,19 +452,18 @@ def invoke_claude(
     stderr_path: Path,
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
+    on_start: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("claude")
     if not bin_path:
         raise SystemExit("`claude` CLI not found in PATH.")
 
     validate_permission_mode("claude", permission_mode)
-    if role == "reviewer":
-        permission_mode = "plan"
+    is_review = role == "reviewer"
+    policy = policy_settings("claude", cwd, review=is_review, mode=permission_mode)
+    permission_mode = policy["permission_mode"]
+    if is_review:
         disallowed_tools = CLAUDE_READONLY_DISALLOWED_TOOLS
-    elif role == "worker" and permission_mode is None:
-        default_mode = detect_claude_default_permission_mode(cwd=cwd)
-        if default_mode is None or default_mode in ("default", "manual", "plan"):
-            permission_mode = "acceptEdits"
 
     effort = validate_effort(effort, "claude")
     cmd = [bin_path, "-p", "--disable-slash-commands", "--output-format", "stream-json",
@@ -486,7 +485,7 @@ def invoke_claude(
     run = process.run_subprocess_managed(
         cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
-        on_heartbeat=on_heartbeat,
+        on_heartbeat=on_heartbeat, on_start=on_start,
     )
     return _agent_result("claude", run, parse_claude_output(run.stdout_path), model)
 
@@ -509,6 +508,7 @@ def invoke_codex(
     stderr_path: Path,
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
+    on_start: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("codex")
     if not bin_path:
@@ -517,7 +517,7 @@ def invoke_codex(
     if sandbox not in ("read-only", "workspace-write"):
         raise SystemExit(f"Unsupported codex sandbox: {sandbox!r}")
     if role == "reviewer":
-        sandbox = "read-only"
+        sandbox = policy_settings("codex", cwd, review=True, mode=None)["sandbox"]
     effort = validate_effort(effort, "codex")
     cmd = [bin_path, "-s", sandbox, "-a", "never", "exec"]
     if resume_session:
@@ -539,7 +539,7 @@ def invoke_codex(
     run = process.run_subprocess_managed(
         cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
-        on_heartbeat=on_heartbeat,
+        on_heartbeat=on_heartbeat, on_start=on_start,
     )
     return _agent_result("codex", run, parse_codex_jsonl(run.stdout_path, out_last_msg), model)
 
@@ -561,14 +561,16 @@ def invoke_agy(
     stderr_path: Path,
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
+    on_start: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("agy")
     if not bin_path:
         raise SystemExit("`agy` CLI not found in PATH.")
 
     validate_permission_mode("agy", mode)
-    if role == "reviewer":
-        mode, sandbox = "plan", True
+    policy = policy_settings("agy", cwd, review=(role == "reviewer"), mode=mode)
+    mode = policy["permission_mode"]
+    sandbox = bool(policy["sandbox"]) or bool(sandbox)
     effort = validate_effort(effort, "agy")
     cmd = [bin_path, "--disable-slash-commands", "--input-format", "stream-json",
            "--output-format", "stream-json", "--mode", mode]
@@ -587,7 +589,7 @@ def invoke_agy(
     run = process.run_subprocess_managed(
         cmd, input_text=stdin_payload, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
-        on_heartbeat=on_heartbeat,
+        on_heartbeat=on_heartbeat, on_start=on_start,
     )
     parsed = parse_agy_stream_json(run.stdout_path, expect_schema=bool(json_schema_path))
     return _agent_result("agy", run, parsed, model)
@@ -607,6 +609,7 @@ def invoke_pi(
     stderr_path: Path,
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
+    on_start: Optional[Callable[[int], None]] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("pi")
     if not bin_path:
@@ -629,6 +632,6 @@ def invoke_pi(
     run = process.run_subprocess_managed(
         cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
-        on_heartbeat=on_heartbeat,
+        on_heartbeat=on_heartbeat, on_start=on_start,
     )
     return _agent_result("pi", run, parse_pi_jsonl(run.stdout_path, resume_session), model)

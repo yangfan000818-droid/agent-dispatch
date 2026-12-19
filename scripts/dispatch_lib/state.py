@@ -108,11 +108,18 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def detect_main_session(explicit: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    if explicit is not None:
+        return explicit, "--session"
+    for name in ("AGENT_DISPATCH_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        value = os.getenv(name)
+        if value:
+            return value, name
+    return None, None
+
+
 def main_session_id(explicit: Optional[str] = None, *, required: bool = False) -> Optional[str]:
-    value = explicit
-    if value is None:
-        value = (os.getenv("AGENT_DISPATCH_SESSION_ID") or os.getenv("CODEX_THREAD_ID")
-                 or os.getenv("CODEX_SESSION_ID") or None)
+    value, _ = detect_main_session(explicit)
     if value is None:
         if required:
             raise SystemExit("No main session detected. Supply --session ID or AGENT_DISPATCH_SESSION_ID.")
@@ -256,13 +263,25 @@ def acquire_lock(
         time.sleep(min(remaining, 0.05))
 
 
+def task_lock_path(task_id: str) -> Path:
+    return get_state_root() / ".locks" / f"task-{validate_task_id(task_id)}.lock"
+
+
+def unlink_task_lock(task_id: str) -> None:
+    """Best-effort removal of a task lock file; call only while holding exclusive task_lock."""
+    try:
+        task_lock_path(task_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 @contextmanager
 def task_lock(task_id: str, *, shared: bool = False, wait_sec: float = 0.0) -> Iterator[None]:
     root = get_state_root()
     ensure_dir_private(root)
     valid_id = validate_task_id(task_id)
     with acquire_lock(
-        root / ".locks" / f"task-{valid_id}.lock",
+        task_lock_path(valid_id),
         f"Task {valid_id}",
         shared=shared,
         wait_sec=wait_sec,
