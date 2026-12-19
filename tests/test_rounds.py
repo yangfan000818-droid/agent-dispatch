@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shlex
+import sys
 from unittest import mock
 
-from support import DispatchTestBase, _init_git_repo, _mock_process
+from support import DispatchTestBase, _git, _init_git_repo, _mock_process
 from dispatch_lib import agents, cli, lifecycle, process, progress, prompts, state, workspace
 
 
@@ -374,6 +377,23 @@ class TestRounds(DispatchTestBase):
         self.assertFalse(list(self.directory.glob("*.diff")))
         self.assertNotIn("diff", resumed["artifacts"])
 
+    def test_review_and_diff_show_staged_edits_even_when_working_copy_matches_head(self):
+        _init_git_repo(self.repo)
+        self._run_init(self.repo, task_id="staged")
+        target = self.repo / "README.md"
+        target.write_text("index only\n")
+        _git(self.repo, "add", "README.md")
+        target.write_text("# Repo\n")
+        args = self.parser.parse_args(["diff", "staged"])
+        with redirect_stdout(io.StringIO()) as output:
+            args.func(args)
+        diff = output.getvalue().strip()
+        self.assertIn("Staged changes (index vs HEAD)", diff)
+        self.assertIn("+index only", diff)
+        self.command("review", task_id="staged")
+        self.assertIn(diff, self.calls[-1]["prompt"])
+        self.assertEqual(_git(self.repo, "show", ":README.md").stdout, "index only\n")
+
     def test_latest_worker_and_verify_never_fall_back(self):
         self.results = {"result_text": "obsolete worker success"}
         self.command("work")
@@ -400,6 +420,7 @@ class TestRounds(DispatchTestBase):
         self.assertTrue(result["warnings"])
         self.assertEqual(Path(second["stderr_path"]).stat().st_mode & 0o777, 0o600)
         self.assertIn("verify", self.logs)
+        self.assertIn("verify_output_incomplete: verify R1 output_complete=false", self.command("status")["warnings"])
 
     def test_redaction_precedes_preview_and_prompt(self):
         self.results = {"result_text": "w" * 1980 + " password=private-secret"}
@@ -411,6 +432,117 @@ class TestRounds(DispatchTestBase):
         self.assertIn("[REDACTED]", result["commands"][0]["stderr_preview"])
         self.command("review")
         self.assertNotIn("private", self.calls[-1]["prompt"])
+
+    def test_successful_verify_shares_bounded_output_and_zero_tests_with_reviewer(self):
+        empty_suite = "import unittest\nunittest.TextTestRunner().run(unittest.TestSuite())"
+        suite = f"{shlex.quote(sys.executable)} -B -c {shlex.quote(empty_suite)}"
+        result = self.command("verify", "--cmd", "printf '%0600d %s' 1 password=private", "--cmd", suite)
+        self.assertEqual((result["outcome"], result["exit_code"]), ("PASS", 0))
+        warning = "zero_tests: verify command 2 reported zero tests"
+        self.assertEqual(result["warnings"], [warning])
+        self.command("review")
+        block = self.calls[-1]["prompt"].split("## Latest Verify", 1)[1].split("## Task Evidence", 1)[0]
+        self.assertNotIn("private", block)
+        evidence, _ = json.JSONDecoder().raw_decode(block[block.index("{"):])
+        self.assertIn(warning, evidence["warnings"])
+        first, second = evidence["commands"]
+        self.assertTrue(first["stdout"].endswith("password=[REDACTED]"))
+        self.assertEqual(len(first["stdout"]), 500)
+        self.assertTrue(first["truncated"])
+        self.assertFalse(result["commands"][0]["truncated"])
+        self.assertIn("Ran 0 tests", second["stderr"])
+        self.assertNotIn("stdout", second)
+
+    def test_zero_test_warnings_only_follow_output_and_preserve_exit_codes(self):
+        result = self.command("verify", "--cmd", "echo 'Ran 10 tests' # Ran 0 tests",
+                              "--cmd", "echo 'collected 0 items / no tests ran'",
+                              "--cmd", "echo 'No tests found' >&2; exit 5", code=5)
+        self.assertEqual((result["outcome"], result["exit_code"]), ("FAIL", 5))
+        self.assertEqual(result["warnings"], [
+            "zero_tests: verify command 2 reported zero tests",
+            "zero_tests: verify command 3 reported zero tests",
+        ])
+
+    def test_empty_review_evidence_is_advisory(self):
+        self.payload["summary"] = "  "
+        result = self.command("review")
+        self.assertTrue(result["schema_valid"])
+        self.assertEqual(result["outcome"], "PASS")
+        self.assertIn("review_evidence_missing: empty summary", result["warnings"])
+        self.assertIn("review_evidence_missing: empty dod_checks", result["warnings"])
+        self.payload.update(summary="Reviewed", dod_checks=[dict(criterion="Works", status="PASS", evidence="\t")])
+        result = self.command("review")
+        self.assertEqual(result["review"]["verdict"], "PASS")
+        self.assertEqual(result["warnings"], ["review_evidence_missing: 1 dod_checks item(s) with empty evidence"])
+        self.payload["dod_checks"][0]["evidence"] = "Read the implementation"
+        self.assertEqual(self.command("review")["warnings"], [])
+
+    def test_status_and_apply_share_current_evidence_warnings(self):
+        _init_git_repo(self.repo)
+        root = Path(self._run_init(self.repo, task_id="checks", worktree=True)["cwd"])
+        (root / "README.md").write_text("updated\n")
+        self.command("verify", "--cmd", "echo 'Ran 0 tests'", task_id="checks")
+        self.payload["dod_checks"] = [dict(criterion="Works", status="FAIL", evidence="")]
+        self.command("review", task_id="checks")
+        expected = [
+            "verdict_inconsistency: verdict=PASS despite 1 FAIL dod_checks item(s)",
+            "review_evidence_missing: 1 dod_checks item(s) with empty evidence",
+            "zero_tests: verify command 1 reported zero tests",
+        ]
+        for args in (("status",), ("status", "--refresh"), ("apply", "--dry-run"), ("apply",)):
+            result = self.command(*args, task_id="checks")
+            self.assertEqual(result["warnings"], expected)
+            self.assertEqual(result["evidence_summary"]["review"]["verdict"], "PASS")
+        self.assertTrue(result["applied"])
+        self.assertEqual((self.repo / "README.md").read_text(), "updated\n")
+
+    def test_replaced_checks_stop_warning_without_erasing_history(self):
+        self.command("verify", "--cmd", "echo 'Ran 0 tests'")
+        self.command("review")
+        self.command("verify", "--cmd", "echo 'Ran 2 tests'")
+        self.assertEqual(self.command("status")["warnings"], ["review_evidence_missing: empty dod_checks"])
+        self.payload["dod_checks"] = [dict(criterion="Works", status="PASS", evidence="Checked")]
+        self.command("review")
+        self.assertEqual(self.command("status", "--refresh")["warnings"], [])
+        self.command("verify", "--cmd", "echo 'Ran 0 tests'")
+        self.command("work")
+        self.assertEqual(self.command("status")["warnings"], [])
+        self.assertIn("zero_tests", state.load_state("t1")["rounds"][0]["warnings"][0])
+
+    def test_review_artifact_is_checked_only_on_refresh_and_delivery(self):
+        _init_git_repo(self.repo)
+        root = Path(self._run_init(self.repo, task_id="proof", worktree=True)["cwd"])
+        (root / "README.md").write_text("updated\n")
+        self.command("verify", "--cmd", "true", task_id="proof")
+        self.payload["dod_checks"] = [dict(criterion="Works", status="PASS", evidence="Checked")]
+        record = self.command("review", task_id="proof")
+        artifact = Path(record["artifacts"]["review"])
+        original = artifact.read_bytes()
+        self.assertEqual(record["review_sha256"], hashlib.sha256(original).hexdigest())
+        report = self.parser.parse_args(["report", "proof", "--refresh"])
+        changed = json.loads(original)
+        changed["dod_checks"][0]["evidence"] = "forged"
+        for reason, data in (("missing", None), ("invalid", b"{"), ("changed", json.dumps(changed).encode()),
+                             ("restored", original)):
+            with self.subTest(reason=reason):
+                if data is None:
+                    artifact.unlink()
+                else:
+                    artifact.write_bytes(data)
+                self.assertEqual(self.command("status", task_id="proof")["warnings"], [])
+                expected = [] if reason == "restored" else [f"review_artifact_{reason}: review R2"]
+                for args in (("status", "--refresh"), ("apply", "--dry-run")):
+                    result = self.command(*args, task_id="proof")
+                    self.assertEqual(result["warnings"], expected)
+                    self.assertEqual(result["evidence_summary"]["review"]["freshness"], "fresh")
+                with redirect_stdout(io.StringIO()) as output:
+                    report.func(report)
+                self.assertIn(expected[0] if expected else "DoD [PASS] Works", output.getvalue())
+                self.assertNotIn("forged", output.getvalue())
+        artifact.unlink()
+        applied = self.command("apply", task_id="proof")
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["warnings"], ["review_artifact_missing: review R2"])
 
     def test_independent_freshness_does_not_mutate_history(self):
         self.assertEqual(self.command("status")["evidence_summary"], {"verify": None, "review": None})
@@ -428,8 +560,14 @@ class TestRounds(DispatchTestBase):
         summary = refreshed["evidence_summary"]
         self.assertEqual(summary["verify"], {"round": 1, "outcome": "PASS", "freshness": "stale"})
         self.assertEqual(summary["review"], {"round": 2, "verdict": "PASS", "freshness": "fresh"})
+        self.assertEqual(refreshed["warnings"].count("verify R1 freshness: stale"), 1)
         (self.repo / "manual").write_text("revision 2")
         self.assertEqual(self.command("status", "--refresh")["evidence_summary"]["review"]["freshness"], "stale")
+        (self.repo / "manual").unlink()
+        self.assertIn("verify R1 freshness: stale", self.command("status")["warnings"])
+        self.assertCountEqual(self.command("status", "--refresh")["warnings"], [
+            "review R2 freshness: stale", "review_evidence_missing: empty dod_checks",
+        ])
         self.assertEqual((self.directory / "state.json").read_bytes(), original)
         unchecked = workspace.evidence_summary(state.load_state("t1"), None)
         self.assertEqual(unchecked["review"]["freshness"], "not_checked")
@@ -450,6 +588,50 @@ class TestRounds(DispatchTestBase):
         assert_unknown()
         path.unlink()
         assert_unknown()
+
+    def test_apply_warns_on_stale_passes_and_digests_the_actual_patch(self):
+        _init_git_repo(self.repo)
+        root = Path(self._run_init(self.repo, task_id="delivery", worktree=True)["cwd"])
+        target = root / "README.md"
+        target.write_text("checked\n")
+        self.command("verify", "--cmd", "true", task_id="delivery")
+        self.payload["dod_checks"] = [dict(criterion="Works", status="PASS", evidence="Read README.md")]
+        self.command("review", task_id="delivery")
+        preview = self.command("apply", "--dry-run", task_id="delivery")
+        self.assertEqual(preview["warnings"], [])
+        self.assertRegex(preview["patch_sha256"], "^[0-9a-f]{64}$")
+        target.write_text("changed after review\n")
+        revised = self.command("apply", "--dry-run", task_id="delivery")
+        self.assertNotEqual(revised["patch_sha256"], preview["patch_sha256"])
+        self.assertEqual((self.repo / "README.md").read_text(), "# Repo\n")
+        applied = self.command("apply", task_id="delivery")
+        for result in (revised, applied):
+            self.assertIn("verify R1 freshness: stale", result["warnings"])
+            self.assertIn("review R2 freshness: stale", result["warnings"])
+        self.assertEqual(applied["applied_patch_sha256"], revised["patch_sha256"])
+        self.assertEqual((self.repo / "README.md").read_bytes(), target.read_bytes())
+
+    def test_readonly_staging_and_unstaging_invalidate_evidence_and_block_apply(self):
+        _init_git_repo(self.repo)
+        root = Path(self._run_init(self.repo, task_id="index", worktree=True)["cwd"])
+        (root / "README.md").write_text("worker edit")
+        self.command("verify", "--readonly", "--cmd", "true", task_id="index")
+        _git(root, "add", "README.md")
+        summary = self.command("status", "--refresh", task_id="index")["evidence_summary"]
+        self.assertEqual(summary["verify"]["freshness"], "stale")
+        self.edit = lambda: _git(root, "restore", "--staged", "README.md")
+        review = self.command("review", task_id="index")
+        verify = self.command("verify", "--readonly", "--cmd", "git add README.md", task_id="index")
+        for record in (review, verify):
+            self.assertEqual(record["observation"]["unexpected_edits"], ["README.md"])
+        summary = self.command("status", "--refresh", task_id="index")["evidence_summary"]
+        self.assertEqual(summary["verify"]["freshness"], "unknown")
+        self.assertEqual(summary["review"]["freshness"], "unknown")
+        result = self.command("apply", "--allow-out-of-scope", code=1, task_id="index")
+        self.assertEqual(result["reason"], "readonly_unexpected_edits")
+        self.assertEqual(result["reviewer_unexpected_code_edits"], ["README.md"])
+        self.assertEqual(result["verify_unexpected_code_edits"], ["README.md"])
+        self.assertEqual((self.repo / "README.md").read_text(), "# Repo\n")
 
     def test_readonly_edits_survive_worker_and_block_apply(self):
         _init_git_repo(self.repo)

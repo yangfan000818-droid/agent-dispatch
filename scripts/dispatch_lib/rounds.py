@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Optional
@@ -13,10 +14,41 @@ from . import agents, parsing, process, progress, prompts, state, workspace
 
 WORKER_ROLES = ("work", "rework")
 PREVIEW_BYTES = 1500
+REVIEW_STREAM_CHARS = 500
+ZERO_TESTS = re.compile(r"\b(?:ran 0 tests?|collected 0 items?|no tests (?:ran|found))\b", re.IGNORECASE)
 
 
 def _latest(task: dict, *roles: str) -> Optional[dict]:
     return next((entry for entry in reversed(task["rounds"]) if entry["role"] in roles), None)
+
+
+def current_checks(records: list[dict]) -> tuple[dict, dict]:
+    """Only the latest check of each role since the last implementation round."""
+    latest = {}
+    for record in reversed(records):
+        if record["role"] in WORKER_ROLES:
+            break
+        latest.setdefault(record["role"], record)
+    return latest.get("verify", {}), latest.get("review", {})
+
+
+def evidence_warnings(verify: dict, review: dict, *, live: Optional[dict] = None) -> list[str]:
+    """Prioritize actionable evidence gaps, preferring live freshness over saved observations."""
+    saved = [w for w in state.as_list(review.get("warnings")) if isinstance(w, str)]
+    warnings = [w for w in saved if w.startswith("verdict_inconsistency:")]
+    warnings.extend(w for w in saved if w.startswith("review_evidence_missing:"))
+    warnings.extend(w for w in saved if w.startswith("verdict_advisory:") and "UNVERIFIED" in w)
+    if live is not None:
+        for role, entry in live.items():
+            if entry and entry["freshness"] in ("stale", "unknown"):
+                warnings.append(f"{role} R{entry['round']} freshness: {entry['freshness']}")
+    elif review.get("round", 0) > verify.get("round", 0):
+        warnings.extend(w for w in saved if re.fullmatch(r"verify R[0-9]+ freshness: (stale|unknown)", w))
+    if verify.get("output_complete") is False:
+        warnings.append(f"verify_output_incomplete: verify R{verify['round']} output_complete=false")
+    warnings.extend(w for w in state.as_list(verify.get("warnings"))
+                    if isinstance(w, str) and w.startswith("zero_tests:"))
+    return list(dict.fromkeys(warnings))
 
 
 def _policy(args: argparse.Namespace, agent: Optional[str], cwd: Path, previous: Optional[dict]) -> dict:
@@ -96,9 +128,13 @@ def _verify_evidence(task: dict, current: dict) -> Optional[dict]:
     commands = []
     for item in verify["commands"]:
         command = {key: item[key] for key in fields}
-        if command["outcome"] != "PASS":
-            command["stdout"] = item["output_preview"][-500:]
-            command["stderr"] = item["stderr_preview"][-500:]
+        # output_preview falls back to stderr for commands such as unittest.
+        stdout = item["output_preview"] if item.get("stdout_size", 1) else ""
+        for stream, preview in (("stdout", stdout), ("stderr", item["stderr_preview"])):
+            if preview:
+                command[stream] = state.redact_secrets(preview)[-REVIEW_STREAM_CHARS:]
+                if len(preview) > REVIEW_STREAM_CHARS:
+                    command["truncated"] = True
         commands.append(command)
     evidence["commands"] = commands
     return evidence
@@ -289,7 +325,10 @@ class RoundRunner:
                 progress_label=f"verify R{self.number} [{index}/{len(self.args.cmd)}]",
                 on_heartbeat=lambda: self._publish("verifying"),
             )
-            commands.append(_verify_command(command, run))
+            result = _verify_command(command, run)
+            commands.append(result)
+            if ZERO_TESTS.search(result["output_preview"]) or ZERO_TESTS.search(result["stderr_preview"]):
+                self.warnings.append(f"zero_tests: verify command {index} reported zero tests")
             if not run.output_complete:
                 self.record["output_complete"] = False
                 self.warnings.append(f"verify command {index}: output incomplete; logs may be truncated")
@@ -400,7 +439,9 @@ class RoundRunner:
             self.record.update(outcome=payload["verdict"], summary=state.redact_secrets(payload["summary"])[:2000])
             self.warnings.extend(parsing.check_review_consistency(payload))
             self.artifacts["review"] = f"{self.prefix}.json"
-            state.write_private_text(Path(self.artifacts["review"]), json.dumps(payload, ensure_ascii=False) + "\n")
+            data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            state.write_private_bytes(Path(self.artifacts["review"]), data)
+            self.record["review_sha256"] = hashlib.sha256(data).hexdigest()
 
 
 def cmd_round(args: argparse.Namespace) -> None:

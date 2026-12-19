@@ -107,6 +107,20 @@ class TestMainSession(DispatchTestBase):
         self.command("verify", "alpha", "--cmd", "true")
         self.assertEqual(self.ids("--current-session"), {"alpha"})
 
+    def test_prune_protects_active_and_reopened_sessions_across_owners(self):
+        self.init("active", "--session", "thread-b")
+        self.init("reopened")
+        self.command("finish", "reopened")
+        self.command("verify", "reopened", "--cmd", "true")
+        self.init("finished")
+        self.command("finish", "finished")
+        for flags in (("--dry-run",), ()):
+            result = json.loads(self.command("prune", "--older-than-days", "0", *flags))
+            self.assertEqual(result["skipped_active_sessions"], ["active", "reopened"])
+            self.assertEqual([item["task_id"] for item in result["pruned"]], ["finished"])
+            self.assertEqual(state.task_dir_for("finished").exists(), bool(flags))
+        self.assertEqual(self.ids(), {"active", "reopened"})
+
     def test_attach_reopens_finished_task_in_selected_session(self):
         self.init("alpha")
         for target in ("thread-a", "thread-b"):

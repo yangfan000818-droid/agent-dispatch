@@ -161,6 +161,9 @@ def _rollback_init(repo_root: Path, tdir: Path, phase: str, created_files: list[
         if phase == "adding":
             raise RuntimeError("git worktree add did not complete")
         if phase == "added":
+            error = worktree.ignored_cleanup_error(wt_path)
+            if error:
+                raise RuntimeError(error)
             result = workspace.run_git(repo_root, ["worktree", "remove", str(wt_path)])
             if result.returncode:
                 raise RuntimeError(result.stderr.strip() or "git worktree remove failed")
@@ -409,12 +412,21 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
 
     base = tree["base_commit"]
     patch = worktree.build_worktree_patch(root, base, store.task_dir_for(state["task_id"]))
-    overlap = set(patch.paths).intersection(workspace.parse_git_status_porcelain(repo))
+    paths = set(patch.paths)
+    source_status = workspace.parse_git_status_porcelain(repo)
+    overlap = paths.intersection(source_status)
     if overlap:
         raise worktree.PatchRejected("dirty_overlap", dirty_overlap=sorted(overlap))
-    unreported = set(patch.paths).difference(delta["changed_files"])
-    delta["changed_files"] = sorted(set(delta["changed_files"]) | unreported)
-    delta["out_of_scope_files"] = sorted(set(delta["out_of_scope_files"]) | unreported)
+    unreported = paths.difference(delta["changed_files"])
+    missing = set(delta["changed_files"]) - paths
+    if patch.data and missing:
+        # Staged and unstaged edits can cancel out relative to the base commit.
+        omitted = workspace.net_changed_paths(root, base, missing)
+        if omitted:
+            raise worktree.PatchRejected("patch_missing_paths", missing_patch_paths=omitted)
+    if patch.data:
+        delta["changed_files"] = sorted(paths)
+        delta["out_of_scope_files"] = sorted(paths.intersection(delta["out_of_scope_files"]) | unreported)
     violations = _violations(state, delta)
     warnings = []
     for category in ("out_of_scope_files", "worker_out_of_scope_files"):
@@ -425,11 +437,15 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
     source = workspace.get_git_head(repo)
     if source != base:
         warnings.append(f"source_head_drifted: target HEAD {source} differs from {base}")
+    if source_status:
+        warnings.append(f"source_dirty: {len(source_status)} other changed path(s) in target repo")
     evidence = workspace.evidence_summary(state, current)
     for role, entry in evidence.items():
         outcome = (entry or {}).get("outcome" if role == "verify" else "verdict")
         if outcome != "PASS":
             warnings.append(f"{role}: {outcome or 'not run'}")
+    warnings.extend(rounds.evidence_warnings(*rounds.current_checks(state["rounds"]), live=evidence))
+    _read_review(rounds._latest(state, "review"), store.task_dir_for(state["task_id"]), warnings)
     result.update(changed_files=delta["changed_files"], base_commit=base, source_head=source,
                   head_drifted=source != base, warnings=warnings, evidence_summary=evidence)
     if not patch.data:
@@ -438,17 +454,24 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
         result.update(applied=False, reason="no_changes")
         return
 
+    warnings.extend(patch.warnings)
+    # Preserve the reviewed bytes when Git would rewrite whitespace. Honor strict rejection modes.
+    config = workspace.run_git(repo, ["config", "--get", "apply.whitespace"])
+    if config.returncode not in (0, 1):
+        raise worktree.PatchRejected("whitespace_config_failed", stderr=config.stderr.strip())
+    whitespace = ["--whitespace=warn"] if config.stdout.strip().lower() in ("fix", "strip") else []
+
     def apply(*options):
-        return workspace.run_git(repo, ["apply", *options, "-"], input_bytes=patch.data)
+        return workspace.run_git(repo, ["apply", *whitespace, *options, "-"], input_bytes=patch.data)
 
     result["patch_stat"] = apply("--stat").stdout.strip()
     check = apply("--check")
     if check.returncode:
         raise worktree.PatchRejected("patch_check_failed", stderr=check.stderr.strip())
-    if args.dry_run:
-        result.update(dry_run=True, check_passed=True)
-        return
     digest = hashlib.sha256(patch.data).hexdigest()
+    if args.dry_run:
+        result.update(dry_run=True, check_passed=True, patch_sha256=digest)
+        return
     tree.update(apply_state="applying", apply_patch_sha256=digest, apply_paths=patch.paths,
                 apply_repo_root=str(repo))
     store.save_state(state)
@@ -507,6 +530,11 @@ def _parse_iso_utc(raw: str) -> Optional[datetime]:
         return None
 
 
+def _session_finished(task: dict) -> bool:
+    finished = task.get("session_finished_round")
+    return type(finished) is int and finished == len(task["rounds"])
+
+
 def cmd_prune(args: argparse.Namespace) -> None:
     store.check_recursion_guard(getattr(args, "allow_nested", False))
     state_root = store.get_state_root()
@@ -517,6 +545,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
 
     pruned: List[Dict[str, Any]] = []
     skipped_active: List[str] = []
+    skipped_sessions: List[str] = []
     skipped_recent: List[str] = []
     skipped_locked: List[str] = []
     failed: List[Dict[str, Any]] = []
@@ -556,6 +585,9 @@ def cmd_prune(args: argparse.Namespace) -> None:
                     if _has_uncleaned_worktree(entry, st):
                         skipped_active.append(tid)
                         continue
+                    if st.get("main_session_id") and not _session_finished(st):
+                        skipped_sessions.append(tid)
+                        continue
 
                     size_bytes, _, _ = _dir_size_bytes(entry)
                     if not dry_run:
@@ -571,6 +603,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
     _emit({
         "dry_run": dry_run, "older_than_days": older_than_days,
         "pruned": pruned, "pruned_count": len(pruned), "skipped_active_worktrees": skipped_active,
+        "skipped_active_sessions": skipped_sessions,
         "skipped_recent": skipped_recent, "skipped_locked": skipped_locked,
         "failed": failed, "freed_bytes": freed_bytes,
     })
@@ -602,7 +635,7 @@ def cmd_session(args: argparse.Namespace) -> None:
                 store.save_state(task)
         elif owner != session_id:
             raise SystemExit("Task does not belong to this main session.")
-        elif task.get("session_finished_round") != len(task["rounds"]):
+        elif not _session_finished(task):
             task["session_finished_round"] = len(task["rounds"])
             store.save_state(task)
     _emit({"task_id": args.task_id, "main_session_id": session_id, "finished": args.command == "finish"})
@@ -634,7 +667,7 @@ def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = Fa
                 continue
             if supported:
                 store.validate_state(state, entry.name)
-                if session_id and not include_finished and state.get("session_finished_round") == len(state["rounds"]):
+                if session_id and not include_finished and _session_finished(state):
                     continue
         except (OSError, ValueError, RecursionError):
             continue
@@ -711,7 +744,7 @@ def _inspect(state: dict, refresh: bool = False) -> dict:
         "hash_skipped": delta.get("hash_skipped", False),
         "pre_dirty_touched": delta.get("pre_dirty_touched", []),
         "head_changed": bool(delta.get("head_changed")),
-        "warnings": delta.get("warnings", []),
+        "warnings": list(delta.get("warnings", [])),
         "task_dir": str(store.task_dir_for(state["task_id"])),
     }
 
@@ -780,22 +813,58 @@ def cmd_resume(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    _emit(_inspect(store.load_state(args.task_id), getattr(args, "refresh", False)))
+    state = store.load_state(args.task_id)
+    refresh = getattr(args, "refresh", False)
+    info = _inspect(state, refresh)
+    live = info["evidence_summary"] if refresh else None
+    info["warnings"].extend(rounds.evidence_warnings(*rounds.current_checks(state["rounds"]), live=live))
+    if refresh:
+        _read_review(info["latest_review"], Path(info["task_dir"]), info["warnings"])
+    _emit(info)
+
+
+def _read_review(record: Optional[dict], task_dir: Path, warnings: list[str]) -> Optional[dict]:
+    if not record or not record.get("schema_valid") or record["status"] != "completed":
+        return None
+    artifacts = record.get("artifacts")
+    path = artifacts.get("review") if isinstance(artifacts, dict) else None
+    label = f"review R{record['round']}"
+    if not isinstance(path, str) or not path:
+        warnings.append(f"review_artifact_missing: {label}")
+        return None
+    try:
+        artifact = Path(path)
+        if artifact.is_symlink() or task_dir.resolve() not in artifact.resolve().parents:
+            warnings.append(f"review_artifact_invalid: {label} unsafe path")
+            return None
+        if not artifact.is_file():
+            warnings.append(f"review_artifact_missing: {label}")
+            return None
+        data = artifact.read_bytes()
+        review = json.loads(data.decode("utf-8"))
+    except FileNotFoundError:
+        warnings.append(f"review_artifact_missing: {label}")
+        return None
+    except (ValueError, OSError, RuntimeError):
+        warnings.append(f"review_artifact_invalid: {label}")
+        return None
+    if not isinstance(review, dict) or not isinstance(review.get("dod_checks"), list):
+        warnings.append(f"review_artifact_invalid: {label}")
+        return None
+    # Older records lack a digest. Still reject contradictory verdicts.
+    digest = record.get("review_sha256")
+    if ((digest is not None and hashlib.sha256(data).hexdigest() != digest)
+            or review.get("verdict", record["outcome"]) != record["outcome"]):
+        warnings.append(f"review_artifact_changed: {label}")
+        return None
+    return review
 
 
 def _review_lines(record: dict, task_dir: Path) -> list[str]:
-    path = (record.get("artifacts") or {}).get("review")
-    if not path or not record.get("schema_valid") or record["status"] != "completed":
-        return []
-    artifact = Path(path)
-    try:
-        if task_dir.resolve() not in artifact.resolve().parents or not artifact.is_file():
-            return []
-        review = json.loads(artifact.read_text(encoding="utf-8"))
-    except (ValueError, OSError, RuntimeError):
-        return []
-    if not isinstance(review, dict):
-        return []
+    warnings = []
+    review = _read_review(record, task_dir, warnings)
+    if review is None:
+        return [f"  - WARNING: {warning}" for warning in warnings]
     lines = [f"  - Summary: {review.get('summary', '')}"]
     for check in store.as_list(review.get("dod_checks")):
         if isinstance(check, dict):

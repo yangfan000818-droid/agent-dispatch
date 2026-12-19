@@ -10,7 +10,40 @@ import time
 from typing import Optional
 import unicodedata
 
-from . import lifecycle, progress, state, workspace
+from . import lifecycle, progress, rounds, state, workspace
+
+
+def _unresolved_apply(task: dict) -> Optional[str]:
+    phase = (task.get("worktree") or {}).get("apply_state")
+    return phase if phase in ("applying", "uncertain") else None
+
+
+def _attention(task: dict, verify: dict, review: dict) -> tuple[str, str]:
+    # A later successful round cannot clear an earlier delivery blocker.
+    for record in task["rounds"]:
+        audit = record["observation"]
+        if audit.get("unexpected_edits"):
+            return "只读改动", f"R{record['round']} {record['role']} unexpected_edits"
+        # Worktree delivery requires a positive audit even for older records.
+        complete = audit.get("audit_complete", not task["use_worktree"])
+        if record["status"] == "interrupted" or complete is not True:
+            return "审计不全", f"R{record['round']} {record['role']} audit_incomplete"
+
+    warnings = rounds.evidence_warnings(verify, review)
+    if not warnings:
+        return "", ""
+    warning = warnings[0]
+    code = warning.partition(":")[0]
+    if code == "verdict_inconsistency":
+        return "复核矛盾", f"R{review['round']} {code}"
+    if code == "zero_tests":
+        return "零项测试", f"R{verify['round']} {code}"
+    if code == "verify_output_incomplete":
+        return "证据不足", f"R{verify['round']} output_complete=false"
+    if warning.startswith("verify R"):
+        return ("证据过期" if warning.endswith("stale") else "证据不足"), warning
+    reason = "UNVERIFIED" if code == "verdict_advisory" else code
+    return "证据不足", f"R{review['round']} {reason}"
 
 
 def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[str]:
@@ -32,8 +65,14 @@ def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[s
     review = (evidence["review"] or {}).get("verdict") or "-"
     fields.append(f"verify={verify} review={review}")
     tree = task.get("worktree") or {}
-    if any(record["status"] == "running" for record in records):
+    phase = _unresolved_apply(task)
+    concern, reason = _attention(task, *rounds.current_checks(records))
+    if phase:
+        fields.append(f"回灌待查 (apply_state={phase})")
+    elif any(record["status"] == "running" for record in records):
         fields.append("monitor / inspect")
+    elif concern:
+        fields.append(f"{concern} ({reason})")
     elif tree.get("applied") or tree.get("cleaned"):
         fields.append("start new task")
     elif verify != "-" or review != "-":
@@ -96,7 +135,10 @@ _GROUPS = ("active", "attention", "idle", "passed")
 _COLORS = {"active": "1;36", "attention": "1;33", "idle": "0", "passed": "32"}
 
 
-def _status(records: list[dict], verify: Optional[str], review: Optional[str], stale: bool) -> tuple[str, str]:
+def _status(task: dict, verify: dict, review: dict, stale: bool) -> tuple[str, str]:
+    if _unresolved_apply(task):
+        return "attention", "回灌待查"
+    records = task["rounds"]
     if not records:
         return "idle", "待开始"
     latest = records[-1]
@@ -109,18 +151,21 @@ def _status(records: list[dict], verify: Optional[str], review: Optional[str], s
     errors = {"interrupted": "已中断", "timeout": "已超时", "failed": "执行失败"}
     if latest["status"] in errors:
         return "attention", errors[latest["status"]]
-    if latest["role"] in ("work", "rework"):
-        if latest["outcome"] in ("FAIL", "ERROR"):
-            return "attention", "执行失败"
-        return "idle", "已返工" if latest["role"] == "rework" else "已执行"
-    if review == "BLOCKED":
+    if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
+        return "attention", "执行失败"
+    if review.get("outcome") == "BLOCKED":
         return "attention", "复核受阻"
-    if review == "REQUEST_CHANGES":
+    if review.get("outcome") == "REQUEST_CHANGES":
         return "attention", "需修改"
-    if verify in ("FAIL", "ERROR"):
+    if verify.get("outcome") in ("FAIL", "ERROR"):
         return "attention", "验证失败"
-    if review == "ERROR":
+    if review.get("outcome") == "ERROR":
         return "attention", "复核出错"
+    concern, _ = _attention(task, verify, review)
+    if concern:
+        return "attention", concern
+    if latest["role"] in ("work", "rework"):
+        return "idle", "已返工" if latest["role"] == "rework" else "已执行"
     if latest["outcome"] == "PASS":
         return "passed", _ROLES[latest["role"]] + "通过"
     return "idle", "已结束"
@@ -134,12 +179,9 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
         return row
     records = task["rounds"]
     latest = records[-1] if records else {}
-    last_work = next((record["round"] for record in reversed(records) if record["role"] in ("work", "rework")), 0)
-    evidence = workspace.evidence_summary({"rounds": records[last_work:]}, None)
-    verify = (evidence["verify"] or {}).get("outcome")
-    review = (evidence["review"] or {}).get("verdict")
-    row["verify"] = _RESULTS.get(verify, "-")
-    row["review"] = _RESULTS.get(review, "-")
+    verify, review = rounds.current_checks(records)
+    row["verify"] = _RESULTS.get(verify.get("outcome"), "-")
+    row["review"] = _RESULTS.get(review.get("outcome"), "-")
     if latest:
         agent = "本机" if latest["role"] == "verify" else _AGENTS.get(str(latest.get("agent")), "-")
         row["step"] = f"{agent} / {_ROLES[latest['role']]}"
@@ -157,7 +199,7 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
             row["age"] = _age(max(0, int((now - updated).total_seconds())))
         except ValueError:
             pass
-    row["group"], row["status"] = _status(records, verify, review, stale)
+    row["group"], row["status"] = _status(task, verify, review, stale)
     return row
 
 

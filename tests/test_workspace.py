@@ -171,6 +171,118 @@ class TestWorkspace(DispatchTestBase):
         self.assertIn('+new edits', text)
         self.assertIn('New symlink: app/broken -> /nonexistent/target', text)
 
+    def test_git_status_skips_optional_headers_and_keeps_literal_filenames(self):
+        _init_git_repo(self.root)
+        _git(self.root, 'config', 'status.showStash', 'true')
+        (self.root / 'README.md').write_text('temporary')
+        _git(self.root, 'stash', 'push', '--quiet')
+        (self.root / '# stash 1').touch()
+        self.assertEqual(workspace.parse_git_status_porcelain(self.root), {'# stash 1': '??'})
+
+    def test_replacing_staged_blob_with_unchanged_working_file_and_status(self):
+        _init_git_repo(self.root)
+        path = self.root / 'README.md'
+
+        def staged(text):
+            path.write_text(text)
+            _git(self.root, 'add', 'README.md')
+            path.write_text('same working copy')
+            snapshot = observe_workspace(self.root)
+            self.assertEqual(snapshot['files']['README.md']['status'], 'MM')
+            return snapshot
+
+        before = staged('first')
+        self.assertEqual(snapshot_freshness(before, observe_workspace(self.root)), 'fresh')
+        after = staged('replacement')
+        delta = compare_snapshots(before, after, ['app/'])
+        self.assertEqual(delta['pre_dirty_touched'], ['README.md'])
+        self.assertEqual(delta['out_of_scope_files'], ['README.md'])
+        self.assertEqual(snapshot_freshness(before, after), 'stale')
+        text = render_diff(before, after, delta)
+        self.assertIn('Index changed: README.md', text)
+        self.assertNotIn('same working copy', text)
+        self.assertNotIn('replacement', text)
+        del before['files']['README.md']['index']
+        self.assertEqual(compare_snapshots(before, after)['changed_files'], [])
+        self.assertEqual(snapshot_freshness(before, after), 'unknown')
+
+    def test_unstaging_with_unchanged_files_including_staged_deletion(self):
+        _init_git_repo(self.root)
+        name = ' spaced\nname\twith * '
+        (self.root / name).write_text('new')
+        _git(self.root, 'add', '--', name)
+        _git(self.root, 'rm', '--cached', 'README.md')
+        before = observe_workspace(self.root, self.task)
+        _git(self.root, 'restore', '--staged', '--', '.')
+        after = observe_workspace(self.root)
+        delta = compare_snapshots(before, after)
+        self.assertEqual(delta['pre_dirty_touched'], [name, 'README.md'])
+        self.assertEqual(snapshot_freshness(before, after), 'stale')
+        text = render_diff(before, after, delta, self.task)
+        for path in (name, 'README.md'):
+            self.assertIn(f'Index changed: {path}', text)
+        self.assertNotIn('metadata change', text)
+
+    def test_staged_diff_uses_literal_paths_and_omits_sensitive_and_duplicate_content(self):
+        _init_git_repo(self.root)
+        before = observe_workspace(self.root)
+        for name, content in (('*.txt', b'selected\n'), ('file.txt', b'only once\n'),
+                              ('.env', b'PRIVATE-KEY\n'), ('binary', b'\x00PRIVATE-BYTES')):
+            (self.root / name).write_bytes(content)
+        _git(self.root, 'add', '-A')
+        for name in ('*.txt', '.env', 'binary'):
+            (self.root / name).unlink()
+        after = observe_workspace(self.root)
+        text = render_diff(before, after, compare_snapshots(before, after))
+        self.assertIn('Staged changes (index vs HEAD)', text)
+        self.assertIn('+selected', text)
+        self.assertEqual(text.count('+only once'), 1)
+        self.assertIn('Binary files', text)
+        self.assertIn('sensitive file', text)
+        self.assertNotIn('PRIVATE-', text)
+
+    def test_staging_existing_edits_uses_only_the_task_baseline(self):
+        _init_git_repo(self.root)
+        target = self.root / 'README.md'
+        target.write_text('user edit\n')
+        with mock.patch.object(workspace, 'MAX_BACKUP_BYTES', 1):
+            unbacked = observe_workspace(self.root, self.task)
+        backed = observe_workspace(self.root, self.task)
+        target.write_text('user edit\nworker edit\n')
+        _git(self.root, 'add', 'README.md')
+        after = observe_workspace(self.root)
+        for before in (unbacked, backed):
+            text = render_diff(before, after, compare_snapshots(before, after), self.task)
+            self.assertIn('Index changed: README.md', text)
+            self.assertNotIn('+user edit', text)
+            if before is unbacked:
+                self.assertIn('diff unavailable', text)
+                self.assertNotIn('user edit', text)
+            else:
+                self.assertIn('+worker edit', text)
+
+    def test_file_to_directory_diff_cannot_reintroduce_skipped_children(self):
+        _init_git_repo(self.root)
+        before = observe_workspace(self.root)
+        target = self.root / 'README.md'
+        target.unlink()
+        target.mkdir()
+        (target / '.env').write_text('PRIVATE-KEY\n')
+        (target / 'example').write_text('visible\n')
+        _git(self.root, 'add', '-A')
+        for restore in (False, True):
+            if restore:
+                (target / '.env').unlink()
+                (target / 'example').unlink()
+                target.rmdir()
+                target.write_text('# Repo\n')
+            after = observe_workspace(self.root)
+            text = render_diff(before, after, compare_snapshots(before, after))
+            self.assertIn('-# Repo', text)
+            self.assertEqual(text.count('+visible'), 1)
+            self.assertIn('sensitive file', text)
+            self.assertNotIn('PRIVATE-KEY', text)
+
     def test_git_backup_cap_and_sensitive_files(self):
         _init_git_repo(self.root)
         for name in ('secrets.json', 'cert.key'):
@@ -248,8 +360,9 @@ class TestWorkspace(DispatchTestBase):
             (repo / 'second').write_text('updated line\n')
             after = observe_workspace(repo)
             text = render_diff(before, after, compare_snapshots(before, after))
-            self.assertIn('+first line', text)
+            self.assertEqual(text.count('+first line'), 1)
             self.assertIn('+updated line', text)
+            self.assertIn('+second line', text)
             _git(repo, 'commit', '-am', 'first commit')
             self.assertEqual(compare_snapshots(before, observe_workspace(repo))['added_files'], ['first', 'second'])
 

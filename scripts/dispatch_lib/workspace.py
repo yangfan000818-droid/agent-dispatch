@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 from typing import Any, Optional, Sequence, TypedDict
 
 from .state import clean_git_env, is_sensitive_filename, redact_secrets, strip_dot_slash_prefix, write_private_bytes
@@ -57,8 +58,9 @@ def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: 
         raise SystemExit(f'git {args[0]} timed out after {timeout}s in {cwd}') from exc
 
 
-def _git_output(root: Path, args: list[str], operation: str) -> str:
-    result = run_git(root, args, literal_pathspecs=True)
+def _git_output(root: Path, args: list[str], operation: str, *, index: Optional[Path] = None,
+                literal_pathspecs: bool = True) -> str:
+    result = run_git(root, args, literal_pathspecs=literal_pathspecs, index=index)
     if result.returncode:
         raise SystemExit(f'git {operation} failed in {root}: {result.stderr.strip() or result.returncode}')
     return result.stdout
@@ -91,15 +93,35 @@ def get_git_head(cwd: Path) -> Optional[str]:
     return result.stdout.strip()
 
 
-def parse_git_status_porcelain(cwd: Path) -> dict[str, str]:
-    output = _git_output(cwd, ['status', '--porcelain=v1', '--no-renames', '-z', '-uall'], 'status')
+def _git_status(cwd: Path) -> dict[str, tuple[str, Optional[str]]]:
+    """Read status and staged changes relative to HEAD in the same Git scan."""
+    output = _git_output(cwd, ['status', '--porcelain=v2', '--no-renames', '-z', '-uall'], 'status')
     entries = {}
     for record in output.split('\0'):
-        if record:
-            if len(record) < 4 or record[2] != ' ':
-                raise SystemExit('git status failed: invalid porcelain output')
-            entries[record[3:]] = record[:2]
+        if not record or record.startswith('# '):
+            continue
+        if record.startswith('? '):
+            # A staged deletion may also have an untracked replacement at the same path.
+            path = record[2:]
+            entries[path] = ('??', entries.get(path, ('', None))[1])
+            continue
+        try:
+            if record.startswith('1 '):
+                _, xy, _, _, mode, _, _, oid, path = record.split(' ', 8)
+                index = f'{mode} {oid}' if xy[0] != '.' or xy == '.A' else None
+            elif record.startswith('u '):
+                _, xy, _, m1, m2, m3, _, h1, h2, h3, path = record.split(' ', 10)
+                index = f'{m1} {h1} {m2} {h2} {m3} {h3}'
+            else:
+                raise ValueError
+        except (ValueError, IndexError) as exc:
+            raise SystemExit('git status failed: invalid porcelain output') from exc
+        entries[path] = (xy.replace('.', ' '), index)
     return entries
+
+
+def parse_git_status_porcelain(cwd: Path) -> dict[str, str]:
+    return {path: status for path, (status, _) in _git_status(cwd).items()}
 
 
 DIFF_ARGS = ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'color.diff=never',
@@ -108,6 +130,22 @@ DIFF_ARGS = ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c
 
 def _git_diff(root: Path, args: list[str]) -> str:
     return _git_output(root, DIFF_ARGS + args, 'diff')
+
+
+def net_changed_paths(root: Path, base: str, candidates: set[str]) -> list[str]:
+    """Recheck observed paths absent from the patch against a clean index without cached stat data."""
+    paths = sorted(candidates)
+    changed = set()
+    with tempfile.TemporaryDirectory() as temporary:
+        index = Path(temporary) / 'index'
+        _git_output(root, ['read-tree', base], 'read-tree', index=index)
+        for offset in range(0, len(paths), 100):
+            batch = paths[offset:offset + 100]
+            tracked = [*DIFF_ARGS, '--name-only', '-z', base, '--', *batch]
+            others = ['ls-files', '--others', '-z', '--', *batch]
+            changed.update(_git_output(root, tracked, 'diff', index=index).split('\0'))
+            changed.update(_git_output(root, others, 'ls-files', index=index).split('\0'))
+    return sorted(candidates.intersection(changed))
 
 
 def compute_cwd_prefix(cwd: Path, root: Optional[Path]) -> str:
@@ -271,9 +309,9 @@ def _observe_git(snapshot: WorkspaceSnapshot, root: Path, backup_root: Optional[
                  created_files: Optional[list[Path]]) -> None:
     snapshot['head'] = get_git_head(root)
     remaining = MAX_TOTAL_BACKUP_BYTES
-    for rel, status in parse_git_status_porcelain(root).items():
+    for rel, (status, index) in _git_status(root).items():
         entry = _git_entry(root, rel)
-        entry.update(status=status, backup=None)
+        entry.update(status=status, index=index, backup=None)
         snapshot['files'][rel] = entry
         if entry['hash_skipped']:
             snapshot['hash_skipped'] = True
@@ -384,6 +422,17 @@ def _fingerprint(entry: dict[str, Any]) -> tuple:
     return tuple(entry.get(key) for key in ('file_type', 'is_exec', 'sha256', 'size', 'mtime_ns'))
 
 
+def _index_changed(old: dict, new: dict) -> Optional[bool]:
+    if 'index' in old and 'index' in new:
+        return old['index'] != new['index']
+    # Older snapshots only recorded XY status. A matching staged code cannot prove equality.
+    previous = old.get('status', ' ')[:1].strip(' ?')
+    current = new.get('status', ' ')[:1].strip(' ?')
+    if previous != current:
+        return True
+    return None if previous else False
+
+
 def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
                       scopes: Sequence[str] = ()) -> dict[str, Any]:
     if any(before[key] != after[key] for key in ('is_git', 'root', 'cwd_prefix')):
@@ -407,7 +456,9 @@ def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
         if old is not None:
             if new is None:
                 new = _git_entry(Path(after['root']), rel)
-            if rel not in committed and not old['hash_skipped'] and _fingerprint(old) == _fingerprint(new):
+                new['index'] = None
+            if (rel not in committed and not old['hash_skipped'] and not _index_changed(old, new)
+                    and _fingerprint(old) == _fingerprint(new)):
                 continue
             changes[rel] = 'D' if old['exists'] and not new['exists'] else 'M'
         elif new is None:
@@ -446,10 +497,15 @@ def snapshot_freshness(before: Optional[WorkspaceSnapshot], after: Optional[Work
         return 'unknown'
     if before['head'] != after['head'] or before['files'].keys() != after['files'].keys():
         return 'stale'
+    unknown_index = False
     for rel, entry in before['files'].items():
-        if _fingerprint(entry) != _fingerprint(after['files'][rel]):
+        current = after['files'][rel]
+        index_changed = _index_changed(entry, current) if before['is_git'] else False
+        if index_changed or _fingerprint(entry) != _fingerprint(current):
             return 'stale'
-    return 'fresh'
+        if index_changed is None:
+            unknown_index = True
+    return 'unknown' if unknown_index else 'fresh'
 
 
 def read_snapshot(path: Optional[str]) -> Optional[WorkspaceSnapshot]:
@@ -514,31 +570,73 @@ def _dirty_diff(root: Path, backup_root: Path, rel: str, deleted: bool) -> str:
     return ''.join(patch) or f'Pre-dirty file: {rel} (metadata change)\n'
 
 
+def _file_diff(root: Path, revision: str, paths: list[str], parents: set[str]) -> str:
+    patches = []
+    files = []
+    for path in paths:
+        if path in parents:
+            # Even literal Git pathspecs include descendants. Keep skipped children out of both diffs.
+            args = [*DIFF_ARGS, revision, '--', f':(literal){path}', f':(exclude,literal){path}/']
+            patches.append(_git_output(root, args, 'diff', literal_pathspecs=False))
+        else:
+            files.append(path)
+    for offset in range(0, len(files), 100):
+        patches.append(_git_diff(root, [revision, '--', *files[offset:offset + 100]]))
+    return ''.join(patches)
+
+
 def render_diff(before: WorkspaceSnapshot, after: WorkspaceSnapshot, delta: dict[str, Any],
                 backup_root: Optional[Path] = None) -> str:
     root = Path(after['root'])
     added, deleted = set(delta['added_files']), set(delta['deleted_files'])
     chunks = []
     tracked = []
+    staged = []
     for rel in delta['changed_files']:
         label = 'New' if rel in added else 'Deleted' if rel in deleted else 'Modified'
-        old = before['files'].get(rel) if before['is_git'] else None
         if is_sensitive_filename(rel):
             chunks.append(f'{label} file: {rel} (diff skipped: sensitive file)\n')
-        elif has_symlink_parent(root, rel):
+            continue
+        if has_symlink_parent(root, rel):
             chunks.append(f'{label} file: {rel} (diff skipped: symlink parent)\n')
-        elif not before['is_git']:
+            continue
+        if not before['is_git']:
             chunks.append(f'Deleted file: {rel}\n' if rel in deleted else _preview(root, rel, label))
-        elif old and old.get('backup') and backup_root is not None:
+            continue
+
+        old = before['files'].get(rel)
+        new = after['files'].get(rel, {'index': None})
+        if old and _index_changed(old, new):
+            chunks.append(f'# Index changed: {rel} (pre-existing edits, staged content omitted)\n')
+            if 'status' not in new:
+                new = _git_entry(root, rel)
+            if not old['hash_skipped'] and _fingerprint(old) == _fingerprint(new):
+                continue
+            if not old.get('backup') or backup_root is None:
+                chunks.append(f'Pre-dirty file: {rel} (diff unavailable)\n')
+                continue
+        elif not old and new.get('index') and new['status'][1] != ' ':
+            # The working file may undo part or all of the staged patch.
+            staged.append(rel)
+
+        if old and old.get('backup') and backup_root is not None:
             chunks.append(_dirty_diff(root, backup_root / 'baseline_files', rel, rel in deleted))
-        elif after['files'].get(rel, {}).get('status') == '??':
+        elif new.get('status') == '??':
             chunks.append(_preview(root, rel, label))
         else:
             if old:
                 chunks.append(f'# Note: {rel} had pre-existing edits before this task\n')
             tracked.append(rel)
+    if tracked or staged:
+        paths = after['files'].keys() | set(delta['changed_files'])
+        parents = {str(parent) for path in paths for parent in Path(path).parents}
     if tracked:
         base = before['head'] or git_empty_tree(root)
-        for offset in range(0, len(tracked), 100):
-            chunks.append(_git_diff(root, [base, '--', *tracked[offset:offset + 100]]))
+        patch = _file_diff(root, base, tracked, parents)
+        if patch:
+            chunks.append(patch)
+    if staged:
+        patch = _file_diff(root, '--cached', staged, parents)
+        if patch:
+            chunks.append('# Staged changes (index vs HEAD)\n' + patch)
     return '\n'.join(chunks)

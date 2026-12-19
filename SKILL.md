@@ -64,7 +64,7 @@ dispatch review "$id" --focus '核对空输入与已有合法输入的兼容性'
 逐轮检查结果再继续。需另派人写测试时，可在验证前运行 `dispatch work "$id" --agent agy --extra '只补充解析测试，不改实现'`。这是第二轮 Worker，`--extra` 只追加提示，不提供独立测试权限或更窄的文件范围。
 
 - `verify` 可选，由脚本直接执行主会话审核过的 shell 命令，记录真实退出码。Reviewer 使用 CLI 尽力只读策略；它和 `verify --readonly` 都通过前后快照查找意外修改，不提供操作系统级隔离。
-- 先看 `status`、`error_kind`、`exit_code`。执行失败时不采信结论。再看 `warnings`、`observation` 和命令结果；复核还需 `schema_valid=true`，并逐项检查 [验收 JSON](resources/review-schema.json) 中的证据。
+- 先看 `status`、`error_kind`、`exit_code`。执行失败时不采信结论。再看 `warnings`、`observation` 和命令结果，留意零项测试、验收证据缺失和结论矛盾。复核还需 `schema_valid=true`，并逐项检查 [验收 JSON](resources/review-schema.json) 中的证据。
 - `PASS` 进入终审；`BLOCKED` 先解除阻塞；`REQUEST_CHANGES` 由主会话筛选真实缺陷与未达标项，再返工。两轮仍未通过时，主会话介入排查或请用户裁决。
 
 ```sh
@@ -83,7 +83,7 @@ dispatch diff "$id"
 dispatch report "$id" --refresh
 ```
 
-`status` / `report` 默认只读已存状态，`last_observed_at` 是上次观察时间，`freshness=not_checked` 不代表验证仍有效。终审用 `--refresh` 比较现场，分别检查最新验证和复核是否 `fresh`；`stale` 或 `unknown` 时先排查、按需重跑。`diff` 总是读取现场。
+`status` / `report` 默认只读已存状态，`last_observed_at` 是上次观察时间，`freshness=not_checked` 表示尚未核对现场。终审用 `--refresh` 核对工作区和复核 JSON。分别检查验证与复核的时效，遇到 `stale`、`unknown` 或 `review_artifact_*` 告警时先排查、按需重跑。`diff` 实时显示差异，留意单列的暂存改动。
 
 原地任务无需回灌。工作树任务先审阅实际差异、范围、只读异常和验收证据。**验证与复核结论仅供决策，`apply` 不强制通过。**
 
@@ -92,4 +92,4 @@ dispatch apply "$id" --dry-run
 dispatch apply "$id"
 ```
 
-回到源仓核对交付结果，再单独运行 `dispatch cleanup "$id"`。若拒绝清理，先保留现场并检查未交付改动。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。
+预演时检查 `warnings`，留意源仓其他改动、验收证据和换行转换。回灌后比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。若有 `eol_conversion`，按需复验依赖文件字节的行为。最后单独运行 `dispatch cleanup "$id"`。若拒绝清理，先保留现场并检查未交付改动。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。

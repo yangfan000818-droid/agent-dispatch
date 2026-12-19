@@ -160,6 +160,17 @@ def check_review_consistency(obj: Optional[Dict[str, Any]]) -> List[str]:
     findings = obj.get("findings") if isinstance(obj.get("findings"), list) else []
     dod_checks = obj.get("dod_checks") if isinstance(obj.get("dod_checks"), list) else []
 
+    if isinstance(obj.get("summary"), str) and not obj["summary"].strip():
+        warnings.append("review_evidence_missing: empty summary")
+    if not dod_checks:
+        warnings.append("review_evidence_missing: empty dod_checks")
+    empty_evidence = sum(
+        1 for check in dod_checks
+        if isinstance(check, dict) and isinstance(check.get("evidence"), str) and not check["evidence"].strip()
+    )
+    if empty_evidence:
+        warnings.append(f"review_evidence_missing: {empty_evidence} dod_checks item(s) with empty evidence")
+
     if verdict == "PASS":
         bad_findings = [
             f for f in findings

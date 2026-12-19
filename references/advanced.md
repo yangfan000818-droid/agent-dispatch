@@ -68,6 +68,8 @@ dispatch prune [--older-than-days N] [--dry-run]
 - `work` 新开会话，`--extra` / `--extra-file` 只补充本轮提示。`rework` 默认沿用最近 Worker 的 Agent，同 Agent 时默认沿用权限策略。`--fresh` 重开会话，不重置工作区。例：`dispatch rework "$id" --agent claude --fresh --feedback '仅修复解析器，保留测试'`。
 - 续接仅检查相应角色的最近一轮，不向前找旧成功轮次。任务、目录、Agent 须匹配，上一轮须完成且有会话 ID；`review --resume` 还要求只读策略相同、Schema 合法、审计完整且无意外改动。无法续接时检查 `*_resume_fallback` 和 `resumed_from_round`。
 - `work` / `rework` 默认超时 900 秒，`review` 600 秒。`verify` 依次用 `/bin/sh -c` 执行各条 `--cmd`，每条默认 300 秒，外层等待时间要覆盖整轮。只执行审核过的命令。
+- Reviewer 会收到最近一轮验证中每条命令的退出码和脱敏输出，标准输出与标准错误各取末尾最多 500 个字符。`verify` 在输出预览中识别到 `Ran 0 tests` 等常见提示时记录 `zero_tests`，保留原退出码。
+- 复核摘要、验收清单或单项证据为空时记录 `review_evidence_missing`。核对 `verdict_inconsistency` 指出的矛盾及 `verdict_advisory` 提示的未验证项。告警保留 Reviewer 的原始结论。
 
 ## 范围与观察盲区
 
@@ -80,9 +82,9 @@ dispatch prune [--older-than-days N] [--dry-run]
 | `src/*.py` / `src/**/*.py` | src 直接子文件 / 含嵌套目录 |
 | `docs/*/` | docs 下每个一级子目录中的所有文件 |
 
-Git 观察已跟踪文件和未忽略的未跟踪文件；忽略规则不会隐藏已跟踪文件。检查 `observation.touched_files`、`out_of_scope_files`、`audit_complete`，特别留意原有脏文件和 `HEAD` 变化。非 Git 复核只提供变化清单与可预览的当前内容，没有修改前或删除内容的 diff。
+Git 观察已跟踪文件和未忽略的未跟踪文件。忽略规则不会隐藏已跟踪文件。快照记录暂存变更的模式和对象 ID，即使工作区文件内容相同，也能识别暂存、撤销暂存和替换暂存内容。检查 `observation.touched_files`、`out_of_scope_files`、`audit_complete`，特别留意原有脏文件和 `HEAD` 变化。非 Git 复核只提供变化清单与可预览的当前内容，没有修改前或删除内容的 diff。
 
-Reviewer 的 CLI 只读策略是尽力限制，`verify --readonly` 只标记异常。两者通过前后快照记录 `observation.unexpected_edits`；写后还原或观察范围外的修改可能漏报，不能替代操作系统沙箱。
+Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。两者通过前后快照记录 `observation.unexpected_edits`，发现意外修改会阻止回灌。写后还原或观察范围外的修改可能漏报，快照检查不能替代操作系统沙箱。
 
 ## 主会话归组
 
@@ -94,18 +96,26 @@ Reviewer 的 CLI 只读策略是尽力限制，`verify --readonly` 只标记异�
 ## 查询与判读
 
 - `list` 只列元数据；`--active-worktrees` 筛选未清理工作树。`status`（JSON）和 `report`（Markdown）默认只读 `state.json`，`last_observed_at` 为上次观察时间，已有证据的 `freshness` 为 `not_checked`。
-- `--refresh` 读取工作区，计算累计变化和 `evidence_summary`，`report --refresh` 另读复核产物中的验收项与发现。最新验证和复核分别判定，不回退到旧成功记录。`fresh` 表示观察到的内容仍一致，`stale` 表示已变化，`unknown` 表示无法证明一致（如工作区缺失、扫描不完整、轮内改动）。新鲜不等于通过。
-- `diff` 始终实时对比立项基线，`--stat` 仅输出 JSON 摘要。工作树清理前完成核对。
+- `board` 依据已存记录提示回灌待查、只读改动和审计不全。后两项覆盖全部轮次。`--details` 显示关注原因。
+- `board`、`status` 和 `apply` 依据最近一次 `work` 或 `rework` 后各自最新的验证与复核轮次，提示零项测试、验证输出不完整、验收证据缺失、未验证项和结论矛盾。重跑后旧告警保留在历史轮次中。
+- `--refresh` 读取工作区，计算累计变化和 `evidence_summary`。分别核对最近一次验证和复核的快照。`fresh` 表示观察到的内容仍一致，`stale` 表示已变化，`unknown` 表示无法证明一致（如工作区缺失、扫描不完整、轮内改动）。刷新与回灌以现场核对结果为准。
+- 新复核轮次保存 JSON 文件的 `review_sha256`。`status --refresh` 和 `apply` 核对最新复核产物，`report --refresh` 逐轮核对并展示验收项与发现。文件缺失、损坏或内容变化时，分别提示 `review_artifact_missing`、`review_artifact_invalid` 或 `review_artifact_changed`，报告省略该轮详情。旧记录缺少摘要时仅做基本格式和结论检查。
+- `diff` 实时对比立项基线，`--stat` 仅输出 JSON 摘要。立项时干净的路径若暂存内容和工作区不同，`diff` 与 Reviewer 提示会另列暂存区相对 HEAD 的差异。立项前已有改动的路径若发生暂存变化，脚本标记该变化，并按立项备份比对工作区内容。缺少备份时提示差异不可用。工作树清理前完成核对。
 - 轮次执行错误或验证失败返回非零，复核仅 Schema 失败返回 `2`。`REQUEST_CHANGES`、`BLOCKED` 可正常退出；检查 `outcome`、`review.verdict`、`dod_checks`、`findings` 和告警，不能只看退出码。
 
 ## 回灌与数据保留
 
-`apply` 汇总工作树相对基准的已提交、暂存、未暂存和非忽略未跟踪改动。二进制补丁上限 **10 MiB**，通过标准输入交给 Git，不写补丁文件。`--dry-run` 只检查，不交付。源仓 HEAD 漂移时重新核实基准与差异。
+`apply` 汇总工作树相对基准的已提交、暂存、未暂存和非忽略未跟踪改动。二进制补丁上限 **10 MiB**，通过标准输入交给 Git，不写补丁文件。预演和实际回灌都会核对补丁路径。非空补丁遗漏净改动时，命令以 `patch_missing_paths` 拒绝回灌，并在 `missing_patch_paths` 中列出遗漏文件。
 
+- `--dry-run` 检查通过后返回补丁摘要 `patch_sha256`。实际回灌时重新生成补丁，成功后返回 `applied_patch_sha256`，供主会话比对。源仓配置 `apply.whitespace=fix` 或 `strip` 时，本次应用采用 `warn` 保留空白，`error` 和 `error-all` 仍按配置检查。
+- 预演和实写通过 `git ls-files --eol` 核对补丁路径。对工作树中由 Git 规范化的文本文件，优先按显式 `eol` 属性判定，只有 `text` 或 `text=auto` 时结合 `core.autocrlf` 和 `core.eol` 判断。预计换行会转换时提示 `eol_conversion`，检查失败时提示 `eol_check_unavailable`。即使补丁摘要一致，源仓文件字节也可能变化。
+- `source_head_drifted` 提示源仓 HEAD 漂移，`source_dirty` 提示与补丁路径无重叠的其他改动数量。核对源仓依赖和基准差异。已有验证或复核证据为 `stale` 或 `unknown` 时，`warnings` 标明角色和轮次。
 - **仅范围告警可放行**：逐项确认越界改动有授权后才用 `--allow-out-of-scope`。验证和复核结论供主会话决策，不是自动回灌门槛。
 - **不可放行**：敏感路径、运行中或中断轮次、审计不完整、只读轮意外修改、补丁与源仓脏路径重叠、补丁超限、Git 检查冲突、交付状态为 `applying` 或结果不确定。保留现场，核对源仓与工作树，不要盲目重试。
-- 真正写入前保存 `applying`、补丁 SHA-256 和目标路径；成功后标记 `applied`，写入失败标记 `uncertain`。源仓仅有无关脏路径不阻止回灌。
-- `cleanup` 不自动随回灌执行。默认拒绝任何脏工作树（包括已回灌但未提交的修改）、未交付的 detached 提交或交付后 HEAD / 内容指纹变化。先备份并确认可丢弃，才考虑清理专用的 `--force`。`--purge` 还删除任务记录与日志。
-- 状态、产物和工作树共用 `AGENT_DISPATCH_HOME`，默认 `~/.cache/agent-dispatch`。使用不与项目或仓库重叠的持久私有目录；不要直接清空缓存。先运行 `dispatch prune --older-than-days 7 --dry-run`，确认后去掉 `--dry-run`。默认 7 天，天数非负；仅清理可安全删除的过期任务，保留活跃工作树、运行中、锁定或不能确认安全的任务。
+- 真正写入前保存 `applying`、补丁 SHA-256 和目标路径。成功后标记 `applied`，写入失败标记 `uncertain`。
+- 回灌后单独执行 `cleanup`。默认拒绝清理含忽略文件或未提交修改的工作树（包括已回灌的修改）、未交付的 detached 提交或交付后 HEAD / 内容指纹变化的工作树。先备份并确认可丢弃，才考虑 `--force`。`--purge` 还删除任务记录与日志。
+- 只要有轮次仍标记为 `running`，即使任务锁已释放，`cleanup` 也会拒绝清理。`--force` 和 `--purge` 同样受此限制。
+- 状态、产物和工作树共用 `AGENT_DISPATCH_HOME`，默认 `~/.cache/agent-dispatch`。使用不与项目或仓库重叠的持久私有目录，避免直接清空缓存。先运行 `dispatch prune --older-than-days 7 --dry-run`，确认后去掉 `--dry-run`。默认 7 天，天数非负。活跃工作树、运行中、锁定或无法确认安全的任务都会保留。
+- 已归属主会话的任务须经 `finish` 才可过期清理，启动新轮次后重新受保护。`skipped_active_sessions` 列出因会话仍在编排而跳过的任务 ID。
 
 进度写入 stderr，`AGENT_DISPATCH_PROGRESS=0` 关闭，`AGENT_DISPATCH_HEARTBEAT_SEC` 默认 30 秒，设 0 关闭心跳。单流日志上限 50 MiB；`output_complete=false` 时 Agent 轮失败，验证保留命令退出码并告警。预览只尽力脱敏，原始日志、提示和模型输出可能含明文秘密，不直接分享。

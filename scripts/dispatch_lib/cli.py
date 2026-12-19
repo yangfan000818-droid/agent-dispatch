@@ -143,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply changes from a --worktree task back to the source repo as an atomic patch",
     )
     sp_apply.add_argument("task_id")
-    sp_apply.add_argument("--dry-run", action="store_true", help="Only verify patch applies cleanly")
+    sp_apply.add_argument("--dry-run", action="store_true", help="Only check the patch and report its SHA-256")
     sp_apply.add_argument(
         "--allow-out-of-scope",
         action="store_true",
@@ -153,11 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_clean = sub.add_parser("cleanup", help="Remove a task's detached worktree")
     sp_clean.add_argument("task_id")
-    sp_clean.add_argument("--force", action="store_true", help="Force removal even with uncommitted edits")
+    sp_clean.add_argument("--force", action="store_true",
+                          help="Discard uncommitted edits and ignored files. Running rounds still block cleanup.")
     sp_clean.add_argument("--purge", action="store_true", help="Also delete task metadata under ~/.cache/agent-dispatch/<task-id> (or $AGENT_DISPATCH_HOME)")
     sp_clean.set_defaults(func=cmd_cleanup)
 
-    sp_prune = sub.add_parser("prune", help="Prune old cached task directories under state root")
+    sp_prune = sub.add_parser("prune", help="Prune old cached tasks, preserving active sessions and worktrees")
     sp_prune.add_argument("--older-than-days", type=int, default=7, help="Only prune tasks older than N days (default: 7)")
     sp_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting")
     sp_prune.set_defaults(func=cmd_prune)

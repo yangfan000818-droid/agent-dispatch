@@ -93,7 +93,8 @@ class DispatchTestBase(unittest.TestCase):
             base_ref="HEAD",
         )
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with redirect_stdout(buf), mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="",
+                                                   CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
             from dispatch_lib.lifecycle import cmd_init
             cmd_init(args)
         return json.loads(buf.getvalue())

@@ -30,6 +30,7 @@ class TestBoard(DispatchTestBase):
                 mock.patch.object(board.shutil, "get_terminal_size", return_value=os.terminal_size((width, height))), \
                 mock.patch.object(state, "acquire_lock", side_effect=AssertionError), \
                 mock.patch.object(state, "save_state", side_effect=AssertionError), \
+                mock.patch.object(workspace, "read_snapshot", side_effect=AssertionError), \
                 mock.patch.object(workspace, "observe_workspace", side_effect=AssertionError), \
                 mock.patch.object(workspace, "run_git", side_effect=AssertionError):
             args.func(args)
@@ -143,6 +144,93 @@ class TestBoard(DispatchTestBase):
         self.assertIn("需关注 0", text)
         self.assertNotIn("需修改", text)
         self.assertIn("review=REQUEST_CHANGES", self.query("board", "--details"))
+
+    def test_saved_delivery_problems_survive_later_passes(self):
+        task = self.running_task()
+        first, second, worker = task["rounds"]
+        first.update(policy={"readonly": True}, observation={"audit_complete": True})
+        second.update(observation={"audit_complete": True})
+        worker.update(status="completed", observation={"audit_complete": True})
+        task["rounds"].append(dict(round=4, role="review", status="completed", outcome="PASS",
+                                   observation={"audit_complete": True}))
+        for record in (first, second):
+            record["observation"]["unexpected_edits"] = ["private-path"]
+            state.save_state(task)
+            text = self.query("board")
+            self.assertIn("需关注 1", text)
+            self.assertIn("只读改动", text)
+            details = self.query("board", "--details")
+            self.assertIn(f"R{record['round']} {record['role']} unexpected_edits", details)
+            self.assertNotIn("private-path", details)
+            record["observation"]["unexpected_edits"] = []
+        for status, complete in (("interrupted", True), ("completed", False)):
+            first["status"] = status
+            first["observation"]["audit_complete"] = complete
+            state.save_state(task)
+            self.assertIn("审计不全", self.query("board"))
+            self.assertIn("R1 verify audit_incomplete", self.query("board", "--details"))
+
+    def test_apply_state_needs_attention_even_without_rounds(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        task.update(use_worktree=True, worktree=dict(
+            path="/worktree", base_ref="HEAD", base_commit="a" * 40, repo_root=str(self.repo),
+            apply_state="pending", cleaned=False, applied=False))
+        for phase in ("applying", "uncertain"):
+            task["worktree"]["apply_state"] = phase
+            state.save_state(task)
+            text = self.query("board")
+            self.assertIn("需关注 1", text)
+            self.assertIn("回灌待查", text)
+            self.assertIn(f"apply_state={phase}", self.query("board", "--details"))
+        task["rounds"].append(dict(round=1, role="verify", status="completed", outcome="FAIL",
+                                   observation={"audit_complete": True}))
+        state.save_state(task)
+        self.assertIn("回灌待查", self.query("board"))
+        task["worktree"]["apply_state"] = "pending"
+        state.save_state(task)
+        self.assertIn("验证失败", self.query("board"))
+
+    def test_only_current_checks_report_evidence_warnings(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+
+        def append(role, *warnings, complete=True):
+            task["rounds"].append(dict(round=len(task["rounds"]) + 1, role=role, status="completed",
+                                       outcome="PASS", observation={"audit_complete": True},
+                                       warnings=list(warnings), output_complete=complete))
+            state.save_state(task)
+
+        append("verify", "zero_tests: verify command 1 reported zero tests")
+        append("review", "permission_denials: 1")
+        self.assertIn("零项测试", self.query("board"))
+        self.assertIn("R1 zero_tests", self.query("board", "--details"))
+        append("verify", complete=False)
+        self.assertIn("证据不足", self.query("board"))
+        self.assertIn("R3 output_complete=false", self.query("board", "--details"))
+        append("verify")
+        self.assertIn("需关注 0", self.query("board"))
+        for warning, status in (
+            ("verify R4 freshness: unknown", "证据不足"),
+            ("verify R4 freshness: stale", "证据过期"),
+            ("verdict_advisory: verdict=PASS with 1 UNVERIFIED dod_checks item(s)", "证据不足"),
+            ("review_evidence_missing: empty dod_checks", "证据不足"),
+            ("verdict_inconsistency: verdict=PASS despite 1 FAIL dod_checks item(s)", "复核矛盾"),
+        ):
+            append("review", warning)
+            text = self.query("board")
+            self.assertIn("需关注 1", text)
+            self.assertIn(status, text)
+            self.assertIn(status, self.query("board", "--details"))
+        append("review", "verdict_advisory: verdict=PASS with 1 medium finding(s)")
+        self.assertIn("复核通过", self.query("board"))
+        append("review", "verify R4 freshness: stale")
+        append("verify")
+        self.assertIn("验证通过", self.query("board"))
+        append("review", "review_evidence_missing: empty summary")
+        append("rework")
+        self.assertIn("已返工", self.query("board"))
+        self.assertNotIn("证据不足", self.query("board", "--details"))
 
     def test_empty_and_narrow_board(self):
         self.assertIn("暂无任务", self.query("board"))

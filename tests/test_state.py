@@ -116,6 +116,20 @@ class TestDetachedInit(DispatchTestBase):
         self.assertTrue((self.directory / "spec.md").is_file())
         self.assertEqual((self.tree / "keep").read_text(), "user data")
 
+    def test_rollback_preserves_ignored_files(self):
+        (self.repo / ".git" / "info" / "exclude").write_text("*.local\n")
+        ignored = self.tree / "artifact.local"
+
+        def fail_save(task):
+            ignored.write_text("keep")
+            raise OSError("save failed")
+
+        with mock.patch.object(storage, "save_state", side_effect=fail_save), redirect_stderr(io.StringIO()) as err:
+            with self.assertRaisesRegex(OSError, "save failed"):
+                self._run_init(self.repo, worktree=True)
+        self.assertIn("ignored", err.getvalue())
+        self.assertEqual(ignored.read_text(), "keep")
+
 
 class TestStateDirAndLocks(DispatchTestBase):
     def test_atomic_failure_preserves_state_and_private_modes(self):
