@@ -223,21 +223,39 @@ def _rollback_init(repo_root: Path, tdir: Path, phase: str, created_files: list[
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    store.check_recursion_guard(args.allow_nested)
+    store.check_recursion_guard(getattr(args, "allow_nested", False))
     session_id = store.main_session_id(getattr(args, "session", None))
-    source_cwd = Path(args.cwd).resolve()
-    if not source_cwd.is_dir():
-        raise SystemExit(f"Working directory does not exist: {source_cwd}")
+    use_worktree = bool(getattr(args, "worktree", False))
+    git_isolated = bool(getattr(args, "git_isolated", False))
+    if git_isolated and use_worktree:
+        raise SystemExit("--git-isolated and --worktree are mutually exclusive.")
+    cwd_arg = getattr(args, "cwd", None)
+    if git_isolated and (cwd_arg is None or (isinstance(cwd_arg, str) and not cwd_arg.strip())):
+        raise SystemExit("--git-isolated requires an explicit --cwd directory.")
+    if cwd_arg is None or (isinstance(cwd_arg, str) and not cwd_arg.strip()):
+        cwd_arg = os.getcwd()
+    raw_cwd = Path(cwd_arg)
+    git_isolated_info: Optional[Dict[str, Any]] = None
+    if git_isolated:
+        if not raw_cwd.is_dir():
+            raise SystemExit(f"Working directory does not exist: {raw_cwd}")
+        git_isolated_info = store.validate_git_isolated_root(raw_cwd)
+        source_cwd = Path(git_isolated_info["root"])
+    else:
+        source_cwd = raw_cwd.resolve()
+        if not source_cwd.is_dir():
+            raise SystemExit(f"Working directory does not exist: {source_cwd}")
 
     scopes = store.parse_scope_arg(args.scope)
     workspace.validate_scope_patterns(scopes)
 
-    in_git_source = workspace.is_git_repo(source_cwd)
+    in_git_source = False if git_isolated else workspace.is_git_repo(source_cwd)
     repo_root = (workspace.git_root(source_cwd) or source_cwd) if in_git_source else source_cwd
-    if not args.worktree and args.base_ref and args.base_ref != "HEAD":
+    base_ref_arg = getattr(args, "base_ref", "HEAD")
+    if not use_worktree and base_ref_arg and base_ref_arg != "HEAD":
         raise SystemExit("--base-ref requires --worktree.")
-    base_ref = store.validate_git_ref(args.base_ref or "HEAD", "--base-ref") if args.worktree else "HEAD"
-    if args.worktree:
+    base_ref = store.validate_git_ref(base_ref_arg or "HEAD", "--base-ref") if use_worktree else "HEAD"
+    if use_worktree:
         if not in_git_source:
             raise SystemExit(f"--worktree requires a git repository: {source_cwd}")
         rev_pre = workspace.run_git(repo_root, ["rev-parse", "--verify", base_ref + "^{commit}"])
@@ -271,7 +289,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         lock_target = repo_root if in_git_source else source_cwd
         lock_ctx = (
             store.worktree_meta_lock(repo_root, wait_sec=10.0)
-            if args.worktree
+            if use_worktree
             else store.cwd_lock(lock_target, shared=True)
         )
         with lock_ctx:
@@ -282,7 +300,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             except FileExistsError as exc:
                 raise SystemExit(f"Task ID already exists: {task_id}. Use a different --task-id.") from exc
             try:
-                if args.worktree:
+                if use_worktree:
                     base_commit = rev_pre.stdout.strip()
                     rel_sub = source_cwd.relative_to(repo_root)
                     if rel_sub != Path("."):
@@ -331,7 +349,7 @@ def cmd_init(args: argparse.Namespace) -> None:
                     "kind": args.kind,
                     "source_cwd": str(source_cwd),
                     "cwd": str(work_cwd),
-                    "use_worktree": bool(args.worktree),
+                    "use_worktree": use_worktree,
                     "worktree": worktree_info,
                     "created_at": store.utc_now(),
                     "updated_at": store.utc_now(),
@@ -343,6 +361,8 @@ def cmd_init(args: argparse.Namespace) -> None:
                 }
                 if session_id:
                     state["main_session_id"] = session_id
+                if git_isolated_info is not None:
+                    state["git_isolated"] = git_isolated_info
                 state_path = tdir / "state.json"
                 if os.path.lexists(state_path):
                     raise SystemExit(f"State already exists: {state_path}")

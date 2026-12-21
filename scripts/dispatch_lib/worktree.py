@@ -74,28 +74,6 @@ def _git_path(root: Path, name: str) -> Path:
     return raw if raw.is_absolute() else (root / raw).resolve()
 
 
-def _quote_git_alt_dir(path: Path) -> str:
-    """Encode an object directory path as a C-quoted Git alternate entry."""
-    parts = ['"']
-    for byte in os.fsencode(str(path)):
-        if byte == ord('\\'):
-            parts.append('\\\\')
-        elif byte == ord('"'):
-            parts.append('\\"')
-        elif byte == ord('\n'):
-            parts.append('\\n')
-        elif byte == ord('\r'):
-            parts.append('\\r')
-        elif byte == ord('\t'):
-            parts.append('\\t')
-        elif byte < 0x20 or byte >= 0x7f:
-            parts.append(f'\\{byte:03o}')
-        else:
-            parts.append(chr(byte))
-    parts.append('"')
-    return ''.join(parts)
-
-
 def observation_digest(snapshot: dict) -> Optional[str]:
     """Return a canonical SHA-256 over raw workspace observation entries, or None if incomplete."""
     if snapshot.get('coverage') != 'full' or snapshot.get('hash_skipped'):
@@ -129,23 +107,21 @@ def readonly_tree_fingerprint(root: Path, temp_parent: Path, *, stage_all: bool)
         return result.stdout
 
     real_index = _git_path(root, 'index')
-    real_objects = _git_path(root, 'objects')
     with tempfile.TemporaryDirectory(dir=temp_parent) as temporary:
         tmp = Path(temporary)
         tmp_objects = tmp / 'objects'
         tmp_objects.mkdir(mode=0o700)
         index = tmp / 'index'
-        extra_env = {
-            'GIT_OBJECT_DIRECTORY': str(tmp_objects),
-            'GIT_ALTERNATE_OBJECT_DIRECTORIES': _quote_git_alt_dir(real_objects),
-        }
+        # Git refreshes mtimes even for objects found in an alternate store. Keep
+        # writes isolated and let write-tree reference existing blobs by index ID.
+        extra_env = {'GIT_OBJECT_DIRECTORY': str(tmp_objects)}
         if real_index.exists():
             shutil.copy2(real_index, index)
         else:
-            git(['read-tree', 'HEAD'], index=index, extra_env=extra_env)
+            git(['read-tree', 'HEAD'], index=index)
         if stage_all:
             git(['add', '-A'], index=index, extra_env=extra_env)
-        return git(['write-tree'], index=index, extra_env=extra_env).strip()
+        return git(['write-tree', '--missing-ok'], index=index, extra_env=extra_env).strip()
 
 
 def build_worktree_patch(root: Path, base: str, tdir: Path) -> Patch:
@@ -388,48 +364,134 @@ def _cleanup_guard(path: Path, tree: dict, task_dir: Path) -> tuple[str, dict]:
     if current_tree != tree.get('applied_tree_fingerprint'):
         details = {'dirty_files': sorted(status)[:20], 'dirty_file_count': len(status)} if status else {}
         return 'Refusing cleanup: detached worktree changed after delivery', details
-    return '', {'verified_delivered_dirty': bool(status)}
+    details = {'verified_delivered_dirty': bool(status)}
+    if status:
+        dirty = sorted(status)
+        details.update(dirty_files=dirty[:20], dirty_file_count=len(dirty))
+    return '', details
 
 
-def remove_worktree_resources(state: dict, force: bool = False, persist: bool = True) -> dict:
+def _worktree_registration(repo: Path, path: Path) -> tuple[Optional[bool], Optional[str], str]:
+    """Read-only lookup of whether path is registered and locked in repo's worktree metadata."""
+    listing = workspace.run_git(repo, ['worktree', 'list', '--porcelain', '-z'])
+    if listing.returncode:
+        return None, None, listing.stderr.strip() or 'Cannot list worktrees'
+    target = path.resolve()
+    for block in listing.stdout.split('\0\0'):
+        records = [record for record in block.split('\0') if record]
+        if not records or not records[0].startswith('worktree '):
+            continue
+        listed = records[0][len('worktree '):]
+        if listed != str(path):
+            try:
+                if Path(listed).resolve() != target:
+                    continue
+            except (OSError, RuntimeError):
+                continue
+        for record in records[1:]:
+            if record == 'locked':
+                return True, '', ''
+            if record.startswith('locked '):
+                return True, record[len('locked '):], ''
+        return True, None, ''
+    return False, None, ''
+
+
+def remove_worktree_resources(state: dict, force: bool = False, persist: bool = True,
+                              dry_run: bool = False) -> dict:
+    def finish(result: dict, status: str, status_reason: str = '', *,
+               cleanable: bool = False, would_remove: bool = False) -> dict:
+        if not dry_run:
+            return result
+        preview = dict(result)
+        preview.update(
+            dry_run=True,
+            status=status,
+            cleanable=cleanable,
+            would_remove_worktree=would_remove,
+            worktree_removed=False,
+            reason=status_reason or preview.get('error', ''),
+        )
+        return preview
+
     tree = state.get('worktree')
     if any(record['status'] == 'running' for record in state['rounds']):
-        return dict(had_worktree=bool(tree), worktree_removed=False,
-                    error='Refusing cleanup: task has an unfinished running round')
+        result = dict(had_worktree=bool(tree), worktree_removed=False,
+                      error='Refusing cleanup: task has an unfinished running round')
+        return finish(result, 'refused', result['error'])
     if not tree:
-        return {'had_worktree': False, 'worktree_removed': False}
+        result = {'had_worktree': False, 'worktree_removed': False}
+        return finish(result, 'not_worktree', 'Task was not created with --worktree', cleanable=True)
     repo, path = Path(tree['repo_root']), Path(tree['path'])
     task = store.task_dir_for(state['task_id'])
     result = dict(had_worktree=True, worktree_path=str(path), worktree_removed=False)
     if task.is_symlink() or path.is_symlink() or path != task / 'worktree':
-        return dict(result, error=f'Refusing unsafe worktree path: {path}')
+        return finish(dict(result, error=f'Refusing unsafe worktree path: {path}'),
+                      'refused', f'Refusing unsafe worktree path: {path}')
     exists = path.exists()
     if tree.get('cleaned'):
         if exists:
-            return dict(result, error=f'Refusing to remove reused worktree path: {path}')
-        return dict(result, already_cleaned=True, worktree_removed=True)
+            error = f'Refusing to remove reused worktree path: {path}'
+            return finish(dict(result, error=error), 'refused', error)
+        return finish(dict(result, already_cleaned=True, worktree_removed=True), 'already_cleaned',
+                      'Worktree is already cleaned; cleanup would be a no-op.', cleanable=True)
     if not repo.is_dir():
-        return dict(result, error=f'Source repo {repo} no longer exists; inspect manually.')
+        error = f'Source repo {repo} no longer exists; inspect manually.'
+        return finish(dict(result, error=error), 'refused', error)
     registered = exists
     guard_details: dict = {}
     if not exists:
+        if dry_run:
+            registered, _, listing_error = _worktree_registration(repo, path)
+            if listing_error:
+                return finish(dict(result, error=listing_error), 'refused', listing_error)
+            if registered:
+                error = 'Refusing cleanup: worktree path is missing but still registered'
+                return finish(dict(result, error=error, registered=True), 'missing', error)
+            return finish(dict(result, missing=True, registered=False), 'missing',
+                          'Worktree path is missing and not registered; cleanup would only mark it cleaned.',
+                          cleanable=True)
         listing = workspace.run_git(repo, ['worktree', 'list', '--porcelain', '-z'])
         if listing.returncode:
             return dict(result, error=listing.stderr.strip() or 'Cannot list worktrees')
         registered = f'worktree {path.resolve()}' in listing.stdout.split('\0')
-    elif not force:
-        error, guard_details = _cleanup_guard(path, tree, task)
-        if error:
-            return dict(result, error=error, **guard_details)
+    else:
+        if not force:
+            error, guard_details = _cleanup_guard(path, tree, task)
+            if error:
+                return finish(dict(result, error=error, **guard_details), 'refused', error)
+        if dry_run:
+            registered, locked_reason, listing_error = _worktree_registration(repo, path)
+            if listing_error:
+                return finish(dict(result, error=listing_error, **guard_details),
+                              'refused', listing_error)
+            if not registered:
+                error = f'Refusing cleanup: worktree path is not registered: {path}'
+                return finish(dict(result, error=error, registered=False, **guard_details),
+                              'unregistered', error)
+            if locked_reason is not None:
+                error = 'Refusing cleanup: worktree is locked'
+                if locked_reason:
+                    error += f' ({locked_reason})'
+                return finish(dict(result, error=error, registered=True,
+                                   locked_reason=locked_reason, **guard_details),
+                              'locked', error)
     if registered:
         verified_dirty = bool(guard_details.get('verified_delivered_dirty'))
         if not force and verified_dirty:
             re_ign_err, re_ign_details = ignored_cleanup_details(path)
             if re_ign_err:
-                return dict(result, error=re_ign_err, **re_ign_details)
+                details = {**guard_details, **re_ign_details} if dry_run else re_ign_details
+                return finish(dict(result, error=re_ign_err, **details), 'refused', re_ign_err)
             re_obs = workspace.observe_workspace(path)
             if observation_digest(re_obs) != tree.get('applied_observation_sha256'):
-                return dict(result, error='Refusing cleanup: detached worktree changed after delivery')
+                error = 'Refusing cleanup: detached worktree changed after delivery'
+                return finish(dict(result, error=error, **(guard_details if dry_run else {})),
+                              'refused', error)
+        if dry_run:
+            return finish(dict(result, **guard_details), 'cleanable',
+                          'Worktree passes all cleanup safety checks.',
+                          cleanable=True, would_remove=True)
         remove_force = force or verified_dirty
         args = ['worktree', 'remove'] + (['--force'] if remove_force else []) + [str(path)]
         removed = workspace.run_git(repo, args)

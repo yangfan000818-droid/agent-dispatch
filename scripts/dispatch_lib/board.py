@@ -10,7 +10,7 @@ import time
 from typing import Optional
 import unicodedata
 
-from . import lifecycle, progress, rounds, state, workspace
+from . import acceptance, lifecycle, progress, rounds, state, workspace
 
 
 def _unresolved_apply(task: dict) -> Optional[str]:
@@ -18,7 +18,7 @@ def _unresolved_apply(task: dict) -> Optional[str]:
     return phase if phase in ("applying", "uncertain") else None
 
 
-def _attention(task: dict, verify: dict, review: dict) -> tuple[str, str]:
+def _attention(task: dict, verify: dict, review: dict, finalization: Optional[dict] = None) -> tuple[str, str]:
     # A later successful round cannot clear an earlier delivery blocker.
     for record in task["rounds"]:
         audit = record["observation"]
@@ -30,6 +30,11 @@ def _attention(task: dict, verify: dict, review: dict) -> tuple[str, str]:
             return "审计不全", f"R{record['round']} {record['role']} audit_incomplete"
 
     warnings = rounds.evidence_warnings(verify, review)
+    if finalization and acceptance.unverified_cleared(finalization):
+        warnings = [
+            warning for warning in warnings
+            if not (warning.startswith("verdict_advisory:") and "UNVERIFIED" in warning)
+        ]
     if not warnings:
         return "", ""
     warning = warnings[0]
@@ -44,6 +49,44 @@ def _attention(task: dict, verify: dict, review: dict) -> tuple[str, str]:
         return ("证据过期" if warning.endswith("stale") else "证据不足"), warning
     reason = "UNVERIFIED" if code == "verdict_advisory" else code
     return "证据不足", f"R{review['round']} {reason}"
+
+
+def _finalization_summary(task_id: str, task: dict) -> Optional[dict]:
+    records = task.get("finalizations")
+    if not isinstance(records, list) or not any(isinstance(item, dict) for item in records):
+        return None
+    return acceptance.summary(task, state.task_dir_for(task_id), current=None, refresh=False)
+
+
+def _clip(value: object, limit: int = 120) -> str:
+    text = str(value)
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _finalization_detail(summary: Optional[dict]) -> str:
+    if not summary or summary["decision"] is None:
+        return ""
+    unresolved = summary["unresolved"]
+    unresolved_label = "?" if unresolved is None else len(unresolved)
+    decision = summary["decision"]
+    stale = summary["freshness"] in ("stale", "unknown")
+    headline = f"终审失效({decision})" if stale else f"终审={decision}"
+    parts = [headline, f"补证={len(summary['evidence'])}"]
+    if not stale:
+        parts.append(f"已解决={len(summary['resolved'])}")
+    parts.extend([f"未解决={unresolved_label}", f"freshness={summary['freshness']}"])
+    if summary["evidence"]:
+        parts.append("补证内容=" + " | ".join(_clip(item) for item in summary["evidence"]))
+    return " ".join(parts)
+
+
+def _finalization_short(summary: Optional[dict]) -> str:
+    if not summary or summary["decision"] is None:
+        return "-"
+    count = len(summary["evidence"])
+    if summary["freshness"] in ("stale", "unknown"):
+        return f"失效 补证{count}"
+    return f"{summary['decision']} 补证{count}"
 
 
 def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[str]:
@@ -69,9 +112,13 @@ def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[s
     verify_label = f"{verify} (prior R{verify_entry['round']})" if verify_entry and not cur_verify else verify
     review_label = f"{review} (prior R{review_entry['round']})" if review_entry and not cur_review else review
     fields.append(f"verify={verify_label} review={review_label}")
+    finalization = _finalization_summary(task_id, task)
+    detail = _finalization_detail(finalization)
+    if detail:
+        fields.append(detail)
     tree = task.get("worktree") or {}
     phase = _unresolved_apply(task)
-    concern, reason = _attention(task, cur_verify, cur_review)
+    concern, reason = _attention(task, cur_verify, cur_review, finalization)
     if phase:
         fields.append(f"回灌待查 (apply_state={phase})")
     elif any(record["status"] == "running" for record in records):
@@ -140,7 +187,8 @@ _GROUPS = ("active", "attention", "idle", "passed")
 _COLORS = {"active": "1;36", "attention": "1;33", "idle": "0", "passed": "32"}
 
 
-def _status(task: dict, verify: dict, review: dict, stale: bool) -> tuple[str, str]:
+def _status(task: dict, verify: dict, review: dict, stale: bool,
+            finalization: Optional[dict] = None) -> tuple[str, str]:
     if _unresolved_apply(task):
         return "attention", "回灌待查"
     records = task["rounds"]
@@ -166,9 +214,14 @@ def _status(task: dict, verify: dict, review: dict, stale: bool) -> tuple[str, s
         return "attention", "验证失败"
     if review.get("outcome") == "ERROR":
         return "attention", "复核出错"
-    concern, _ = _attention(task, verify, review)
+    concern, _ = _attention(task, verify, review, finalization)
     if concern:
         return "attention", concern
+    if finalization and finalization["freshness"] == "not_checked":
+        if finalization["decision"] == "blocked":
+            return "attention", "终审受阻"
+        if finalization["decision"] == "changes_requested":
+            return "attention", "需修改"
     if latest["role"] in ("work", "rework"):
         return "idle", "已返工" if latest["role"] == "rework" else "已执行"
     if latest["outcome"] == "PASS":
@@ -179,7 +232,7 @@ def _status(task: dict, verify: dict, review: dict, stale: bool) -> tuple[str, s
 def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
     project = Path(str(task.get("cwd") or task.get("source_cwd") or "")).name
     row = dict(title=task.get("title") or task_id, project=project,
-               group="idle", status="旧版", step="-", verify="-", review="-", age="-")
+               group="idle", status="旧版", step="-", verify="-", review="-", finalization="-", age="-")
     if not supported:
         return row
     records = task["rounds"]
@@ -187,6 +240,8 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
     verify, review = rounds.current_checks(records)
     row["verify"] = _RESULTS.get(verify.get("outcome"), "-")
     row["review"] = _RESULTS.get(review.get("outcome"), "-")
+    finalization = _finalization_summary(task_id, task)
+    row["finalization"] = _finalization_short(finalization)
     if latest:
         agent = "本机" if latest["role"] == "verify" else _AGENTS.get(str(latest.get("agent")), "-")
         row["step"] = f"{agent} / {_ROLES[latest['role']]}"
@@ -204,7 +259,7 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
             row["age"] = _age(max(0, int((now - updated).total_seconds())))
         except ValueError:
             pass
-    row["group"], row["status"] = _status(task, verify, review, stale)
+    row["group"], row["status"] = _status(task, verify, review, stale, finalization)
     return row
 
 
@@ -214,6 +269,8 @@ def _columns(width: int) -> list[tuple[str, str, int]]:
     extra = []
     if width >= 94:
         extra.append(("project", "项目", 16))
+    if width >= 110:
+        extra.append(("finalization", "终审", 14))
     if width >= 72:
         extra.append(("step", "最近执行", 15))
     if width >= 54:

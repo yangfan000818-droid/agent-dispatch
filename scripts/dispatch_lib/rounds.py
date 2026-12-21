@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Optional
 
-from . import agents, parsing, process, progress, prompts, state, workspace
+from . import agents, diagnostics, parsing, process, progress, prompts, state, workspace
 
 
 WORKER_ROLES = ("work", "rework")
@@ -170,6 +170,7 @@ class RoundRunner:
         self.number = len(task["rounds"]) + 1
         self.prefix = self.directory / f"{self.role}-r{self.number}"
         self.worker = _latest(task, *WORKER_ROLES)
+        self.git_isolated_root = state.git_isolation_root(task)
         self.agent = self._agent()
         self.policy = _policy(args, self.agent, cwd, self.worker)
         self.record = self._record()
@@ -320,6 +321,7 @@ class RoundRunner:
         self.record.update(status=status, outcome="ERROR", error_kind=kind)
 
     def _observe_changes(self) -> None:
+        state.validate_git_isolation(self.task)
         after = self._snapshot("post")
         delta = workspace.compare_snapshots(self.before, after, self.task["scope"])
         touched = delta["changed_files"]
@@ -343,8 +345,11 @@ class RoundRunner:
         commands = self.record["commands"]
         self.record["output_complete"] = True
         timed_out_code: Optional[int] = None
-        env = state.make_child_env("verifier", self.task["task_id"])
+        env = state.make_child_env("verifier", self.task["task_id"],
+                                   git_isolated_root=self.git_isolated_root)
         for index, command in enumerate(self.args.cmd, 1):
+            if self.git_isolated_root is not None:
+                state.validate_git_isolation(self.task)
             self._next_child_seq()
             self._publish("verifying")
             run = process.run_subprocess_managed(
@@ -375,14 +380,25 @@ class RoundRunner:
             code = next((item["exit_code"] for item in commands if item["exit_code"]), 0)
             self.record.update(status="completed", exit_code=code, outcome="FAIL" if code else "PASS")
 
+    def _with_isolation_note(self, prompt: str) -> str:
+        if self.git_isolated_root is None:
+            return prompt
+        note = (
+            "## Git-Isolated Fixture\n"
+            f"Fixture root: {self.git_isolated_root}\n"
+            "Operate only inside this fixture directory; do not read, write or run commands "
+            "against paths outside it. Only local file Git repositories inside the fixture are permitted."
+        )
+        return prompt.rstrip("\n") + "\n\n" + note + "\n"
+
     def _prompt(self) -> str:
         current = self.before
         common = dict(spec=self.spec, kind=self.task["kind"], scope=self.task["scope"], prefix=current["cwd_prefix"])
         if self.role in WORKER_ROLES:
-            return prompts.build_worker_prompt(
+            return self._with_isolation_note(prompts.build_worker_prompt(
                 **common, dirty=sorted(current["files"]) if current["is_git"] else [],
                 instructions=self.instructions, rework=self.role == "rework",
-            )
+            ))
         baseline = self.task["baseline"]
         changes = workspace.compare_snapshots(baseline, current, self.task["scope"])
         diff, truncated_files = workspace.render_diff_for_review(
@@ -417,7 +433,7 @@ class RoundRunner:
             resumed_from_round=resumed_round, diff_truncated_files=truncated_files,
             since_resumed=since_resumed,
         )
-        return prompts.build_review_prompt(context)
+        return self._with_isolation_note(prompts.build_review_prompt(context))
 
     def _invoke(self, prompt: str) -> dict:
         schema = state.REVIEW_SCHEMA_PATH if self.role == "review" else None
@@ -430,6 +446,8 @@ class RoundRunner:
             on_heartbeat=lambda: self._publish("agent_running"),
             on_start=self._on_child_start,
         )
+        if self.git_isolated_root is not None:
+            common["git_isolated_root"] = self.git_isolated_root
         if self.agent == "codex":
             self.artifacts["last_message"] = f"{self.prefix}-last.md"
             return agents.invoke_codex(
@@ -477,6 +495,10 @@ class RoundRunner:
         stderr = Path(self.artifacts["stderr"])
         if self.record["status"] != "completed" and stderr.is_file():
             self.record["stderr_preview"] = process.read_tail_preview(stderr, 1000)
+        if self.record["status"] in ("failed", "timeout"):
+            diagnosis = diagnostics.diagnose_failure(self.record, self.args.timeout)
+            self.record["diagnosis"] = diagnosis
+            self.warnings.append(f"diagnosis: {diagnosis['kind']}: {diagnosis['advice']}")
 
     def _parse_review(self, result: dict) -> None:
         payload = result["structured_output"]

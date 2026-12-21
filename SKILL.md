@@ -18,6 +18,7 @@ description: >-
 - 用户询问进度或主动汇报时，默认直接在对话中只列本次会话仍在编排的任务，简述当前步骤、执行者、阻塞点和下一步。验证、复核和等待处理的任务也算在内。没有进行中的任务时直接说明。
 - 脚本任务先用 `dispatch list --current-session` 获取任务 ID，按需用 `dispatch board --current-session` 看进度或用 `dispatch status TASK_ID` 核对轮次。原生轮次按本次会话的宿主记录补充。仅在用户明确要求时扩大到已结束任务、历史记录或全局看板。
 - 终审交付或明确结束编排时执行 `dispatch finish TASK_ID`。仍待复核、返工或用户处理时保留在本次会话中。[会话筛选和接手规则](references/advanced.md#主会话归组)见进阶参考。
+- 回顾使用情况时用 `dispatch stats --days 7`，按需加 `--current-session`。查看已回灌工作树积压时，逐个用 `dispatch cleanup TASK_ID --dry-run` 核实。
 
 ## 派发前选择执行方式
 
@@ -32,6 +33,8 @@ description: >-
 ## 1. 选工作目录，明确验收标准
 
 只在可信项目和配置中运行。默认原地工作，注意保护已有未提交改动；并行写任务各自用 `--worktree`，从指定提交创建独立的 **detached HEAD** 工作树，不复制本地未提交文件或忽略的依赖。`--scope` 只做事后审计，工作树也不是安全沙箱。
+
+涉及 Git 推送、更新或冲突压测时，优先用 `init --git-isolated --cwd 私有临时目录`。把已检查的脚本和必要程序放入该目录，测试仓库与本地裸远端都建在其下。详见[Git 压测隔离](references/advanced.md#git-压测隔离)。
 
 任务状态、日志和工作树共用 `~/.cache/agent-dispatch`。有未交付文件时不能当作可丢弃缓存。建议立项前用 `AGENT_DISPATCH_HOME` 指向项目外的私有持久目录，后续命令保持一致。
 
@@ -65,6 +68,7 @@ dispatch review "$id" --focus '核对空输入与已有合法输入的兼容性'
 
 - `verify` 可选，由脚本直接执行主会话审核过的 shell 命令，记录真实退出码。Reviewer 使用 CLI 尽力只读策略；它和 `verify --readonly` 都通过前后快照查找意外修改，不提供操作系统级隔离。
 - 先看 `status`、`error_kind`、`exit_code`。执行失败时不采信结论。再看 `warnings`、`observation` 和命令结果，留意零项测试、验收证据缺失和结论矛盾。复核还需 `schema_valid=true`，并逐项检查 [验收 JSON](resources/review-schema.json) 中的证据。
+- Agent 超时或失败时检查 `diagnosis` 和实际差异。上游限流或服务错误时退避、降低并发或切换 Agent。有进展的长任务可缩小范围或增加超时。缺少进展时先查进程和日志。重试前确认已落地的改动，避免重复写入。
 - `PASS` 进入终审；`BLOCKED` 先解除阻塞；`REQUEST_CHANGES` 由主会话筛选真实缺陷与未达标项，再返工。两轮仍未通过时，主会话介入排查或请用户裁决。
 
 ```sh
@@ -84,6 +88,8 @@ dispatch report "$id" --refresh
 ```
 
 `status` / `report` 默认只读已存状态，`last_observed_at` 是上次观察时间，`freshness=not_checked` 表示尚未核对现场。终审用 `--refresh` 核对工作区和复核 JSON。分别检查验证与复核的时效，遇到 `stale`、`unknown` 或 `review_artifact_*` 告警时先排查、按需重跑。`diff` 实时显示差异，留意单列的暂存改动。
+
+主会话可用 `dispatch finalize "$id" --decision accepted --evidence '补验方法和结果'` 记录终审。补齐 `UNVERIFIED` 项时加 `--resolve N`，N 为本轮复核 `dod_checks` 从 1 开始的原始序号。返工或阻塞分别用 `changes_requested`、`blocked`。新轮次或现场变化后重新核对并终审。
 
 原地任务无需回灌。工作树任务先审阅实际差异、范围、只读异常和验收证据。**验证与复核结论仅供决策，`apply` 不强制通过。**
 

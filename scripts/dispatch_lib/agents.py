@@ -453,6 +453,7 @@ def invoke_claude(
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
     on_start: Optional[Callable[[int], None]] = None,
+    git_isolated_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("claude")
     if not bin_path:
@@ -483,7 +484,8 @@ def invoke_claude(
         cmd += ["--json-schema", schema_str]
 
     run = process.run_subprocess_managed(
-        cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
+        cmd, input_text=prompt, cwd=cwd,
+        env=state.make_child_env(role, task_id, git_isolated_root=git_isolated_root), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
         on_heartbeat=on_heartbeat, on_start=on_start,
     )
@@ -509,6 +511,7 @@ def invoke_codex(
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
     on_start: Optional[Callable[[int], None]] = None,
+    git_isolated_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("codex")
     if not bin_path:
@@ -537,7 +540,8 @@ def invoke_codex(
 
     out_last_msg.unlink(missing_ok=True)
     run = process.run_subprocess_managed(
-        cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
+        cmd, input_text=prompt, cwd=cwd,
+        env=state.make_child_env(role, task_id, git_isolated_root=git_isolated_root), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
         on_heartbeat=on_heartbeat, on_start=on_start,
     )
@@ -562,6 +566,7 @@ def invoke_agy(
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
     on_start: Optional[Callable[[int], None]] = None,
+    git_isolated_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("agy")
     if not bin_path:
@@ -587,7 +592,8 @@ def invoke_agy(
 
     stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
     run = process.run_subprocess_managed(
-        cmd, input_text=stdin_payload, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
+        cmd, input_text=stdin_payload, cwd=cwd,
+        env=state.make_child_env(role, task_id, git_isolated_root=git_isolated_root), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
         on_heartbeat=on_heartbeat, on_start=on_start,
     )
@@ -610,6 +616,7 @@ def invoke_pi(
     progress_label: str,
     on_heartbeat: Optional[Callable[[], None]] = None,
     on_start: Optional[Callable[[int], None]] = None,
+    git_isolated_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     bin_path = state.resolve_bin("pi")
     if not bin_path:
@@ -630,7 +637,8 @@ def invoke_pi(
         cmd += ["--thinking", effort]
 
     run = process.run_subprocess_managed(
-        cmd, input_text=prompt, cwd=cwd, env=state.make_child_env(role, task_id), timeout=timeout,
+        cmd, input_text=prompt, cwd=cwd,
+        env=state.make_child_env(role, task_id, git_isolated_root=git_isolated_root), timeout=timeout,
         stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
         on_heartbeat=on_heartbeat, on_start=on_start,
     )

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import os
 
 from . import state
+from .acceptance import DECISIONS, cmd_finalize
 from .agents import AGENT_NAMES
 from .board import cmd_board
 from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
@@ -21,6 +21,17 @@ from .reporting import (
     cmd_status,
 )
 from .rounds import cmd_round
+from .stats import cmd_stats
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}")
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer: {value!r}")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_doc.set_defaults(func=cmd_doctor)
 
     sp_init = sub.add_parser("init", help="Initialize a task and snapshot working-tree baseline")
-    sp_init.add_argument("--cwd", default=os.getcwd(), help="Target project working directory")
+    sp_init.add_argument("--cwd", default=None, help="Target project working directory (default: current directory)")
     sp_init.add_argument("--title", required=True, help="Short task title")
     init_spec_grp = sp_init.add_mutually_exclusive_group()
     init_spec_grp.add_argument("--spec", help="Task spec text")
@@ -48,10 +59,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.add_argument("--task-id", help="Optional custom task ID")
     sp_init.add_argument("--worker", default="claude", choices=AGENT_NAMES)
     sp_init.add_argument("--reviewer", default="claude", choices=AGENT_NAMES)
-    sp_init.add_argument(
+    init_mode_grp = sp_init.add_mutually_exclusive_group()
+    init_mode_grp.add_argument(
         "--worktree",
         action="store_true",
         help="Run this task in a detached Git worktree (default: off, in-place)",
+    )
+    init_mode_grp.add_argument(
+        "--git-isolated",
+        action="store_true",
+        help="Run this task in Git-isolated mode; requires an explicit --cwd",
     )
     sp_init.add_argument("--base-ref", default="HEAD", help="Starting ref for the detached worktree (default: HEAD)")
     sp_init.set_defaults(func=cmd_init)
@@ -164,6 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_clean = sub.add_parser("cleanup", help="Remove a task's detached worktree")
     sp_clean.add_argument("task_id")
+    sp_clean.add_argument("--dry-run", action="store_true", help="Report what would be cleaned without deleting anything")
     sp_clean.add_argument("--force", action="store_true",
                           help="Discard uncommitted edits and ignored files. Running rounds still block cleanup.")
     sp_clean.add_argument("--purge", action="store_true", help="Also delete task metadata under ~/.cache/agent-dispatch/<task-id> (or $AGENT_DISPATCH_HOME)")
@@ -203,6 +221,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp_board.add_argument("--details", action="store_true", help="Show full task IDs, paths and saved results")
     sp_board.add_argument("--watch", action="store_true", help="Refresh every 2 seconds until Ctrl-C")
     sp_board.set_defaults(func=cmd_board)
+
+    sp_stats = sub.add_parser("stats", help="Show read-only aggregate statistics for recent tasks")
+    sp_stats.add_argument("--days", type=_positive_int, default=7,
+                          help="Number of local calendar days including today (default: 7)")
+    stats_scope = sp_stats.add_mutually_exclusive_group()
+    stats_scope.add_argument("--current-session", action="store_true", help="Require the current main session")
+    stats_scope.add_argument("--session", metavar="ID", help="Filter by main session ID")
+    sp_stats.set_defaults(func=cmd_stats)
+
+    sp_finalize = sub.add_parser("finalize", help="Record the main session's final decision for a task")
+    sp_finalize.add_argument("task_id")
+    sp_finalize.add_argument("--decision", required=True, choices=DECISIONS,
+                             help="Final decision for the current round")
+    sp_finalize.add_argument("--evidence", action="append", required=True,
+                             help="Evidence supporting the decision (repeatable)")
+    sp_finalize.add_argument("--resolve", action="append", type=int, default=[],
+                             help="1-based dod_checks UNVERIFIED index to resolve (repeatable, one per flag)")
+    sp_finalize.add_argument("--session", metavar="ID", help="Override the main session ID")
+    sp_finalize.set_defaults(func=cmd_finalize)
 
     for query in (sp_list, sp_board):
         scope = query.add_mutually_exclusive_group()

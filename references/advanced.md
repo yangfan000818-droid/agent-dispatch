@@ -31,7 +31,7 @@
 dispatch doctor [--cwd DIR]
 dispatch init [--cwd DIR] --title TEXT (--spec TEXT | --spec-file FILE)
               [--kind general|code|docs|research] [--scope GLOBS] [--task-id ID] [--session SID]
-              [--worker AGENT] [--reviewer AGENT] [--worktree [--base-ref REF]]
+              [--worker AGENT] [--reviewer AGENT] [--worktree [--base-ref REF] | --git-isolated]
 dispatch work ID [--agent AGENT] [--model M] [--effort E] [--permission-mode P]
                  [--extra TEXT | --extra-file FILE] [--timeout SEC]
 dispatch verify ID --cmd CMD [--cmd CMD ...] [--readonly] [--timeout SEC]
@@ -40,7 +40,10 @@ dispatch rework ID (--feedback TEXT | --feedback-file FILE) [--agent AGENT] [--f
                    [--model M] [--effort E] [--permission-mode P] [--timeout SEC]
 dispatch list [--active-worktrees] [--current-session | --session SID] [--include-finished]
 dispatch board [--current-session | --session SID | --all] [--include-finished] [--details] [--watch]
+dispatch stats [--days N] [--current-session | --session SID]
 dispatch attach ID [--session SID]
+dispatch finalize ID --decision {accepted,changes_requested,blocked} --evidence TEXT [--evidence TEXT ...]
+                     [--resolve N [--resolve N ...]] [--session SID]
 dispatch finish ID [--session SID]
 dispatch resume ID
 dispatch status ID [--refresh]
@@ -48,7 +51,7 @@ dispatch report ID [--refresh]
 dispatch diff ID [--stat]
 dispatch apply ID [--dry-run] [--allow-out-of-scope]
                   [--allow-incomplete-audit] [--allow-readonly-edits]
-dispatch cleanup ID [--force] [--purge]
+dispatch cleanup ID [--dry-run | [--force] [--purge]]
 dispatch reconcile ID [--terminate-child] [--confirm-stopped]
 dispatch prune [--older-than-days N] [--dry-run]
 ```
@@ -74,6 +77,28 @@ dispatch prune [--older-than-days N] [--dry-run]
 - Review diff 总长超过 60,000 字符时，优先保留范围内业务文件、后置 lockfile 和生成文件，按文件公平分配预算并在提示词末尾列出被截断或省略的文件路径。`review --resume` 保留全量证据，同时补充自上一轮复核以来的变更文件清单。
 - 复核摘要、验收清单或单项证据为空时记录 `review_evidence_missing`。核对 `verdict_inconsistency` 指出的矛盾及 `verdict_advisory` 提示的未验证项。告警保留 Reviewer 的原始结论。
 
+### 超时与重试
+
+Agent 返回失败或超时时，查看该轮 `diagnosis.kind` 和 `diagnosis.advice`。诊断依据有限的日志片段，原始退出码与 `error_kind` 仍保留。先检查 `dispatch diff ID` 与工作区，确认已有操作的结果，再由主会话选择下一步。
+
+- `upstream_429`、`upstream_5xx` 提示上游限流或服务异常。退避并降低并发，持续失败时按用户指定的执行者范围改用 `--agent`。
+- `timeout_progress` 表示日志里有执行进展。拆小任务、缩小复核范围，或根据实际耗时调整 `--timeout`。
+- `timeout_no_progress` 表示采样内缺少可见进展。核对进程、权限与日志后再新开会话。协议或进程失败时先检查终态事件、工具配置和错误输出。
+- 失败轮次无法续接。确认写入现场后用 `rework ID --fresh --feedback '剩余工作'`，复核用 `review ID --focus '本次重点'`。避免自动重放有副作用的操作。
+
+## Git 压测隔离
+
+用 `mktemp -d` 在项目外准备当前用户独占的目录，以下示例用 `$fixture` 指代它。将已审查的测试程序放在该目录内，所有临时仓库和裸远端放在其子目录中。
+
+```sh
+dispatch init --git-isolated --cwd "$fixture" --kind research --title '本地 Git 压测' \
+  --spec '在当前目录运行 python3 -B stress.py，仅使用目录内的本地测试仓库，报告退出码和断言。'
+```
+
+显式传入 `--cwd`，避开 Git 仓库、裸仓库及其子目录。`--git-isolated` 与 `--worktree` 互斥。执行前检查目录身份与私有权限，目录被替换时拒绝执行。Worker、Reviewer 与验证命令继承 `GIT_ALLOW_PROTOCOL=file`，禁用 Git 全局和系统配置、交互式凭据提示与向夹具外的仓库自动发现。测试脚本需自行设置本地测试身份。
+
+这些限制作用于继承环境的 Git 进程。显式访问其他本地路径、覆盖环境或使用其他网络客户端超出保护范围。需要强隔离时使用操作系统沙箱。`--scope` 只审计文件，Git 远端和引用变化要在测试中另行断言。
+
 ## 范围与观察盲区
 
 `--scope` 相对 `init --cwd`，多个模式用逗号分隔并整体加引号。省略表示不限制；拒绝空范围、绝对路径、`..` 路径段和非法字符类。Git 子目录任务可用 `--scope .` 限定该子树。
@@ -96,7 +121,21 @@ Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。�
 - 已识别主会话时，`board` 默认只看该会话正在编排的任务。独立终端没有会话标识时默认显示全局，使用 `board --session SID --watch` 每 2 秒查看指定会话，`--details` 显示完整 ID 和路径。`board --all` 与无会话筛选的 `list` 显示全部记录。`--current-session` 缺少标识时直接报错，避免误报其他会话的任务。
 - `finish ID` 只结束本会话对该任务的编排，保留历史和审计记录。会话查询加 `--include-finished` 可查看已结束任务。再次启动新轮次后自动恢复在所属会话中显示。任务锁忙或有未结束的 `running` 轮次时，`attach` 和 `finish` 都会拒绝操作。
 
+## 终审与补证
+
+在验收现场仍可用时运行 `report ID --refresh` 并核对复核证据。若第 2 和第 5 个 `dod_checks` 标记为 `UNVERIFIED`，主会话实测通过后可记录：
+
+```sh
+dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
+  --evidence '第 2 项在窄窗口实测通过' --evidence '第 5 项拖放排序后重载结果一致'
+```
+
+`--resolve` 使用复核清单从 1 开始的原始序号。`--evidence` 至少提供一条非空、脱敏的实际证据。`accepted`、`changes_requested`、`blocked` 分别表示主会话接受、要求修改、遇到阻塞。已有归属的任务由所属主会话记录。终审按轮次和工作区指纹留存，`status` 和 `report` 的 `--refresh` 用于复查时效。原始复核结论和告警保留，终审后仍需单独执行 `finish`。
+
 ## 查询与判读
+
+- `stats --days 7` 按本地自然日统计最近七天创建的任务，含今天、已结束任务及其全部脚本轮次。`by_day` 按立项日期归组，`by_agent` 按执行者汇总。完成率按执行状态计算，`full_flow` 按经历执行、验证和复核的任务统计最后一次实现后的验证与复核双通过率。耗时为各轮相加，含并行时间。分母为零时比率为 `null`。
+- `stats` 只读已存元数据。`finalization_decisions` 统计与当前轮次匹配的最新终审，`unverified_acceptance_warnings` 反映复核原始告警。`applied_uncleaned_worktrees` 跨全部日期列出已回灌且尚未清理的工作树，可用会话参数限定范围。
 
 - `list` 只列元数据；`--active-worktrees` 筛选未清理工作树。`status`（JSON）和 `report`（Markdown）默认只读 `state.json`，`last_observed_at` 为上次观察时间，已有证据的 `freshness` 为 `not_checked`。
 - `board` 依据已存记录提示回灌待查、只读改动和审计不全。后两项覆盖全部轮次。`--details` 显示关注原因。
@@ -108,6 +147,8 @@ Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。�
 - `status` 与 `report` 都会汇总任务 `totals`（`rounds`、`duration_sec`、`cost_usd`、`models_used`）及 `evidence_warnings`。`resume` 在任务锁忙时不读取 `state.json`，若 `progress.json` 有效则只读展示当前运行轮次阶段和心跳。
 
 ## 回灌与数据保留
+
+`cleanup ID --dry-run` 预演普通清理，输出 `cleanable`、`would_remove_worktree`、`status` 和 `reason`。检查拒绝原因和文件清单，尤其是缺少交付指纹的旧任务。预演与 `--force`、`--purge` 互斥，实际清理时重新核对现场。
 
 `apply` 汇总工作树相对基准的已提交、暂存、未暂存和非忽略未跟踪改动。二进制补丁上限 **10 MiB**，通过标准输入交给 Git，不写补丁文件。预演和实际回灌都会核对补丁路径。非空补丁遗漏净改动时，命令以 `patch_missing_paths` 拒绝回灌，并在 `missing_patch_paths` 中列出遗漏文件。
 

@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -195,7 +196,110 @@ def clean_git_env(base_env: Optional[Dict[str, str]] = None, *, keep_index: bool
     return env
 
 
-def make_child_env(role: str, task_id: str) -> Dict[str, str]:
+def git_isolated_child_env(root: Path) -> Dict[str, str]:
+    resolved = Path(root).resolve()
+    return {
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+        "GIT_CEILING_DIRECTORIES": str(resolved.parent),
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0",
+    }
+
+
+def _git_isolation_probe_env() -> Dict[str, str]:
+    env = clean_git_env()
+    for key in list(env):
+        if key.startswith("GIT_"):
+            del env[key]
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "LC_ALL": "C",
+    })
+    return env
+
+
+def _git_isolation_probe(root: Path) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-bare-repository"],
+            capture_output=True, text=True, env=_git_isolation_probe_env(), timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Cannot validate git-isolated root {root}: {exc}") from exc
+
+
+def _git_isolation_dir_stat(root: Path) -> os.stat_result:
+    try:
+        info = root.lstat()
+    except OSError as exc:
+        raise SystemExit(f"git-isolated root is missing or unreadable: {root} ({exc})") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise SystemExit(f"git-isolated root must not be a symlink: {root}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise SystemExit(f"git-isolated root must be a directory: {root}")
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        raise SystemExit(f"git-isolated root must be owned by the current user: {root}")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise SystemExit(f"git-isolated root must be private (chmod 700): {root}")
+    return info
+
+
+def _assert_git_isolated_non_repo(root: Path) -> None:
+    probe = _git_isolation_probe(root)
+    if probe.returncode == 0:
+        if probe.stdout.strip() == "true":
+            raise SystemExit(f"git-isolated root must not be a bare Git repository: {root}")
+        raise SystemExit(
+            f"git-isolated root must be a non-Git directory outside any Git repository: {root}"
+        )
+    error = (probe.stderr or "").strip()
+    if (probe.returncode != 128 or not error.startswith("fatal: not a git repository (")
+            or os.path.lexists(root / ".git")):
+        raise SystemExit(
+            f"Cannot validate git-isolated root {root}: {error or probe.returncode}"
+        )
+
+
+def validate_git_isolated_root(root: Path) -> Dict[str, Any]:
+    raw = Path(root)
+    info = _git_isolation_dir_stat(raw)
+    canonical = raw.resolve()
+    _assert_git_isolated_non_repo(canonical)
+    return {"root": str(canonical), "dev": info.st_dev, "ino": info.st_ino}
+
+
+def git_isolation_root(state: Dict[str, Any]) -> Optional[Path]:
+    identity = state.get("git_isolated")
+    return Path(identity["root"]) if identity is not None else None
+
+
+def validate_git_isolation(state: Dict[str, Any]) -> Optional[Path]:
+    identity = state.get("git_isolated")
+    if identity is None:
+        return None
+    root = Path(identity["root"])
+    info = _git_isolation_dir_stat(root)
+    if info.st_dev != identity["dev"] or info.st_ino != identity["ino"]:
+        raise SystemExit(f"git-isolated root was replaced (directory identity changed): {root}")
+    if root.resolve() != root:
+        raise SystemExit(f"git-isolated root path now resolves elsewhere: {root}")
+    if state.get("cwd") != str(root):
+        raise SystemExit(
+            f"Task cwd must equal the recorded git-isolated root: {state.get('cwd')!r} != {str(root)!r}"
+        )
+    _assert_git_isolated_non_repo(root)
+    return root
+
+
+def make_child_env(
+    role: str, task_id: str, *, git_isolated_root: Optional[Path] = None,
+) -> Dict[str, str]:
     env = clean_git_env()
     try:
         cur_depth = int(env.get("AGENT_DISPATCH_DEPTH", "0"))
@@ -209,6 +313,8 @@ def make_child_env(role: str, task_id: str) -> Dict[str, str]:
         if os.path.isdir(d) and d not in path_parts:
             path_parts.append(d)
     env["PATH"] = os.pathsep.join(p for p in path_parts if p)
+    if git_isolated_root is not None:
+        env.update(git_isolated_child_env(git_isolated_root))
     return env
 
 
@@ -423,6 +529,15 @@ def validate_state(state: Dict[str, Any], task_id: str) -> None:
                              or tree.get("apply_state") not in ("pending", "applying", "uncertain", "applied")
                              or type(tree.get("cleaned")) is not bool or type(tree.get("applied")) is not bool):
         raise ValueError(f"Invalid worktree metadata for {task_id}")
+    isolated = state.get("git_isolated")
+    if isolated is not None and (
+        state["use_worktree"] or not isinstance(isolated, dict)
+        or not isinstance(isolated.get("root"), str) or not isolated["root"]
+        or not Path(isolated["root"]).is_absolute()
+        or type(isolated.get("dev")) is not int or isolated["dev"] < 0
+        or type(isolated.get("ino")) is not int or isolated["ino"] < 0
+    ):
+        raise ValueError(f"Invalid git isolation metadata for {task_id}")
     for number, record in enumerate(state["rounds"], 1):
         if (not isinstance(record, dict) or type(record.get("round")) is not int or record["round"] != number
                 or record.get("role") not in ("work", "rework", "verify", "review")
@@ -479,6 +594,7 @@ def write_private_bytes(path: Path, data: bytes) -> None:
 
 
 def ensure_cwd_exists(state: Dict[str, Any]) -> Path:
+    validate_git_isolation(state)
     cwd = Path(state["cwd"])
     if not cwd.is_dir():
         hint = " (worktree may already have been cleaned up)" if state.get("use_worktree") else ""

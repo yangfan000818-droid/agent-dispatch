@@ -12,12 +12,14 @@ import subprocess
 import sys
 import threading
 import time
-from typing import BinaryIO, Callable, Dict, List, Optional
+from typing import BinaryIO, Callable, Dict, Iterator, List, Optional
 
 from . import state
 
 MAX_LOG_BYTES_PER_STREAM = 50 * 1024 * 1024
 VERIFY_PREVIEW_BYTES = 16 * 1024
+DIAGNOSTIC_LOG_BYTES = 4 * 1024 * 1024
+DIAGNOSTIC_LINE_BYTES = 2 * 1024 * 1024
 MAX_PID = 0x7FFFFFFF
 _BLOCK = 64 * 1024
 
@@ -58,6 +60,64 @@ def read_tail_preview(path: Path, max_bytes: int = VERIFY_PREVIEW_BYTES) -> str:
         data = stream.read(window)
     clean = state.redact_secrets(data.decode("utf-8", errors="replace")).strip()
     return clean.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+def _iter_bounded_lines(block: bytes, max_line_bytes: int) -> Iterator[bytes]:
+    start = 0
+    size = len(block)
+    while start < size:
+        end = block.find(b"\n", start)
+        if end < 0:
+            end = size
+            next_start = size
+        else:
+            next_start = end + 1
+        if end > start and end - start <= max_line_bytes:
+            yield block[start:end]
+        start = next_start
+
+
+def iter_log_lines(
+    path: Path, *, max_bytes: int = DIAGNOSTIC_LOG_BYTES, max_line_bytes: int = DIAGNOSTIC_LINE_BYTES,
+) -> Iterator[bytes]:
+    """Yield complete non-empty lines from bounded head and tail windows of a regular log.
+
+    Missing, unreadable, symlinked or non-regular paths and oversized lines are ignored without
+    raising, so callers never load a full 50 MiB stream or follow an unexpected link.
+    """
+    if max_bytes <= 0 or max_line_bytes <= 0:
+        return
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(os.fspath(path), flags)
+    except (OSError, TypeError, ValueError):
+        return
+    try:
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                return
+            size = info.st_size
+            if size <= max_bytes:
+                yield from _iter_bounded_lines(stream.read(max_bytes), max_line_bytes)
+                return
+            head_bytes = max_bytes // 2
+            tail_bytes = max_bytes - head_bytes
+            head = stream.read(head_bytes)
+            cut = head.rfind(b"\n")
+            if cut >= 0:
+                yield from _iter_bounded_lines(head[:cut + 1], max_line_bytes)
+            tail_start = size - tail_bytes
+            stream.seek(tail_start)
+            tail = stream.read(tail_bytes)
+            if tail_start > 0:
+                stream.seek(tail_start - 1)
+                if stream.read(1) != b"\n":
+                    cut = tail.find(b"\n")
+                    tail = tail[cut + 1:] if cut >= 0 else b""
+            yield from _iter_bounded_lines(tail, max_line_bytes)
+    except (OSError, ValueError, TypeError):
+        return
 
 
 def pgid_lstart(pgid: int) -> Optional[str]:

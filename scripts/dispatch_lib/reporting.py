@@ -100,6 +100,12 @@ def cmd_diff(args: argparse.Namespace) -> None:
             sys.stdout.write(workspace.render_diff(state["baseline"], current, delta, store.task_dir_for(args.task_id)))
 
 
+def _finalization_summary(state: dict, current: Optional[dict], refresh: bool) -> dict:
+    from . import acceptance
+
+    return acceptance.summary(state, store.task_dir_for(state["task_id"]), current=current, refresh=refresh)
+
+
 def _inspect(state: dict, refresh: bool = False) -> dict:
     tree = state.get("worktree") or {}
     latest = next((record for record in reversed(state["rounds"])
@@ -133,6 +139,8 @@ def _inspect(state: dict, refresh: bool = False) -> dict:
         "current_changed_files": delta["changed_files"] if current is not None or applied else None,
         "audit_incomplete": _audit_incomplete(state),
         "evidence_summary": workspace.evidence_summary(state, current, refresh=refresh),
+        "finalization": _finalization_summary(state, current, refresh),
+        "finalizations": state.get("finalizations", []),
         "coverage": delta.get("coverage", "unknown"),
         "hash_skipped": delta.get("hash_skipped", False),
         "pre_dirty_touched": delta.get("pre_dirty_touched", []),
@@ -276,6 +284,16 @@ def _review_lines(record: dict, task_dir: Path) -> list[str]:
     return lines
 
 
+def _unresolved_lines(unresolved: Optional[list[dict]]) -> list[str]:
+    if unresolved is None:
+        return ["- **Unresolved UNVERIFIED**: unavailable"]
+    if not unresolved:
+        return ["- **Unresolved UNVERIFIED**: none"]
+    return ["- **Unresolved UNVERIFIED**:"] + [
+        f"  - #{item['index']} {item['criterion']} — {item['evidence']}" for item in unresolved
+    ]
+
+
 def cmd_report(args: argparse.Namespace) -> None:
     state = store.load_state(args.task_id)
     refresh = getattr(args, "refresh", False)
@@ -317,6 +335,21 @@ def cmd_report(args: argparse.Namespace) -> None:
         if evidence:
             outcome = evidence.get("outcome") or evidence.get("verdict") or "N/A"
             lines.append(f"- **Latest Status**: {role}=`{outcome}` (R{evidence['round']}, {evidence['freshness']})")
+    finalization = info["finalization"]
+    if finalization["decision"] is not None:
+        lines.append(
+            f"- **Finalization**: `{finalization['decision']}` "
+            f"(R{finalization['round']}, freshness={finalization['freshness']})"
+        )
+        if finalization["evidence"]:
+            lines.append("- **Supplemental Evidence**:")
+            lines.extend(f"  - {item}" for item in finalization["evidence"])
+        if finalization["resolved"] and finalization["freshness"] not in ("stale", "unknown"):
+            lines.append("- **Resolved UNVERIFIED**: " +
+                         ", ".join(f"#{item}" for item in finalization["resolved"]))
+        lines.extend(_unresolved_lines(finalization["unresolved"]))
+    elif finalization["unresolved"]:
+        lines.extend(_unresolved_lines(finalization["unresolved"]))
     for key, label in (
         ("current_changed_files", "Changed files" if refresh and not info["workspace_missing"] else "Applied files"),
         ("pre_dirty_touched", "Pre-dirty files touched"),
@@ -340,5 +373,19 @@ def cmd_report(args: argparse.Namespace) -> None:
             if refresh and record["role"] == "review":
                 lines.extend(_review_lines(record, Path(info["task_dir"])))
             lines.extend(f"  - WARNING: {warning}" for warning in record.get("warnings", []))
+    if finalization["history"]:
+        lines.extend(["", "## Finalization History"])
+        for entry in finalization["history"]:
+            resolved = entry.get("resolved") if isinstance(entry.get("resolved"), list) else []
+            resolved_label = ", ".join(f"#{item}" for item in resolved) if resolved else "none"
+            lines.append(
+                f"- R{entry.get('round')} `{entry.get('decision')}` at={entry.get('created_at')} "
+                f"freshness={entry.get('freshness')} resolved={resolved_label}"
+            )
+            evidence_items = entry.get("evidence") if isinstance(entry.get("evidence"), list) else []
+            for item in evidence_items:
+                lines.append(f"  - Evidence: {item}")
+            if entry.get("observation_sha256"):
+                lines.append(f"  - Fingerprint: `{entry['observation_sha256']}`")
     lines.extend(["", f"Artifacts directory: `{info['task_dir']}`"])
     print("\n".join(lines))

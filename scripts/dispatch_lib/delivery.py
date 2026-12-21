@@ -189,30 +189,56 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
 
 def cmd_cleanup(args: argparse.Namespace) -> None:
     store.check_recursion_guard(getattr(args, "allow_nested", False))
-    with store.task_lock(args.task_id):
-        state = store.load_state(args.task_id)
-        tdir = store.task_dir_for(state["task_id"])
-        wt = state.get("worktree") or {}
-        repo_str = wt.get("repo_root")
-        if state.get("use_worktree") and repo_str and Path(repo_str).is_dir():
-            with store.worktree_meta_lock(Path(repo_str), wait_sec=10.0):
-                res = worktree.remove_worktree_resources(state, force=args.force)
-        else:
-            res = worktree.remove_worktree_resources(state, force=args.force)
-        if os.path.lexists(tdir / "worktree") and not res.get("error"):
-            res["error"] = f"Refusing to purge task with remaining worktree: {tdir}"
-        if res.get("error") or (res.get("had_worktree") and not res.get("worktree_removed")):
-            reporting.emit({"task_id": args.task_id, **res, "artifacts_purged": False,
-                            "message": "Worktree cleanup failed; task artifacts preserved."})
+    dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
+    purge = bool(getattr(args, "purge", False))
+    if dry_run and (force or purge):
+        raise SystemExit("Refusing cleanup: --dry-run cannot be combined with --force or --purge")
+    try:
+        with store.task_lock(args.task_id):
+            state = store.load_state(args.task_id)
+            tdir = store.task_dir_for(state["task_id"])
+            wt = state.get("worktree") or {}
+            repo_str = wt.get("repo_root")
+            with ExitStack() as stack:
+                if state.get("use_worktree") and repo_str and Path(repo_str).is_dir():
+                    stack.enter_context(store.worktree_meta_lock(Path(repo_str), wait_sec=10.0))
+                res = worktree.remove_worktree_resources(state, force=force, dry_run=dry_run)
+            if os.path.lexists(tdir / "worktree") and not res.get("error"):
+                if not (dry_run and res.get("status") == "cleanable"):
+                    res["error"] = f"Refusing to purge task with remaining worktree: {tdir}"
+                    if dry_run:
+                        res.update(status="refused", cleanable=False, reason=res["error"])
+            if (res.get("error")
+                    or (not dry_run and res.get("had_worktree") and not res.get("worktree_removed"))):
+                failure = {"task_id": args.task_id, **res, "artifacts_purged": False}
+                if not dry_run:
+                    failure["message"] = "Worktree cleanup failed; task artifacts preserved."
+                reporting.emit(failure)
+                sys.exit(1)
+            purged = False
+            if not dry_run and purge and tdir.exists():
+                shutil.rmtree(tdir, ignore_errors=True)
+                purged = not tdir.exists()
+                if purged:
+                    store.unlink_task_lock(args.task_id)
+        reporting.emit({"task_id": args.task_id, **res, "artifacts_purged": purged})
+        if not dry_run and purge and not purged:
             sys.exit(1)
-        purged = False
-        if args.purge and tdir.exists():
-            shutil.rmtree(tdir, ignore_errors=True)
-            purged = not tdir.exists()
-            if purged:
-                store.unlink_task_lock(args.task_id)
-    reporting.emit({"task_id": args.task_id, **res, "artifacts_purged": purged})
-    if args.purge and not purged:
+    except store.LockContentionError as exc:
+        if not dry_run:
+            raise
+        reporting.emit({
+            "task_id": args.task_id,
+            "dry_run": True,
+            "status": "locked",
+            "cleanable": False,
+            "would_remove_worktree": False,
+            "worktree_removed": False,
+            "artifacts_purged": False,
+            "reason": str(exc),
+            "error": str(exc),
+        })
         sys.exit(1)
 
 
