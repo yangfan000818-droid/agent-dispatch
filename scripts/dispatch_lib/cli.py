@@ -58,7 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_init.add_argument("--task-id", help="Optional custom task ID")
     sp_init.add_argument("--worker", default="claude", choices=AGENT_NAMES)
-    sp_init.add_argument("--reviewer", default="claude", choices=AGENT_NAMES)
+    sp_init.add_argument("--reviewer", default="opencode", choices=AGENT_NAMES,
+                         help="Reviewer for this task (default: %(default)s)")
     init_mode_grp = sp_init.add_mutually_exclusive_group()
     init_mode_grp.add_argument(
         "--worktree",
@@ -123,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_verify.add_argument("--timeout", type=int, default=300, help="Per-command timeout in seconds (default: 300)")
     sp_verify.set_defaults(func=cmd_round)
 
-    sp_rev = sub.add_parser("review", help="Dispatch read-only review (default: claude)")
+    sp_rev = sub.add_parser("review", help="Dispatch read-only review (default for new tasks: opencode)")
     sp_rev.add_argument("task_id")
     sp_rev.add_argument("--agent", choices=AGENT_NAMES, help="Override reviewer agent")
     sp_rev.add_argument("--model", help="Optional model override (default: inherit agent CLI config)")

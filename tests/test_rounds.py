@@ -208,7 +208,7 @@ class TestRounds(DispatchTestBase):
     def test_opencode_checks_session_before_resuming(self):
         args = self.parser.parse_args([
             "init", "--task-id", "dual", "--cwd", str(self.repo), "--title", "OpenCode", "--spec", "Check file",
-            "--worker", "opencode", "--reviewer", "opencode",
+            "--worker", "opencode",
         ])
         with redirect_stdout(io.StringIO()):
             args.func(args)
@@ -240,6 +240,7 @@ class TestRounds(DispatchTestBase):
             resumed = self.command("review", "--resume", task_id="dual")
             check.side_effect = OSError("missing session")
             fresh = self.command("review", "--resume", task_id="dual")
+        self.assertEqual(review["agent"], "opencode")
         self.assertEqual(review["policy"]["tools"], "read,glob,grep")
         self.assertEqual(review["outcome"], "PASS")
         self.assertEqual(retry["resumed_from_round"], 1)

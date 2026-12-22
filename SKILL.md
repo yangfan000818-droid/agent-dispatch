@@ -10,7 +10,7 @@ description: >-
 
 **仅主规划会话使用。** 如果你是被派发的 Worker / Reviewer，或 `AGENT_DISPATCH_DEPTH` 已设置且非零或无效，不得激活本技能或调用脚本。简单问答、小修直接完成。
 
-主会话负责定义目标、权限边界、验收标准和最终决策。Worker 和 Reviewer 默认都用 `claude`（Claude Code），也可分别改用 `codex`、`agy`、`pi` 或 `opencode`。用户指定两者都用 OpenCode 时，在 `init` 加 `--worker opencode --reviewer opencode`。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
+主会话负责定义目标、权限边界、验收标准和最终决策。新任务的 Worker 默认用 `claude`（Claude Code），Reviewer 默认用 `opencode`（OpenCode）。立项时用 `--worker` 和 `--reviewer` 分别指定，单轮用 `--agent` 覆盖。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
 
 ## 主会话进度
 

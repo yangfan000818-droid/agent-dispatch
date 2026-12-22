@@ -17,7 +17,7 @@
 | --- | --- |
 | **主会话**（拍板的） | 定目标、划定允许改哪些文件，最后看证据决定合不合回。 |
 | **Worker**（干活的） | 按要求改代码或文档，支持 `claude` / `codex` / `agy` / `pi` / `opencode`（默认 `claude`）；不能自己打分，也不提交 Git。 |
-| **Reviewer**（质检员） | 换一双眼睛只看不改，逐条对照标准，只给「通过 / 打回 / 卡住了」（`PASS` / `REQUEST_CHANGES` / `BLOCKED`）。 |
+| **Reviewer**（质检员） | 默认用 `opencode`，只看不改，逐条对照标准，只给「通过 / 打回 / 卡住了」（`PASS` / `REQUEST_CHANGES` / `BLOCKED`）。 |
 
 ---
 
@@ -182,7 +182,7 @@ flowchart TD
   - 半托管模式一定要在 **第一次改文件之前** 建档，晚了就拍不到最初状态。
   - 不是 Git 仓库的项目也能用，只是只能在原目录干活、不能开副本。
 - **命令入口**：
-  - 全托管（CLI）：`dispatch init --cwd DIR --title … --spec-file - [--kind code] [--scope …] [--worker claude] [--reviewer claude] [--worktree --base-ref HEAD | --git-isolated]`
+  - 全托管（CLI）：`dispatch init --cwd DIR --title … --spec-file - [--kind code] [--scope …] [--worker claude] [--reviewer opencode] [--worktree --base-ref HEAD | --git-isolated]`
   - 半托管（混合）：`dispatch init --cwd DIR --title … --spec-file - [--scope …]`（第一次改文件前必须先跑）
   - 轻装（全原生）：跳过（不建档、不拍初始照，直接让子会话开工）。
 
@@ -195,7 +195,7 @@ flowchart TD
 | --- | --- |
 | `task_id` | 后续命令的 ID；自定义须唯一，限 64 个 ASCII 字符 |
 | `kind` | `general`（默认，含迁移）、`code`、`docs`、`research` |
-| `default_worker` / `default_reviewer` | 默认都是 `claude`，支持 `codex`、`agy`、`pi`、`opencode` |
+| `default_worker` / `default_reviewer` | 新任务默认由 `claude` 执行、`opencode` 复核，已有任务沿用立项时保存的配置 |
 | `scope` | CLI 传入逗号分隔的 glob 或前缀，落盘为字符串列表；只做事后审计 |
 | `main_session_id` | 依次取 `--session`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID` |
 | `use_worktree` / `worktree.apply_state` | 默认 `false` 原地；`true` 时初始 `pending` → `applying` → `applied` 或 `uncertain` |
@@ -217,7 +217,7 @@ flowchart TD
 - **新手只要记住**：
   - 干活的人 **不能自己给自己打分**，也不能偷偷提交 Git。
   - 写完代码想再喊另一个 AI 专门补测试？直接在跑测试前再派一轮 `work` 就行。
-  - 想让 OpenCode 干活，用 `dispatch work ID --agent opencode`。想让它也负责独立复核，立项时加 `--worker opencode --reviewer opencode`。
+  - 想让 OpenCode 干活，用 `dispatch work ID --agent opencode`。想让新任务的执行和复核都用 OpenCode，立项时加 `--worker opencode` 即可。
   - 超时或失败时，先看 `diagnosis`（如限流、有进展超时、无进展超时）和实际差异，避免重复写入。
 - **命令入口**：
   - 全托管（CLI）：`dispatch work ID [--agent AGENT] [--model M] [--effort E] [--permission-mode P] [--extra "…"] [--timeout 900]`

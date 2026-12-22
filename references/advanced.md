@@ -6,7 +6,7 @@
 
 以宿主提供的产品身份和实际可用工具为准。Claude Code 对应 `claude`，Codex 对应 `codex`，Antigravity 对应 `agy`，Pi 对应 `pi`，OpenCode 对应 `opencode`。模型名和本机安装的 CLI 都不能证明宿主身份。目标优先取本轮显式指定的 Agent，返工沿用最近实际 Worker，其他情况取任务对应角色的默认值。
 
-例如在 Claude Code 中，默认 Worker 和 Reviewer 可分别使用两个独立的 Claude 子会话。在 Codex 中，同样的默认配置会调用外部 Claude CLI。指定 Reviewer 为 `codex` 后，若宿主能限制只读，可由 Codex 子会话复核。
+新任务默认由 Claude Code 执行、OpenCode 复核。在 Claude Code 中可用原生 Worker，再用 OpenCode CLI 复核。在 Codex 中，默认配置会分别调用 Claude Code 和 OpenCode CLI。指定 Reviewer 为 `codex` 后，若宿主能限制只读，可由 Codex 子会话复核。
 
 主会话确认宿主允许派发、能访问指定目录，并能满足指定模型、推理强度和权限策略。需要逐轮文件范围审计、只读快照记录、脚本持久化全部轮次、`--worktree` 或 `apply` 时，从立项起全程使用 CLI。并行写入每个任务各用独立工作树。
 
