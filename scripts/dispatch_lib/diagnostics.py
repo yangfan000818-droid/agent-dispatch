@@ -203,6 +203,19 @@ def _scan_event(agent: str, event: Dict[str, Any]) -> Optional[str]:
                 return _status_of(event) or _status_of(payload)
             return "success"
         return None
+    if agent == "opencode":
+        if kind in ("error", "retry"):
+            return _status_of(event)
+        part = event.get("part")
+        if not isinstance(part, dict):
+            return None
+        if kind == "step_finish" and part.get("reason") == "stop":
+            return "success"
+        if kind in ("text", "reasoning") and _text(part.get("text")):
+            return "progress"
+        if kind == "tool_use" and _text(part.get("tool")):
+            return "progress"
+        return None
     if agent == "pi":
         if kind == "agent_settled":
             return "success" if event.get("aborted") is False else None

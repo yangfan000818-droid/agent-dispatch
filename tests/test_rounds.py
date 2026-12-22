@@ -193,6 +193,7 @@ class TestRounds(DispatchTestBase):
     def test_preflight_no_side_effects(self):
         for flags in (["--effort", "bad"], ["--timeout", "0"],
                       ["--agent", "pi", "--permission-mode", "auto"],
+                      ["--agent", "opencode", "--permission-mode", "auto"],
                       ["--extra-file", "/nonexistent/file"], ["--permission-mode", "invalid"]):
             with self.subTest(flags=flags), self.assertRaises(SystemExit):
                 self.command("work", *flags)
@@ -203,6 +204,50 @@ class TestRounds(DispatchTestBase):
         self.assertEqual(state.load_state("t1")["rounds"], [])
         self.assertFalse(list(self.directory.glob("*-pre.json")))
         self.assertFalse(self.calls)
+
+    def test_opencode_checks_session_before_resuming(self):
+        args = self.parser.parse_args([
+            "init", "--task-id", "dual", "--cwd", str(self.repo), "--title", "OpenCode", "--spec", "Check file",
+            "--worker", "opencode", "--reviewer", "opencode",
+        ])
+        with redirect_stdout(io.StringIO()):
+            args.func(args)
+
+        def run(cmd, *, input_text, env, **kwargs):
+            role = env["AGENT_DISPATCH_ROLE"]
+            self.assertIn("Check file", input_text)
+            self.assertNotIn(input_text, cmd)
+            session = f"ses_{role}"
+            if "--session" in cmd:
+                self.assertEqual(cmd[cmd.index("--session") + 1], session)
+            self.calls.append((role, "--session" in cmd))
+            text = json.dumps(self.payload) if role == "reviewer" else "done"
+            events = [
+                {"type": "step_start", "part": {"messageID": "msg_1"}},
+                {"type": "text", "part": {"messageID": "msg_1", "text": text}},
+                {"type": "step_finish", "part": {"messageID": "msg_1", "reason": "stop"}},
+            ]
+            return 0, "\n".join(json.dumps(dict(event, sessionID=session)) for event in events), "", False
+
+        def lookup(bin_path, session, cwd, env):
+            role = env["AGENT_DISPATCH_ROLE"]
+            return {"title": f"agent-dispatch dual {role}", "id": session, "location": {"directory": str(self.repo)}}
+
+        with _mock_process(run), mock.patch.object(agents, "_opencode_session", side_effect=lookup) as check:
+            self.command("work", task_id="dual")
+            review = self.command("review", task_id="dual")
+            retry = self.command("rework", "--feedback", "fix", task_id="dual")
+            resumed = self.command("review", "--resume", task_id="dual")
+            check.side_effect = OSError("missing session")
+            fresh = self.command("review", "--resume", task_id="dual")
+        self.assertEqual(review["policy"]["tools"], "read,glob,grep")
+        self.assertEqual(review["outcome"], "PASS")
+        self.assertEqual(retry["resumed_from_round"], 1)
+        self.assertEqual(resumed["resumed_from_round"], 2)
+        self.assertIsNone(fresh["resumed_from_round"])
+        self.assertTrue(any("review_resume_fallback" in warning for warning in fresh["warnings"]))
+        self.assertEqual(self.calls, [("worker", False), ("reviewer", False), ("worker", True),
+                                      ("reviewer", True), ("reviewer", False)])
 
     def test_pi_worker_and_reviewer_resume_separately(self):
         args = self.parser.parse_args([

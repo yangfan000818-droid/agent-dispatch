@@ -51,6 +51,14 @@ class TestMainSession(DispatchTestBase):
         self.assertIn("beta", self.command("board", "--all"))
         self.assertNotIn("alpha", self.command("board", "--session", "thread-b"))
 
+    def test_opencode_host_session_grouping(self):
+        with mock.patch.dict(os.environ, OPENCODE_SESSION_ID="ses_first", CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
+            self.assertEqual(self.init("alpha")["main_session_id"], "ses_first")
+            self.init("beta", "--session", "ses_second")
+            self.assertEqual(self.ids("--current-session"), {"alpha"})
+            with mock.patch.dict(os.environ, OPENCODE_SESSION_ID="ses_second"):
+                self.assertEqual(self.ids("--current-session"), {"beta"})
+
     def test_no_session_never_broadens_explicit_filter(self):
         with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
             self.assertEqual(self.init("fallback-task")["main_session_id"], "fallback")

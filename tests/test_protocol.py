@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from fixtures_protocol import MESSAGE, MODEL, SAMPLES, SESSION_ID, UNICODE_MESSAGE, USAGE
+from fixtures_protocol import MESSAGE, MODEL, OPENCODE_USAGE, SAMPLES, SESSION_ID, UNICODE_MESSAGE, USAGE
 from support import DispatchTestBase, SKILL_DIR, _init_git_repo, _mock_process
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -32,6 +32,7 @@ class ProtocolTests(unittest.TestCase):
     def invoke(self, agent, data, *, final=None, role="reviewer", options=None, **overrides):
         def run(cmd, *, stdout_path, stderr_path, progress_label, **kwargs):
             self.command = cmd
+            self.env = kwargs["env"]
             self.assertIs(kwargs["on_heartbeat"], options.get("on_heartbeat"))
             self.assertEqual((stdout_path, stderr_path, progress_label), (self.stdout, self.stderr, "test"))
             if data is not None:
@@ -90,8 +91,8 @@ class ProtocolTests(unittest.TestCase):
                     self.assertEqual(result["is_error"], name not in ("success", "unicode"))
                     if not result["is_error"]:
                         self.assertEqual(result["session_id"], SESSION_ID)
-                        self.assertEqual(result["models_used"], [MODEL])
-                        self.assertEqual(result["usage"], USAGE)
+                        self.assertEqual(result["models_used"], [] if agent == "opencode" else [MODEL])
+                        self.assertEqual(result["usage"], OPENCODE_USAGE if agent == "opencode" else USAGE)
                         self.assertEqual(result["result_text"], UNICODE_MESSAGE if name == "unicode" else MESSAGE)
 
     def test_process_failures_override_success(self):
@@ -161,6 +162,52 @@ class ProtocolTests(unittest.TestCase):
     def test_agy_null_response_uses_result(self):
         data = b'{"event":"result","result":{"response":null,"result":"fallback"}}\n'
         self.assertEqual(self.invoke("agy", data)["result_text"], "fallback")
+
+    def test_opencode_final_step_and_session(self):
+        success = SAMPLES["opencode"]["success"]
+        tool_step = success.replace(b'"stop"', b'"tool-calls"').replace(MESSAGE.encode(), b"Working")
+        last = success.replace(b'msg_1', b'msg_2')
+        result = self.invoke("opencode", tool_step + last)
+        self.assertFalse(result["is_error"])
+        self.assertEqual(result["result_text"], MESSAGE)
+        self.assertEqual(result["usage"]["input"], 34)
+        self.assertEqual(result["usage"]["cache"]["read"], 4)
+        self.assertEqual(result["cost_usd"], 0.02)
+        for invalid in (
+            tool_step, success.replace(b'"stop"', b'"length"'), success.replace(MESSAGE.encode(), b' '),
+            tool_step + last.replace(MESSAGE.encode(), b''), success + last.splitlines()[0],
+            success.replace(b'msg_1', b'msg_bad', 1), success.replace(SESSION_ID.encode(), b'bad'),
+            tool_step + last.replace(SESSION_ID.encode(), b'ses_other'),
+            success + b'{"type":"error","error":{"message":"failed"}}',
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertTrue(self.invoke("opencode", invalid)["is_error"])
+        mismatch = self.invoke("opencode", success, options={"resume_session": "ses_other"})
+        self.assertTrue(mismatch["is_error"])
+
+    def test_opencode_review_permissions_and_model(self):
+        inline = '{"model":"local/group/model#low","agents":{"title":{"model":"local/other"}}}'
+        options = {"resume_session": SESSION_ID, "model": "local/group/model#low", "effort": "high"}
+        with mock.patch.dict(os.environ, OPENCODE_CONFIG_CONTENT=inline):
+            for role in ("worker", "reviewer"):
+                result = self.invoke("opencode", SAMPLES["opencode"]["success"], role=role, options=options)
+                self.assertEqual(self.command[1:5], ["run", "--standalone", "--format", "json"])
+                self.assertNotIn("--auto", self.command)
+                self.assertEqual(self.command[self.command.index("--session") + 1], SESSION_ID)
+                self.assertEqual(self.command[self.command.index("--model") + 1], "local/group/model#high")
+                self.assertEqual(result["models_used"], ["local/group/model#high"])
+                if role == "worker":
+                    self.assertNotIn("--agent", self.command)
+                    self.assertEqual(self.env["OPENCODE_CONFIG_CONTENT"], inline)
+                    continue
+                selected = self.command[self.command.index("--agent") + 1]
+                config = json.loads(self.env["OPENCODE_CONFIG_CONTENT"])
+                self.assertEqual(config["agents"]["title"], {"model": "local/other"})
+                rules = config["agents"][selected]["permissions"]
+                self.assertEqual(rules[0], {"action": "*", "resource": "*", "effect": "deny"})
+                self.assertEqual({r["action"] for r in rules if r["effect"] == "allow"}, {"read", "grep", "glob"})
+        with self.assertRaises(SystemExit):
+            self.invoke("opencode", b"", options={"resume_session": "--auto"})
 
     def test_pi_terminal_response_and_retries(self):
         samples = SAMPLES["pi"]
@@ -335,6 +382,18 @@ class TestParsingAndConsistency(unittest.TestCase):
         self.assertTrue(any("low-severity finding" in w for w in adv_req))
 
 class TestAgentConfiguration(DispatchTestBase):
+    def test_opencode_configured_model(self):
+        with mock.patch.dict(os.environ, OPENCODE_CONFIG_DIR=str(self.tmp_path), OPENCODE_CONFIG="",
+                             OPENCODE_CONFIG_CONTENT=""):
+            (self.tmp_path / "opencode.json").write_text('{"model":"local/group/model#high"}')
+            self.assertEqual(agents.detect_configured_model("opencode"), "local/group/model#high")
+            (self.tmp_path / "opencode.jsonc").write_text(
+                '{/* model */ "model":{"providerID":"local","model":"other","variant":"max",},}'
+            )
+            self.assertEqual(agents.detect_configured_model("opencode"), "local/other#max")
+            os.environ["OPENCODE_CONFIG_CONTENT"] = '{"model":"local/inline"}'
+            self.assertEqual(agents.detect_configured_model("opencode"), "local/inline")
+
     def test_pi_configured_model(self):
         settings = self.tmp_path / "settings.json"
         with mock.patch.dict(os.environ, PI_CODING_AGENT_DIR=str(self.tmp_path)):
@@ -450,7 +509,7 @@ class TestLiveCliSmoke(unittest.TestCase):
             lifecycle.cmd_doctor(argparse.Namespace(cwd=str(SKILL_DIR)))
         doc = json.loads(buf.getvalue())
         self.assertEqual(doc["claude_default_permission_mode"], agents.detect_claude_default_permission_mode(SKILL_DIR))
-        for agent in ("claude", "codex", "agy", "pi"):
+        for agent in agents.AGENT_NAMES:
             self.assertEqual(doc["configured_models"][agent], agents.detect_configured_model(agent))
             self.assertEqual(doc["tools"][agent]["path"], state.resolve_bin(agent))
         stream_flags = ("--output-format", "--json-schema", "--disable-slash-commands", "--effort", "--model", "stream-json")
@@ -464,6 +523,8 @@ class TestLiveCliSmoke(unittest.TestCase):
             ("codex", [*codex_exec, "resume"], schema_flags),
             ("codex", [*codex_exec, "review"], (*exec_flags, "--uncommitted")),
             ("agy", [], (*stream_flags, "--input-format", "--mode", "--sandbox", "--conversation")),
+            ("opencode", ["run"], ("--standalone", "--format", "--agent", "--session", "--model", "--archived", "--title")),
+            ("opencode", ["api"], ("--standalone", "--param")),
             ("pi", ["--no-approve", "--no-extensions", "--no-mcp"],
              ("--print", "--mode", "--model", "--thinking", "--session-dir", "--session", "--tools")),
         ):

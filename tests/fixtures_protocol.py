@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 
 
-SESSION_ID = "fixture-session"
+SESSION_ID = "ses_fixture"
 MODEL = "fixture-model"
 MESSAGE = "Fixture complete"
 UNICODE_MESSAGE = "First line\u2028second line\u2029next paragraph"
 ERROR = "Fixture failed"
 USAGE = {"input_tokens": 17, "output_tokens": 5}
+OPENCODE_USAGE = {"input": 17, "output": 5, "reasoning": 0, "cache": {"read": 2, "write": 0}}
 
 
 def _ndjson(*events: dict) -> bytes:
@@ -50,6 +51,14 @@ SAMPLES = {
         {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": MESSAGE}},
         {"event": "result", "result": {"status": "SUCCESS", "response": MESSAGE, "usage": USAGE}},
         {"event": "result", "result": {"status": "ERROR", "error": ERROR}},
+    ),
+    "opencode": _samples(
+        {"type": "step_start", "sessionID": SESSION_ID, "part": {"messageID": "msg_1"}},
+        {"type": "text", "sessionID": SESSION_ID, "part": {"messageID": "msg_1", "text": MESSAGE}},
+        {"type": "step_finish", "sessionID": SESSION_ID, "part": {
+            "messageID": "msg_1", "reason": "stop", "cost": 0.01, "tokens": OPENCODE_USAGE,
+        }},
+        {"type": "error", "sessionID": SESSION_ID, "error": {"type": "provider.invalid-request", "message": ERROR}},
     ),
     "pi": _samples(
         {"type": "session", "id": SESSION_ID},

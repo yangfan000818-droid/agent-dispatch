@@ -4,7 +4,7 @@
 
 ### 选择执行者
 
-以宿主提供的产品身份和实际可用工具为准。Claude Code 对应 `claude`，Codex 对应 `codex`，Antigravity 对应 `agy`，Pi 对应 `pi`。模型名和本机安装的 CLI 都不能证明宿主身份。目标优先取本轮显式指定的 Agent，返工沿用最近实际 Worker，其他情况取任务对应角色的默认值。
+以宿主提供的产品身份和实际可用工具为准。Claude Code 对应 `claude`，Codex 对应 `codex`，Antigravity 对应 `agy`，Pi 对应 `pi`，OpenCode 对应 `opencode`。模型名和本机安装的 CLI 都不能证明宿主身份。目标优先取本轮显式指定的 Agent，返工沿用最近实际 Worker，其他情况取任务对应角色的默认值。
 
 例如在 Claude Code 中，默认 Worker 和 Reviewer 可分别使用两个独立的 Claude 子会话。在 Codex 中，同样的默认配置会调用外部 Claude CLI。指定 Reviewer 为 `codex` 后，若宿主能限制只读，可由 Codex 子会话复核。
 
@@ -66,10 +66,13 @@ dispatch prune [--older-than-days N] [--dry-run]
 | `codex` | `workspace-write`，不请求审批 | `read-only`，不请求审批 |
 | `agy` | 默认 `auto` | `plan` 并启用 CLI 沙箱 |
 | `pi` | 沿用 Pi 的工具和信任配置 | 仅开放 `read,grep,find,ls`，禁用扩展、MCP 和受信任设置控制的项目资源 |
+| `opencode`（OpenCode v2） | 沿用配置，交互审批请求自动拒绝 | 通过独立的 `agent-dispatch-review` 角色仅开放 `read,glob,grep` |
 
 - `--permission-mode` 只适用于 Claude（`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan`、`bypassPermissions`）及 agy（`accept-edits`、`auto`、`plan`）。Claude 的 `bypassPermissions` 跳过权限检查，只能在可信隔离环境使用。检查 `permission_denials`，不要为跑测试直接放宽权限。
 - 通常省略 `--model`、`--effort`。Claude、agy 和 Pi 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`，Pi 还支持 `off`、`minimal`（映射到 `--thinking`）。Codex 以所选模型支持的值为准。
 - Pi 使用 `--print --mode json`。会话按任务保存在 `pi-worker/` 和 `pi-reviewer/`，返工和复审按对应会话 ID 续接。Pi 即使请求失败也可能返回退出码 `0`，需检查 `status` 和 `warnings`。调度器要求收到正常的 `agent_settled` 和 `stopReason=stop` 的最终助手文本，审核结果还要通过 JSON 校验。
+- OpenCode v2 使用 `run --standalone --format json --archived`。会话保存在 OpenCode 本机数据库中，续接前通过 `session.get` 核对 ID、工作目录和包含任务 ID 与角色的标题。会话丢失或不匹配时新开会话。复核权限通过子进程的 `OPENCODE_CONFIG_CONTENT` 设置。只取最后一步 `reason=stop` 的助手文本，复核 JSON 由调度器校验。
+- OpenCode 可用 `--model provider/model#variant`，或用 `--model provider/model --effort high`。显式 `--effort` 覆盖模型名中的变体，取值由模型提供方决定。只传 `--effort` 时需能识别模型，可用 `doctor` 检查默认配置。OpenCode 事件流省略模型名，`models_used` 依据指定模型或检测到的配置记录。
 - `work` 新开会话，`--extra` / `--extra-file` 只补充本轮提示。`rework` 默认沿用最近 Worker 的 Agent，同 Agent 时默认沿用权限策略。`--fresh` 重开会话，不重置工作区。例：`dispatch rework "$id" --agent claude --fresh --feedback '仅修复解析器，保留测试'`。
 - 续接仅检查相应角色的最近一轮，不向前找旧成功轮次。任务、目录、Agent 须匹配，上一轮须完成且有会话 ID；`review --resume` 还要求只读策略相同、Schema 合法、审计完整且无意外改动。无法续接时检查 `*_resume_fallback` 和 `resumed_from_round`。
 - `work` / `rework` 默认超时 900 秒，`review` 600 秒。`verify` 依次用 `/bin/sh -c` 执行各条 `--cmd`，每条默认 300 秒，外层等待时间要覆盖整轮。只执行审核过的命令。
@@ -116,7 +119,7 @@ Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。�
 
 ## 主会话归组
 
-- 主会话标识依次取 `--session SID`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`。标识以 ASCII 字母或数字开头，限 128 个 ASCII 字母、数字、点、下划线、冒号或连字符。用独立的非敏感标识，同一主会话跨项目复用；Worker 和 Reviewer 的续接 ID 各自独立。
+- 主会话标识依次取 `--session SID`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID`。标识以 ASCII 字母或数字开头，限 128 个 ASCII 字母、数字、点、下划线、冒号或连字符。用独立的非敏感标识，同一主会话跨项目复用；Worker 和 Reviewer 的续接 ID 各自独立。
 - `init` 将标识存为 `main_session_id`，可从立项结果或 `status ID` 获取。没有标识的任务归入全局列表。旧任务由 `attach ID` 显式接手，转入目标会话并恢复编排。只读的 `resume ID`、`status ID` 和 `board` 不会变更归属。
 - 已识别主会话时，`board` 默认只看该会话正在编排的任务。独立终端没有会话标识时默认显示全局，使用 `board --session SID --watch` 每 2 秒查看指定会话，`--details` 显示完整 ID 和路径。`board --all` 与无会话筛选的 `list` 显示全部记录。`--current-session` 缺少标识时直接报错，避免误报其他会话的任务。
 - `finish ID` 只结束本会话对该任务的编排，保留历史和审计记录。会话查询加 `--include-finished` 可查看已结束任务。再次启动新轮次后自动恢复在所属会话中显示。任务锁忙或有未结束的 `running` 轮次时，`attach` 和 `finish` 都会拒绝操作。

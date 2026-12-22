@@ -2,7 +2,7 @@
 name: agent-dispatch
 description: >-
   主会话编排编码、文档、调研、审计或迁移任务，同宿主优先原生 Subagent，
-  跨宿主调用 claude、codex、agy 或 pi，负责验证、独立只读复核与终审。适用于用户要求多 Agent 协作、
+  跨宿主调用 claude、codex、agy、pi 或 opencode，负责验证、独立只读复核与终审。适用于用户要求多 Agent 协作、
   独立 Git 工作树或文件范围审计的任务。被派发的子任务不得使用。
 ---
 
@@ -10,7 +10,7 @@ description: >-
 
 **仅主规划会话使用。** 如果你是被派发的 Worker / Reviewer，或 `AGENT_DISPATCH_DEPTH` 已设置且非零或无效，不得激活本技能或调用脚本。简单问答、小修直接完成。
 
-主会话负责定义目标、权限边界、验收标准和最终决策。Worker 和 Reviewer 默认都用 `claude`（Claude Code），也可分别改用 `codex`、`agy` 或 `pi`。用户指定两者都用 Pi 时，在 `init` 加 `--worker pi --reviewer pi`。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
+主会话负责定义目标、权限边界、验收标准和最终决策。Worker 和 Reviewer 默认都用 `claude`（Claude Code），也可分别改用 `codex`、`agy`、`pi` 或 `opencode`。用户指定两者都用 OpenCode 时，在 `init` 加 `--worker opencode --reviewer opencode`。通常不覆盖模型与推理强度。完整参数见 [进阶参考](references/advanced.md)。
 
 ## 主会话进度
 

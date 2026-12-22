@@ -177,6 +177,7 @@ class RoundRunner:
         self.warnings = self.record["warnings"]
         self.artifacts = self.record["artifacts"]
         self.session = None
+        self.resume_model = None
         self.review = None
         self.instructions = ""
         self.child_pgid: Optional[int] = None
@@ -230,10 +231,6 @@ class RoundRunner:
             self.instructions = state.read_text_arg(args.feedback, args.feedback_file, "feedback")
             if not args.fresh:
                 self._resume(self.worker)
-            source = self.record["resumed_from_round"]
-            origin = f"R{source}" if source else "fresh"
-            print(f"[dispatch] rework source={origin} agent={self.agent}; "
-                  "use --fresh to reset or --agent to switch", file=sys.stderr)
         elif args.extra is not None or args.extra_file is not None:
             self.instructions = state.read_text_arg(args.extra, args.extra_file, "extra")
 
@@ -244,6 +241,8 @@ class RoundRunner:
         else:
             self.session = previous["session_id"]
             self.record["resumed_from_round"] = previous["round"]
+            if self.agent == "opencode" and previous.get("models_used"):
+                self.resume_model = previous["models_used"][0]
 
     def _snapshot(self, stage: str) -> dict:
         snapshot = workspace.observe_workspace(self.cwd)
@@ -458,10 +457,25 @@ class RoundRunner:
             return agents.invoke_claude(**common, permission_mode=self.policy["permission_mode"], json_schema_path=schema)
         if self.agent == "pi":
             return agents.invoke_pi(**common)
+        if self.agent == "opencode":
+            return agents.invoke_opencode(**common, resume_model=self.resume_model)
         return agents.invoke_agy(**common, mode=self.policy["permission_mode"], sandbox=self.policy["sandbox"],
                                  json_schema_path=schema)
 
     def _execute_agent(self) -> None:
+        if self.agent == "opencode" and self.session:
+            role = "reviewer" if self.role == "review" else "worker"
+            reason = agents.opencode_resume_reason(
+                self.session, self.cwd, role, self.task["task_id"], self.git_isolated_root,
+            )
+            if reason:
+                self.warnings.append(f"{self.role}_resume_fallback: {reason}; starting fresh")
+                self.session = self.resume_model = self.record["resumed_from_round"] = None
+        if self.role == "rework":
+            source = self.record["resumed_from_round"]
+            origin = f"R{source}" if source else "fresh"
+            print(f"[dispatch] rework source={origin} agent={self.agent}; "
+                  "use --fresh to reset or --agent to switch", file=sys.stderr)
         prompt = self._prompt()
         self.artifacts.update(prompt=f"{self.prefix}-prompt.md", stdout=f"{self.prefix}.stdout",
                               stderr=f"{self.prefix}.stderr", output=f"{self.prefix}.md")

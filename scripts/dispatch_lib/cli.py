@@ -85,7 +85,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_work.add_argument("task_id")
     sp_work.add_argument("--agent", choices=AGENT_NAMES, help="Override worker agent")
     sp_work.add_argument("--model", help="Optional model override (default: inherit agent CLI config)")
-    effort_help = "Optional reasoning effort (low|medium|high|xhigh|max, also none for agy and off|minimal for pi)"
+    effort_help = ("Optional reasoning effort (low|medium|high|xhigh|max, also none for agy and off|minimal for pi; "
+                   "OpenCode uses the variant in provider/model#variant)")
     sp_work.add_argument("--effort", help=effort_help)
     sp_work.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
     work_extra_grp = sp_work.add_mutually_exclusive_group()

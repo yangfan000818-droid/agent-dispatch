@@ -95,6 +95,7 @@ def _extra_bin_dirs() -> List[str]:
         "/opt/homebrew/bin",
         "/usr/local/bin",
         os.path.expanduser("~/.local/bin"),
+        os.path.expanduser("~/.opencode/bin"),
         os.path.expanduser("~/.volta/bin"),
         os.path.expanduser("~/.npm-global/bin"),
         os.path.expanduser("~/.fnm/current/bin"),
@@ -112,7 +113,7 @@ def utc_now() -> str:
 def detect_main_session(explicit: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     if explicit is not None:
         return explicit, "--session"
-    for name in ("AGENT_DISPATCH_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+    for name in ("AGENT_DISPATCH_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID"):
         value = os.getenv(name)
         if value:
             return value, name

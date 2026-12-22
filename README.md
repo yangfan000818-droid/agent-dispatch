@@ -16,7 +16,7 @@
 | 角色 | 职责 |
 | --- | --- |
 | **主会话**（拍板的） | 定目标、划定允许改哪些文件，最后看证据决定合不合回。 |
-| **Worker**（干活的） | 按要求改代码或文档，支持 `claude` / `codex` / `agy` / `pi`（默认 `claude`）；不能自己打分，也不提交 Git。 |
+| **Worker**（干活的） | 按要求改代码或文档，支持 `claude` / `codex` / `agy` / `pi` / `opencode`（默认 `claude`）；不能自己打分，也不提交 Git。 |
 | **Reviewer**（质检员） | 换一双眼睛只看不改，逐条对照标准，只给「通过 / 打回 / 卡住了」（`PASS` / `REQUEST_CHANGES` / `BLOCKED`）。 |
 
 ---
@@ -157,7 +157,7 @@ flowchart TD
 
 | 字段 | 说明 |
 | --- | --- |
-| `tools` | `claude`、`codex`、`agy`、`pi`、`git` 的路径与 `--version` |
+| `tools` | `claude`、`codex`、`agy`、`pi`、`opencode`、`git` 的路径与 `--version` |
 | `configured_models` | 只读检测各 Agent 配置文件里的默认模型 |
 | `session` | `detected` / `source` / `session_id`（无效时写入 `warnings`） |
 | `claude_default_permission_mode` | 检查 local / project / user 设置；`bypassPermissions` 与 `acceptEdits` 会告警 |
@@ -195,9 +195,9 @@ flowchart TD
 | --- | --- |
 | `task_id` | 后续命令的 ID；自定义须唯一，限 64 个 ASCII 字符 |
 | `kind` | `general`（默认，含迁移）、`code`、`docs`、`research` |
-| `default_worker` / `default_reviewer` | 默认都是 `claude`，支持 `codex`、`agy`、`pi` |
+| `default_worker` / `default_reviewer` | 默认都是 `claude`，支持 `codex`、`agy`、`pi`、`opencode` |
 | `scope` | CLI 传入逗号分隔的 glob 或前缀，落盘为字符串列表；只做事后审计 |
-| `main_session_id` | 依次取 `--session`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID` |
+| `main_session_id` | 依次取 `--session`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID` |
 | `use_worktree` / `worktree.apply_state` | 默认 `false` 原地；`true` 时初始 `pending` → `applying` → `applied` 或 `uncertain` |
 | `--git-isolated` | 与 `--worktree` 互斥，要求显式 `--cwd` 且非 Git 仓库/子目录；启用 `GIT_ALLOW_PROTOCOL=file` 并禁用全局与系统配置 |
 
@@ -217,7 +217,7 @@ flowchart TD
 - **新手只要记住**：
   - 干活的人 **不能自己给自己打分**，也不能偷偷提交 Git。
   - 写完代码想再喊另一个 AI 专门补测试？直接在跑测试前再派一轮 `work` 就行。
-  - 想指定用哪家 AI，直接写小写名：`claude`、`codex`、`agy` 或 `pi`。
+  - 想让 OpenCode 干活，用 `dispatch work ID --agent opencode`。想让它也负责独立复核，立项时加 `--worker opencode --reviewer opencode`。
   - 超时或失败时，先看 `diagnosis`（如限流、有进展超时、无进展超时）和实际差异，避免重复写入。
 - **命令入口**：
   - 全托管（CLI）：`dispatch work ID [--agent AGENT] [--model M] [--effort E] [--permission-mode P] [--extra "…"] [--timeout 900]`
@@ -240,7 +240,7 @@ flowchart TD
 
 **实现规则**
 
-- `--agent` 仅接受小写：`claude`、`codex`、`agy`、`pi`；默认超时 900 秒。
+- `--agent` 接受小写名 `claude`、`codex`、`agy`、`pi`、`opencode`，默认超时 900 秒。
 - `--extra` / `--extra-file` 只追加本轮提示，不改变权限或缩小文件范围。
 - 上游限流（`upstream_429`）或服务异常（`upstream_5xx`）时退避、降并发或切换 Agent；`timeout_progress` 可缩小范围或加超时；`timeout_no_progress` 先查进程与日志。
 - 原生子会话必须禁止递归调用本技能、再派发或执行 Git 写操作。
@@ -632,6 +632,7 @@ flowchart TD
 | `codex` | `workspace-write`，不请求审批 | `read-only`，不请求审批 |
 | `agy` | 默认 `auto` | `plan` 并启用 CLI 沙箱 |
 | `pi` | 沿用 Pi 的工具和信任配置 | 仅开放 `read,grep,find,ls`，禁用扩展、MCP 和受信任设置控制的项目资源 |
+| `opencode`（OpenCode v2） | 沿用配置，交互审批请求自动拒绝 | 通过独立的 `agent-dispatch-review` 角色仅开放 `read,glob,grep` |
 
 > [!NOTE]
 > 完整参数（模型、推理强度、权限模式、范围 glob、主会话归组、环境变量与日志脱敏）见 [references/advanced.md](references/advanced.md)。进度默认写入 stderr，设 `AGENT_DISPATCH_PROGRESS=0` 关闭；心跳默认 `AGENT_DISPATCH_HEARTBEAT_SEC=30`。

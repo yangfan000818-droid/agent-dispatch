@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from . import state, parsing, process
@@ -11,9 +12,12 @@ from . import state, parsing, process
 
 MAX_FINAL_MESSAGE_BYTES = 2 * 1024 * 1024
 EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
-AGENT_NAMES = ("claude", "codex", "agy", "pi")
+AGENT_NAMES = ("claude", "codex", "agy", "pi", "opencode")
 PI_REVIEW_TOOLS = "read,grep,find,ls"
 PI_SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+OPENCODE_REVIEW_TOOLS = ("read", "glob", "grep")
+OPENCODE_REVIEW_AGENT = "agent-dispatch-review"
+OPENCODE_SESSION_ID = re.compile(r"ses_[a-zA-Z0-9_-]+")
 AGY_MODES = ("accept-edits", "auto", "plan")
 CLAUDE_PERMISSION_MODES = (
     "acceptEdits",
@@ -72,12 +76,16 @@ def policy_settings(agent: str, cwd: Path, *, review: bool, mode: Optional[str])
     policy = {"readonly": review, "permission_mode": mode, "sandbox": sandbox}
     if agent == "pi" and review:
         policy["tools"] = PI_REVIEW_TOOLS
+    if agent == "opencode" and review:
+        policy["tools"] = ",".join(OPENCODE_REVIEW_TOOLS)
     return policy
 
 
 def detect_configured_model(agent: str) -> Optional[str]:
     """Read-only lookup of the configured default model from agent settings."""
     try:
+        if agent == "opencode":
+            return _opencode_configured_model()
         if agent == "pi":
             agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
             directory = Path(agent_dir).expanduser() if agent_dir else Path.home() / ".pi" / "agent"
@@ -182,7 +190,7 @@ def detect_claude_default_permission_mode(cwd: Optional[Path] = None) -> Optiona
 def validate_permission_mode(agent: str, permission_mode: Optional[str]) -> None:
     if permission_mode is None:
         return
-    if agent in ("codex", "pi"):
+    if agent in ("codex", "pi", "opencode"):
         raise SystemExit(f"--permission-mode is not supported with --agent {agent}.")
     if agent == "agy" and permission_mode not in AGY_MODES:
         raise SystemExit(
@@ -200,6 +208,38 @@ def _text(value: Any) -> str:
 
 def _object(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _opencode_config(raw: str) -> dict:
+    # OpenCode accepts JSONC. Keep comment markers and commas inside strings intact.
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    clean = re.sub(rf'({quoted})|//[^\n]*|/\*.*?\*/', r'\1', raw, flags=re.S)
+    clean = re.sub(rf'({quoted})|,(?=\s*[}}\]])', r'\1', clean)
+    config = json.loads(clean)
+    if not isinstance(config, dict):
+        raise ValueError("Expected an OpenCode config object")
+    return config
+
+
+def _opencode_configured_model() -> Optional[str]:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    directory = Path(os.environ.get("OPENCODE_CONFIG_DIR") or base / "opencode").expanduser()
+    paths = [directory / "opencode.jsonc", directory / "opencode.json"]
+    if os.getenv("OPENCODE_CONFIG"):
+        paths.insert(0, Path(os.environ["OPENCODE_CONFIG"]).expanduser())
+    inline = os.environ.get("OPENCODE_CONFIG_CONTENT")
+    model = _opencode_config(inline).get("model") if inline else None
+    for path in paths:
+        if model:
+            break
+        if path.is_file():
+            model = _opencode_config(path.read_text(encoding="utf-8")).get("model")
+    if isinstance(model, dict):
+        provider, name = _text(model.get("providerID")), _text(model.get("model"))
+        variant = _text(model.get("variant"))
+        if provider and name:
+            return f"{provider}/{name}" + (f"#{variant}" if variant else "")
+    return _text(model).strip() or None
 
 
 def _has_payload(text: str, structured: Any) -> bool:
@@ -400,6 +440,85 @@ def parse_pi_jsonl(stdout_path: Path, resume_session: Optional[str] = None) -> D
         "session_id": session_id,
         "models_used": [model] if model else [],
         "usage": final.get("usage"),
+        "result_text": text,
+        "parsed_is_error": bool(errors),
+        "errors": errors,
+    }
+
+
+def _add_opencode_tokens(usage: dict, tokens: dict) -> None:
+    for key, count in tokens.items():
+        if key == "cache" and isinstance(count, dict):
+            cache = usage.setdefault("cache", {})
+            for name, value in count.items():
+                if type(value) is int:
+                    cache[name] = cache.get(name, 0) + value
+        elif key != "cache" and type(count) is int:
+            usage[key] = usage.get(key, 0) + count
+
+
+def parse_opencode_jsonl(stdout_path: Path, resume_session: Optional[str] = None) -> Dict[str, Any]:
+    session_id = message_id = reason = None
+    chunks: List[str] = []
+    errors: List[str] = []
+    denials: List[dict] = []
+    costs: List[float] = []
+    usage: Dict[str, Any] = {}
+    for event in _events(stdout_path, "type", errors):
+        kind = event["type"]
+        if kind not in ("step_start", "step_finish", "text", "tool_use", "retry", "error"):
+            continue
+        part = _object(event.get("part"))
+        current = _text(event.get("sessionID"))
+        if kind == "error":
+            detail = _text(_object(event.get("error")).get("message"))
+            errors.append(f"OpenCode reported an error: {detail}".rstrip())
+            if not current:
+                continue
+        expected = session_id or resume_session
+        if (not OPENCODE_SESSION_ID.fullmatch(current) or (expected and current != expected)
+                or part.get("sessionID", current) != current):
+            errors.append("OpenCode protocol error: missing or mismatched session ID")
+            break
+        session_id = current
+        if kind == "error":
+            continue
+        if kind in ("step_start", "retry"):
+            # A retried step may reuse its message ID without another step_start.
+            message_id = _text(part.get("messageID")) or _text(event.get("messageID"))
+            chunks.clear()
+            reason = None
+            continue
+        if not message_id or part.get("messageID") != message_id or reason is not None:
+            errors.append("OpenCode protocol error: missing or mismatched step")
+            break
+        if kind == "text":
+            if not isinstance(part.get("text"), str):
+                errors.append("OpenCode protocol error: invalid text part")
+                break
+            chunks.append(part["text"])
+        elif kind == "tool_use":
+            detail = _text(_object(part.get("state")).get("error"))
+            denied = re.search(r"permission|denied|blocked by configuration|no tool named", detail, re.I)
+            if denied and len(denials) < 100:
+                denials.append({"tool": _text(part.get("tool"))[:128], "message": state.redact_secrets(detail)[:512]})
+        elif kind == "step_finish":
+            reason = _text(part.get("reason"))
+            cost = part.get("cost")
+            if type(cost) in (int, float):
+                costs.append(cost)
+            _add_opencode_tokens(usage, _object(part.get("tokens")))
+
+    text = "".join(chunks)
+    if not errors and reason != "stop":
+        errors.append(f"OpenCode incomplete response ({reason or 'missing step_finish'})")
+    elif not errors and not text.strip():
+        errors.append("OpenCode protocol error: missing final assistant text")
+    return {
+        "session_id": session_id,
+        "usage": usage or None,
+        "cost_usd": sum(costs) if costs else None,
+        "permission_denials": denials,
         "result_text": text,
         "parsed_is_error": bool(errors),
         "errors": errors,
@@ -643,3 +762,94 @@ def invoke_pi(
         on_heartbeat=on_heartbeat, on_start=on_start,
     )
     return _agent_result("pi", run, parse_pi_jsonl(run.stdout_path, resume_session), model)
+
+
+def _opencode_session(bin_path: str, session_id: str, cwd: Path, env: dict) -> dict:
+    result = subprocess.run(
+        [bin_path, "api", "--standalone", "session.get", "--param", f"sessionID={session_id}"],
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
+    )
+    return _object(_object(json.loads(result.stdout)).get("data"))
+
+
+def opencode_resume_reason(session_id: str, cwd: Path, role: str, task_id: str,
+                           git_isolated_root: Optional[Path]) -> Optional[str]:
+    # OpenCode run --session creates a session with the requested ID if it has gone missing.
+    if not isinstance(session_id, str) or not OPENCODE_SESSION_ID.fullmatch(session_id):
+        return "invalid OpenCode session ID"
+    bin_path = state.resolve_bin("opencode")
+    if not bin_path:
+        return "OpenCode CLI unavailable"
+    env = state.make_child_env(role, task_id, git_isolated_root=git_isolated_root)
+    try:
+        info = _opencode_session(bin_path, session_id, cwd, env)
+        directory = _text(_object(info.get("location")).get("directory"))
+        if (info.get("id") != session_id or info.get("title") != f"agent-dispatch {task_id} {role}"
+                or not directory or Path(directory).resolve() != cwd.resolve()):
+            return "OpenCode session does not match this task, role or directory"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "cannot verify OpenCode session"
+    return None
+
+
+def _opencode_review_config(raw: str) -> str:
+    try:
+        config = _opencode_config(raw or "{}")
+    except ValueError:
+        raise SystemExit("Invalid OPENCODE_CONFIG_CONTENT for OpenCode review.") from None
+    permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
+    permissions.extend({"action": tool, "resource": "*", "effect": "allow"} for tool in OPENCODE_REVIEW_TOOLS)
+    # Retain the built-in prompts for environment files. Non-interactive runs reject prompts.
+    permissions.extend({"action": "read", "resource": pattern, "effect": "ask"} for pattern in ("*.env", "*.env.*"))
+    config.setdefault("agents", {})[OPENCODE_REVIEW_AGENT] = {"mode": "primary", "permissions": permissions}
+    return json.dumps(config, ensure_ascii=False)
+
+
+def invoke_opencode(
+    prompt: str,
+    cwd: Path,
+    role: str,
+    task_id: str,
+    resume_session: Optional[str] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    timeout: int = 900,
+    *,
+    resume_model: Optional[str] = None,
+    stdout_path: Path,
+    stderr_path: Path,
+    progress_label: str,
+    on_heartbeat: Optional[Callable[[], None]] = None,
+    on_start: Optional[Callable[[int], None]] = None,
+    git_isolated_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    bin_path = state.resolve_bin("opencode")
+    if not bin_path:
+        raise SystemExit("`opencode` CLI not found in PATH.")
+    env = state.make_child_env(role, task_id, git_isolated_root=git_isolated_root)
+    # A shared background server would use its own environment and permissions.
+    cmd = [bin_path, "run", "--standalone", "--format", "json", "--archived",
+           "--title", f"agent-dispatch {task_id} {role}"]
+    if role == "reviewer":
+        env["OPENCODE_CONFIG_CONTENT"] = _opencode_review_config(env.get("OPENCODE_CONFIG_CONTENT", ""))
+        cmd += ["--agent", OPENCODE_REVIEW_AGENT]
+    if resume_session:
+        if not OPENCODE_SESSION_ID.fullmatch(resume_session):
+            raise SystemExit("Invalid OpenCode session ID.")
+        cmd += ["--session", resume_session]
+    effort = validate_effort(effort, "opencode")
+    if effort:
+        model = model or resume_model or detect_configured_model("opencode")
+        if not model:
+            raise SystemExit("OpenCode --effort requires --model provider/model or a configured default model.")
+        model = f"{model.partition('#')[0]}#{effort}"
+    if model:
+        cmd += ["--model", model]
+
+    run = process.run_subprocess_managed(
+        cmd, input_text=prompt, cwd=cwd, env=env, timeout=timeout,
+        stdout_path=stdout_path, stderr_path=stderr_path, progress_label=progress_label,
+        on_heartbeat=on_heartbeat, on_start=on_start,
+    )
+    parsed = parse_opencode_jsonl(run.stdout_path, resume_session)
+    return _agent_result("opencode", run, parsed, model or resume_model)

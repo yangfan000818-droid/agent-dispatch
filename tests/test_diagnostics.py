@@ -60,6 +60,8 @@ class TestDiagnostics(DispatchTestBase):
             ("codex", {"type": "turn.failed", "error": {"message": "HTTP 503 Service Unavailable"}},
              "upstream_5xx"),
             ("agy", {"event": "error", "message": "HTTP 429 rate limited"}, "upstream_429"),
+            ("opencode", {"type": "retry", "error": {"status": 429}}, "upstream_429"),
+            ("opencode", {"type": "error", "error": {"status": 502}}, "upstream_5xx"),
             ("agy", {"event": "result", "result": {"status": "ERROR", "error": "overloaded_error 529"}},
              "upstream_5xx"),
             ("pi", {"type": "error", "message": "429 Too Many Requests"}, "upstream_429"),
@@ -123,6 +125,7 @@ class TestDiagnostics(DispatchTestBase):
             "codex": {"type": "thread.started", "thread_id": "s"},
             "agy": {"event": "init", "conversation_id": "s"},
             "pi": {"type": "session", "id": "s"},
+            "opencode": {"type": "step_start", "sessionID": "ses_1"},
         }
         noise = [
             {"type": "system", "subtype": "heartbeat"},

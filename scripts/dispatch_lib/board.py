@@ -181,7 +181,7 @@ def _age(seconds: int) -> str:
 
 
 _ROLES = {"work": "执行", "rework": "返工", "verify": "验证", "review": "复核"}
-_AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "AGY", "pi": "Pi"}
+_AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "AGY", "pi": "Pi", "opencode": "OpenCode"}
 _RESULTS = {"PASS": "通过", "FAIL": "失败", "ERROR": "出错", "BLOCKED": "受阻", "REQUEST_CHANGES": "需修改"}
 _GROUPS = ("active", "attention", "idle", "passed")
 _COLORS = {"active": "1;36", "attention": "1;33", "idle": "0", "passed": "32"}
