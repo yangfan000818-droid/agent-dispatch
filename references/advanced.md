@@ -18,11 +18,68 @@
 
 - **只读分析。** 子会话基于同一版本独立回答，禁止改文件或再派发。指定一份报告时由一个写入者汇总。分析结果不能代替实施后的独立复核。
 - **CLI 限制。** `--kind research` 只调整提示，`work` 仍可写入。只对有明确验收标准的内容用 `review`，它要求验收 JSON。没有合适的只读执行者时，主会话自行分析。同一 Git 工作区的原地 CLI 轮次共用排他锁，包括 `review` 和 `verify --readonly`，需串行执行。
-- **并行写入。** 主会话为每项工作分别执行 `init --worktree`，使用同一主会话标识、核对过的基准提交、不同的任务 ID 和互不重叠的 `--scope`。把共享约定与各自验收标准写入任务说明。通过宿主并发启动各 ID 的 `work` 并分别跟踪结果。同一 ID 的工作、验证、复核和返工始终串行。
+- **Git 并行写入。** 主会话为每项工作分别执行 `init --worktree`，使用同一主会话标识、核对过的基准提交、不同的任务 ID 和互不重叠的 `--scope`。把共享约定与各自验收标准写入任务说明。通过宿主并发启动各 ID 的 `work` 并分别跟踪结果。同一 ID 的工作、验证、复核和返工始终串行。
 - **依赖与隔离。** 新工作树看不到源仓未提交的改动，也看不到其他工作树的产物。只依赖接口约定时可传递约定并行开发。必须读取前序改动时，等它集成后在包含改动的工作区继续。必须原地写的任务与其他写入错开，保留能并行的只读分析。还要避免争用数据库、端口或生成目录。不得为并行擅自提交或切分支。
 - **回灌与验证。** 逐项检查实际差异、范围、验证与复核证据。向同一源仓回灌时串行处理，每次按源仓最新状态先执行 `apply --dry-run` 再决定是否 `apply`。遇到路径重叠先核对归属和改动，保留现场。集成后运行跨模块检查，集成改动影响原复核结论时重新复核。
 
 例如，用户只说「给订单页增加批量导出」。先约定请求参数和响应格式，再让两个 Worker 分别完成服务端导出与测试、页面交互与测试。共享类型由一方维护。依赖两端实际实现的端到端测试等集成后再跑。
+
+## 分组与补位
+
+主会话维护一份清单，逐项记录交付物、负责人、写入范围、依赖和验收结果。能独立验收的两个小功能分别带上自己的测试。只有一个修复目标时，即使涉及多个文件也可以一起做。
+
+例如要写 30 篇手册，先按主题、共用资料和篇幅估算工作量。两篇复杂的迁移指南各自一组，其余 28 篇可按主题分成四组，每组 7 篇。逐项核对 30 篇都有唯一归属。数量仅供示例，资料差异大时继续细分，短小且共用上下文的任务可以合并。
+
+1. 分别核实原生会话名额、CLI 并发限制和共享资源。假设能同时运行三组，先启动两篇迁移指南和一组已就绪的手册。优先做后续工作依赖的部分。
+2. 每释放一个名额，立即从已就绪的工作中补上一组。遇到阻塞，继续推进无依赖的组。验证和复核也要计入相应资源的占用。
+3. 若某主题明显更耗时，调整尚未派发的分组。限流时减少并发。重试前核实在途任务及已有成果，避免重复写入。最后统一检查术语、遗漏、重复与链接。
+
+## 非 Git 文档并行交付
+
+适用于在同一个已有的非 Git 目录里**批量新增文件**。先约定文件名、受众、术语和验收条件。每组使用各自的私有空目录，和目标目录、状态目录相互独立，均在 Git 仓库外。需要本机有 Git 来检查目录边界，无需建仓。把获准使用的事实和材料摘要直接写入各组的 `--spec` 或 `--spec-file`，执行者只在组内工作。`--git-isolated` 限制继承环境的 Git 行为，不提供文件系统沙箱。
+
+以下示例沿用主流程的 `dispatch` 函数和同一主会话标识。将 `out` 换成用户指定的已有目录，先用 `doctor` 核对环境与权限。
+
+```sh
+out=/path/to/manuals
+dispatch doctor --cwd "$out"
+first=$(mktemp -d "${TMPDIR:-/tmp}/docs-a-XXXXXXXX")
+second=$(mktemp -d "${TMPDIR:-/tmp}/docs-b-XXXXXXXX")
+a=${first##*/}
+b=${second##*/}
+common='面向客服，每篇含操作步骤和完成标志。只根据给定事实撰写，不读目录外文件。'
+dispatch init --cwd "$first" --task-id "$a" --kind docs --git-isolated \
+  --title '订单查询' --scope 'search.md,filter.md' \
+  --spec "$common 在订单页输入订单号点查询显示匹配记录。选择状态点筛选显示该状态的订单。每项各写一篇。"
+dispatch init --cwd "$second" --task-id "$b" --kind docs --git-isolated \
+  --title '导出订单' --scope 'export.md' \
+  --spec "$common 在订单页点导出，选择 CSV 后点下载，浏览器保存 orders.csv。"
+```
+
+两次立项都成功后，在宿主中并发启动 `dispatch work "$a"` 和 `dispatch work "$b"`。每组完成就独立核对结果，依次运行下列检查。任一步失败先处理该组，其他组继续。
+
+```sh
+dispatch verify "$a" --readonly --cmd 'test -s search.md && test -s filter.md'
+dispatch review "$a"
+dispatch report "$a" --refresh
+
+dispatch verify "$b" --readonly --cmd 'test -s export.md'
+dispatch review "$b"
+dispatch report "$b" --refresh
+```
+
+主会话核对正文和跨组一致性，再预演整批交付。检查目标、文件名、来源任务和每份文件的 SHA-256 后，用预演返回的 `manifest_sha256` 交付同一批文件。
+
+```sh
+dispatch collect "$a" "$b" --dest "$out" --dry-run
+digest='替换为核对过的 manifest_sha256'
+dispatch collect "$a" "$b" --dest "$out" --expect "$digest"
+```
+
+- 每组的 `--scope` 必须逐个列出普通文件名。目录中不得有额外内容、子目录、隐藏文件、敏感文件名、通配符、软链接或多重硬链接。组间重名、目标已有同名条目、预演后目标目录身份或清单变化时拒绝写入。
+- 预演不写目标目录。两次检查均要求完整审计和当前有效的 `PASS` 复核。凡运行过验证，最后一轮实施后须重新验证通过，零项测试或输出不全需重验。先补验未决的 `UNVERIFIED` 项，已有终审记录须仍有效且为 `accepted`。
+- 交付使用同一文件系统上的硬链接逐份原子新增，整批可能部分完成。若中途失败，核对 `delivered` 和目标现场，保留冲突文件与草稿，单独处理剩余项。核对交付后逐组 `finish`，再清理本次创建且不再需要的草稿目录。
+- 修改既有文件、需要子目录或环境无法隔离时，可让只读子会话分别返回完整草稿，再由一个写入者核对现有内容、统一落盘并验证。
 
 ## 原生与混合派发
 
@@ -32,7 +89,7 @@
 
 未指定执行者且无需 CLI 留证的纯只读并行分析，优先使用当前宿主的原生子会话。实现任务默认由 Claude Code 执行、OpenCode 复核。在 Claude Code 中可用原生 Worker，再用 OpenCode CLI 复核。在 Codex 中，默认配置会分别调用 Claude Code 和 OpenCode CLI。指定 Reviewer 为 `codex` 后，若宿主能限制只读，可由 Codex 子会话复核。
 
-主会话确认宿主允许派发、能访问指定目录，并能满足指定模型、推理强度和权限策略。需要逐轮文件范围审计、只读快照记录、脚本持久化全部轮次、`--worktree` 或 `apply` 时，从立项起全程使用 CLI。并行写入每个任务各用独立工作树。
+主会话确认宿主允许派发、能访问指定目录，并能满足指定模型、推理强度和权限策略。需要逐轮文件范围审计、只读快照记录、脚本持久化全部轮次、并行写入、`apply` 或 `collect` 时，从立项起全程使用 CLI。Git 并行写入各用独立工作树，非 Git 新文档各组使用私有草稿目录。
 
 ### 原生派发与复核
 
@@ -75,6 +132,7 @@ dispatch report ID [--refresh]
 dispatch diff ID [--stat]
 dispatch apply ID [--dry-run] [--allow-out-of-scope]
                   [--allow-incomplete-audit] [--allow-readonly-edits]
+dispatch collect ID [ID ...] --dest DIR (--dry-run | --expect SHA256) [--session SID]
 dispatch cleanup ID [--dry-run | [--force] [--purge]]
 dispatch reconcile ID [--terminate-child] [--confirm-stopped]
 dispatch prune [--older-than-days N] [--dry-run]

@@ -251,19 +251,19 @@ def _git_isolation_dir_stat(root: Path) -> os.stat_result:
     return info
 
 
-def _assert_git_isolated_non_repo(root: Path) -> None:
+def require_non_git_directory(root: Path, label: str = "git-isolated root") -> None:
     probe = _git_isolation_probe(root)
     if probe.returncode == 0:
         if probe.stdout.strip() == "true":
-            raise SystemExit(f"git-isolated root must not be a bare Git repository: {root}")
+            raise SystemExit(f"{label} must not be a bare Git repository: {root}")
         raise SystemExit(
-            f"git-isolated root must be a non-Git directory outside any Git repository: {root}"
+            f"{label} must be a non-Git directory outside any Git repository: {root}"
         )
     error = (probe.stderr or "").strip()
     if (probe.returncode != 128 or not error.startswith("fatal: not a git repository (")
             or os.path.lexists(root / ".git")):
         raise SystemExit(
-            f"Cannot validate git-isolated root {root}: {error or probe.returncode}"
+            f"Cannot validate {label} {root}: {error or probe.returncode}"
         )
 
 
@@ -271,8 +271,12 @@ def validate_git_isolated_root(root: Path) -> Dict[str, Any]:
     raw = Path(root)
     info = _git_isolation_dir_stat(raw)
     canonical = raw.resolve()
-    _assert_git_isolated_non_repo(canonical)
-    return {"root": str(canonical), "dev": info.st_dev, "ino": info.st_ino}
+    require_non_git_directory(canonical)
+    identity = {"root": str(canonical), "dev": info.st_dev, "ino": info.st_ino}
+    # An empty workspace snapshot alone does not exclude ignored files or directories.
+    if not any(canonical.iterdir()):
+        identity["initially_empty"] = True
+    return identity
 
 
 def git_isolation_root(state: Dict[str, Any]) -> Optional[Path]:
@@ -294,7 +298,7 @@ def validate_git_isolation(state: Dict[str, Any]) -> Optional[Path]:
         raise SystemExit(
             f"Task cwd must equal the recorded git-isolated root: {state.get('cwd')!r} != {str(root)!r}"
         )
-    _assert_git_isolated_non_repo(root)
+    require_non_git_directory(root)
     return root
 
 

@@ -6,6 +6,7 @@ from . import state
 from .acceptance import DECISIONS, cmd_finalize
 from .agents import AGENT_NAMES
 from .board import cmd_board
+from .collection import cmd_collect
 from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
 from .lifecycle import (
     cmd_doctor,
@@ -180,6 +181,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow historical readonly unexpected_edits after inspecting final diff",
     )
     sp_apply.set_defaults(func=cmd_apply)
+
+    sp_collect = sub.add_parser("collect", help="Deliver new files from reviewed, isolated non-Git docs tasks")
+    sp_collect.add_argument("task_ids", nargs="+", metavar="ID")
+    sp_collect.add_argument("--dest", required=True, help="Existing non-Git destination directory")
+    sp_collect.add_argument("--session", help="Override the main session ID")
+    collect_mode = sp_collect.add_mutually_exclusive_group(required=True)
+    collect_mode.add_argument("--dry-run", action="store_true", help="Preview the batch and its manifest SHA-256")
+    collect_mode.add_argument("--expect", metavar="SHA256", help="Deliver only the exact previewed manifest")
+    sp_collect.set_defaults(func=cmd_collect)
 
     sp_clean = sub.add_parser("cleanup", help="Remove a task's detached worktree")
     sp_clean.add_argument("task_id")
