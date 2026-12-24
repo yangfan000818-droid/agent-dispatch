@@ -93,7 +93,7 @@ dispatch collect "$a" "$b" --dest "$out" --expect "$digest"
 
 未指定执行者且无需 CLI 留证的纯只读并行分析，优先使用当前宿主的原生子会话。实现任务默认由 Claude Code 执行、OpenCode 复核。在 Claude Code 中可用原生 Worker，再用 OpenCode CLI 复核。在 Codex 中，默认配置会分别调用 Claude Code 和 OpenCode CLI。指定 Reviewer 为 `codex` 后，若宿主能限制只读，可由 Codex 子会话复核。
 
-主会话确认宿主允许派发、能访问指定目录，并能满足指定模型、推理强度和权限策略。需要逐轮文件范围审计、只读快照记录、脚本持久化全部轮次、并行写入、`apply` 或 `collect` 时，从立项起全程使用 CLI。Git 并行写入各用独立工作树，非 Git 新文档各组使用私有草稿目录。
+主会话确认宿主允许派发、能访问指定目录，并能满足权限策略。需要逐轮文件范围审计、只读快照记录、脚本持久化全部轮次、并行写入、`apply` 或 `collect` 时，从立项起全程使用 CLI。Git 并行写入各用独立工作树，非 Git 新文档各组使用私有草稿目录。
 
 ### 原生派发与复核
 
@@ -155,7 +155,7 @@ dispatch prune [--older-than-days N] [--dry-run]
 | `opencode`（OpenCode v2） | 沿用配置，交互审批请求自动拒绝 | 通过独立的 `agent-dispatch-review` 角色仅开放 `read,glob,grep` |
 
 - `--permission-mode` 只适用于 Claude（`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan`、`bypassPermissions`）及 agy（`accept-edits`、`auto`、`plan`）。Claude 的 `bypassPermissions` 跳过权限检查，只能在可信隔离环境使用。检查 `permission_denials`，不要为跑测试直接放宽权限。
-- 主会话派发时不传 `--model`，沿用工具的默认模型；默认也省略 `--effort`。OpenCode 的 `--effort` 会间接传入 `--model`，派发时也不传。CLI 仍保留手动覆盖选项：Claude、agy 和 Pi 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`，Pi 还支持 `off`、`minimal`（映射到 `--thinking`）。Codex 以所选模型支持的值为准。
+- 主会话派发时不传 `--model` 或 `--effort`，模型和推理强度均由工具按自身配置和默认行为决定。以下取值仅供手动调用 CLI 时参考：Claude、agy 和 Pi 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`，Pi 还支持 `off`、`minimal`（映射到 `--thinking`）。Codex 以所选模型支持的值为准。
 - Pi 使用 `--print --mode json`。会话按任务保存在 `pi-worker/` 和 `pi-reviewer/`，返工和复审按对应会话 ID 续接。Pi 即使请求失败也可能返回退出码 `0`，需检查 `status` 和 `warnings`。调度器要求收到正常的 `agent_settled` 和 `stopReason=stop` 的最终助手文本，审核结果还要通过 JSON 校验。
 - OpenCode v2 使用 `run --standalone --format json --archived`。会话保存在 OpenCode 本机数据库中，续接前通过 `session.get` 核对 ID、工作目录和包含任务 ID 与角色的标题。会话丢失或不匹配时新开会话。复核权限通过子进程的 `OPENCODE_CONFIG_CONTENT` 设置。只取最后一步 `reason=stop` 的助手文本，复核 JSON 由调度器校验。
 - OpenCode 可用 `--model provider/model#variant`，或用 `--model provider/model --effort high`。显式 `--effort` 覆盖模型名中的变体，取值由模型提供方决定。只传 `--effort` 时需能识别模型，可用 `doctor` 检查默认配置。OpenCode 事件流省略模型名，`models_used` 依据指定模型或检测到的配置记录。
