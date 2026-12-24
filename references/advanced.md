@@ -155,7 +155,7 @@ dispatch prune [--older-than-days N] [--dry-run]
 | `opencode`（OpenCode v2） | 沿用配置，交互审批请求自动拒绝 | 通过独立的 `agent-dispatch-review` 角色仅开放 `read,glob,grep` |
 
 - `--permission-mode` 只适用于 Claude（`acceptEdits`、`auto`、`manual`、`dontAsk`、`plan`、`bypassPermissions`）及 agy（`accept-edits`、`auto`、`plan`）。Claude 的 `bypassPermissions` 跳过权限检查，只能在可信隔离环境使用。检查 `permission_denials`，不要为跑测试直接放宽权限。
-- 通常省略 `--model`、`--effort`。Claude、agy 和 Pi 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`，Pi 还支持 `off`、`minimal`（映射到 `--thinking`）。Codex 以所选模型支持的值为准。
+- 主会话派发时不传 `--model`，沿用工具的默认模型；默认也省略 `--effort`。OpenCode 的 `--effort` 会间接传入 `--model`，派发时也不传。CLI 仍保留手动覆盖选项：Claude、agy 和 Pi 支持 `low`、`medium`、`high`、`xhigh`、`max`，agy 还支持 `none`，Pi 还支持 `off`、`minimal`（映射到 `--thinking`）。Codex 以所选模型支持的值为准。
 - Pi 使用 `--print --mode json`。会话按任务保存在 `pi-worker/` 和 `pi-reviewer/`，返工和复审按对应会话 ID 续接。Pi 即使请求失败也可能返回退出码 `0`，需检查 `status` 和 `warnings`。调度器要求收到正常的 `agent_settled` 和 `stopReason=stop` 的最终助手文本，审核结果还要通过 JSON 校验。
 - OpenCode v2 使用 `run --standalone --format json --archived`。会话保存在 OpenCode 本机数据库中，续接前通过 `session.get` 核对 ID、工作目录和包含任务 ID 与角色的标题。会话丢失或不匹配时新开会话。复核权限通过子进程的 `OPENCODE_CONFIG_CONTENT` 设置。只取最后一步 `reason=stop` 的助手文本，复核 JSON 由调度器校验。
 - OpenCode 可用 `--model provider/model#variant`，或用 `--model provider/model --effort high`。显式 `--effort` 覆盖模型名中的变体，取值由模型提供方决定。只传 `--effort` 时需能识别模型，可用 `doctor` 检查默认配置。OpenCode 事件流省略模型名，`models_used` 依据指定模型或检测到的配置记录。
