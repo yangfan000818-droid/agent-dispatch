@@ -4,19 +4,20 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
+from pathlib import Path
 from unittest import mock
 
-from support import DispatchTestBase
-from dispatch_lib import board, cli, progress, state, workspace
+from support import DispatchTestBase, _init_git_repo
+from dispatch_lib import board, cli, progress, rounds, state, workspace
 
 
 class TestMainSession(DispatchTestBase):
     def setUp(self):
+        super().setUp()
         env = mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="", CODEX_THREAD_ID="thread-a",
                               CODEX_SESSION_ID="fallback")
         env.start()
         self.addCleanup(env.stop)
-        super().setUp()
         self.repo = self.tmp_path / "repo"
         self.repo.mkdir()
         self.parser = cli.build_parser()
@@ -28,11 +29,20 @@ class TestMainSession(DispatchTestBase):
         return output.getvalue()
 
     def init(self, name, *flags):
-        return json.loads(self.command("init", "--cwd", str(self.repo), "--task-id", name,
+        return self.init_in(self.repo, name, *flags)
+
+    def init_in(self, cwd, name, *flags):
+        return json.loads(self.command("init", "--cwd", str(cwd), "--task-id", name,
                                        "--title", name, "--spec", "test", *flags))
 
     def ids(self, *flags):
         return {row["task_id"] for row in json.loads(self.command("list", *flags))}
+
+    def state_bytes(self, task_id):
+        return (state.task_dir_for(task_id) / "state.json").read_bytes()
+
+    def task_entries(self, task_id):
+        return sorted(path.name for path in state.task_dir_for(task_id).iterdir())
 
     def test_same_directory_different_sessions_and_explicit_override(self):
         self.assertEqual(self.init("alpha")["main_session_id"], "thread-a")
@@ -176,18 +186,21 @@ class TestMainSession(DispatchTestBase):
         self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"][-1]["status"], "attention")
 
     def test_prune_protects_active_and_reopened_sessions_across_owners(self):
-        self.init("active", "--session", "thread-b")
         self.init("reopened")
         self.command("finish", "reopened")
         self.command("verify", "reopened", "--cmd", "true")
+        self.init("active", "--session", "thread-b")
+        self.init("other-finished", "--session", "thread-b")
+        self.command("finish", "other-finished", "--session", "thread-b")
         self.init("finished")
         self.command("finish", "finished")
         for flags in (("--dry-run",), ()):
             result = json.loads(self.command("prune", "--older-than-days", "0", *flags))
             self.assertEqual(result["skipped_active_sessions"], ["active", "reopened"])
+            self.assertEqual(result["skipped_other_sessions"], ["other-finished"])
             self.assertEqual([item["task_id"] for item in result["pruned"]], ["finished"])
             self.assertEqual(state.task_dir_for("finished").exists(), bool(flags))
-        self.assertEqual(self.ids(), {"active", "reopened"})
+        self.assertEqual(self.ids(), {"active", "reopened", "other-finished"})
 
     def test_attach_reopens_finished_task_in_selected_session(self):
         self.init("alpha")
@@ -209,13 +222,15 @@ class TestMainSession(DispatchTestBase):
         self.init("beta", "--session", "thread-b")
         saved = state.load_state("alpha")
         reads = []
+        cwd_lock = state.cwd_lock
 
         def tick(seconds):
             if reads == ["alpha", "beta"]:
                 raise KeyboardInterrupt
             self.assertEqual(reads, ["alpha"])
-            self.command("attach", "alpha", "--session", "thread-b")
-            self.command("attach", "beta")
+            with mock.patch.object(state, "cwd_lock", cwd_lock):
+                self.command("attach", "alpha", "--session", "thread-b")
+                self.command("attach", "beta")
 
         with mock.patch.object(board.time, "sleep", side_effect=tick), \
                 mock.patch.object(progress, "read", side_effect=lambda task: reads.append(task["task_id"])), \
@@ -226,3 +241,152 @@ class TestMainSession(DispatchTestBase):
         self.assertEqual(text.count("alpha | alpha |"), 1)
         self.assertEqual(text.count("beta | beta |"), 1)
         self.assertEqual(state.load_state("alpha")["rounds"], saved["rounds"])
+
+    def test_foreign_or_missing_session_cannot_modify_task(self):
+        self.init("alpha")
+        self.command("finish", "alpha")
+        before = self.state_bytes("alpha")
+        entries = self.task_entries("alpha")
+        commands = (
+            ("work", "alpha", "--extra-file", "/nonexistent/extra"),
+            ("rework", "alpha", "--feedback", "fix"),
+            ("review", "alpha", "--resume"),
+            ("verify", "alpha", "--cmd", "touch marker", "--readonly"),
+            ("apply", "alpha", "--allow-out-of-scope"),
+            ("cleanup", "alpha", "--purge", "--force"),
+            ("reconcile", "alpha", "--terminate-child", "--confirm-stopped"),
+            ("finalize", "alpha", "--decision", "accepted", "--evidence", "ok"),
+        )
+        for caller in ("thread-b", ""):
+            with mock.patch.dict(os.environ, CODEX_THREAD_ID=caller, CODEX_SESSION_ID=""):
+                for argv in commands:
+                    with self.subTest(caller=caller, argv=argv), self.assertRaisesRegex(SystemExit, "belong.*attach"):
+                        self.command(*argv)
+        self.assertEqual(self.state_bytes("alpha"), before)
+        self.assertEqual(self.task_entries("alpha"), entries)
+        self.assertFalse((self.repo / "marker").exists())
+
+    def test_round_revalidates_owner_after_preflight(self):
+        self.init("alpha")
+
+        def handoff(runner):
+            self.command("attach", "alpha", "--session", "thread-b")
+
+        with mock.patch.object(rounds.RoundRunner, "preflight", handoff), \
+                self.assertRaisesRegex(SystemExit, "belong.*attach"):
+            self.command("verify", "alpha", "--cmd", "touch marker")
+        self.assertFalse((self.repo / "marker").exists())
+        self.assertEqual(state.load_state("alpha")["rounds"], [])
+        self.command("verify", "alpha", "--session", "thread-b", "--cmd", "true")
+
+    def test_unassigned_task_requires_handoff_from_named_session(self):
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
+            self.init("old")
+            self.command("verify", "old", "--cmd", "true")
+        for argv in (("verify", "old", "--cmd", "true"), ("cleanup", "old", "--purge"),
+                     ("finalize", "old", "--decision", "accepted", "--evidence", "ok"),
+                     ("collect", "old", "--dest", str(self.repo), "--dry-run")):
+            with self.subTest(argv=argv), self.assertRaisesRegex(SystemExit, "belong.*attach"):
+                self.command(*argv)
+        self.command("prune", "--older-than-days", "0")
+        self.command("attach", "old")
+        self.command("verify", "old", "--cmd", "true")
+        self.assertEqual(len(state.load_state("old")["rounds"]), 2)
+
+    def test_only_owner_can_reconcile_running_round(self):
+        self.init("rec")
+        task = state.load_state("rec")
+        task["rounds"].append(dict(round=1, role="verify", status="running", outcome=None, observation={}))
+        state.save_state(task)
+        with mock.patch("dispatch_lib.delivery.progress.read_raw", side_effect=AssertionError), \
+                self.assertRaisesRegex(SystemExit, "belong.*attach"):
+            self.command("reconcile", "rec", "--terminate-child", "--session", "thread-b")
+        self.assertEqual(state.load_state("rec"), task)
+        self.command("reconcile", "rec", "--confirm-stopped", "--session", "thread-a")
+        self.assertEqual(state.load_state("rec")["rounds"][0]["status"], "interrupted")
+
+    def test_in_place_reservation_spans_rounds_and_prevents_stale_start(self):
+        self.init("alpha")
+        self.command("verify", "alpha", "--readonly", "--cmd", "true")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="thread-b"):
+            waiting = self.init("beta")
+            self.assertTrue(waiting["workspace_pending"])
+            self.assertIn("--worktree", waiting["warnings"][-1])
+            self.command("plan", "beta", "--doing", "plan")
+            with self.assertRaisesRegex(SystemExit, "reserved.*alpha"):
+                self.command("verify", "beta", "--cmd", "touch marker")
+            self.assertFalse((self.repo / "marker").exists())
+            self.assertFalse(state.load_state("beta")["rounds"])
+        self.assertEqual(json.loads(self.command("diff", "alpha", "--stat"))["changed_files"], [])
+        self.command("verify", "alpha", "--cmd", "touch from-a")
+        self.command("finish", "alpha")
+        with self.assertRaisesRegex(SystemExit, "fresh baseline"):
+            self.command("verify", "beta", "--session", "thread-b", "--cmd", "touch marker")
+        self.assertFalse((self.repo / "marker").exists())
+        self.assertFalse(state.load_state("beta")["rounds"])
+
+    def test_waiting_session_acquires_unchanged_workspace_after_finish(self):
+        self.init("alpha")
+        self.init("beta", "--session", "thread-b")
+        self.command("verify", "alpha", "--cmd", "true")
+        self.command("finish", "alpha")
+        self.command("verify", "beta", "--session", "thread-b", "--cmd", "true")
+        self.assertNotIn("workspace_pending", state.load_state("beta"))
+        with self.assertRaisesRegex(SystemExit, "reserved.*beta"):
+            self.command("verify", "alpha", "--cmd", "true")
+        self.assertTrue(state.session_finished(state.load_state("alpha")))
+
+    def test_non_git_parent_and_child_conflict_but_siblings_do_not(self):
+        child = self.repo / "one"
+        sibling = self.repo / "two"
+        child.mkdir()
+        sibling.mkdir()
+        with state.cwd_lock(child), state.cwd_lock(sibling):
+            with self.assertRaises(state.LockContentionError):
+                self.init("busy-parent")
+        with state.cwd_lock(self.repo):
+            with self.assertRaises(state.LockContentionError):
+                self.init_in(child, "busy-child")
+        self.init_in(child, "child")
+        self.init_in(sibling, "other", "--session", "thread-b")
+        self.command("verify", "other", "--cmd", "true", "--session", "thread-b")
+        self.init("parent", "--session", "thread-b")
+        with self.assertRaisesRegex(SystemExit, "reserved.*child"):
+            self.command("verify", "parent", "--cmd", "true", "--session", "thread-b")
+
+    def test_workspace_lock_and_reservation_follow_directory_aliases(self):
+        alias = self.repo.with_name("REPO")
+        if not alias.exists():
+            alias.symlink_to(self.repo, target_is_directory=True)
+        with state.cwd_lock(self.repo), self.assertRaises(state.LockContentionError):
+            self.init_in(alias, "busy")
+        self.init("alpha")
+        self.assertTrue(self.init_in(alias, "beta", "--session", "thread-b")["workspace_pending"])
+        with self.assertRaisesRegex(SystemExit, "reserved.*alpha"):
+            self.command("verify", "beta", "--session", "thread-b", "--cmd", "true")
+
+    def test_parallel_worktree_allowed_but_apply_waits_for_source(self):
+        _init_git_repo(self.repo)
+        self.init_in(self.repo / "app", "alpha")
+        self.command("verify", "alpha", "--readonly", "--cmd", "true")
+        wt = self.init("wt", "--worktree", "--session", "thread-b")
+        cleanup = json.loads(self.command("cleanup", "wt", "--dry-run"))
+        self.assertTrue(cleanup["dry_run"])
+        self.assertEqual(cleanup["main_session_id"], "thread-b")
+        self.command("verify", "wt", "--session", "thread-b", "--cmd", "touch from-b")
+        self.assertTrue((Path(wt["cwd"]) / "from-b").exists())
+        before = self.state_bytes("wt")
+        self.assertIn("workspace_conflict", json.loads(self.command("apply", "wt", "--dry-run")))
+        for argv in (("apply", "wt"), ("cleanup", "wt", "--force", "--purge")):
+            with self.assertRaisesRegex(SystemExit, "belong.*attach"):
+                self.command(*argv)
+        with self.assertRaisesRegex(SystemExit, "reserved.*alpha"):
+            self.command("apply", "wt", "--session", "thread-b")
+        self.assertEqual(before, self.state_bytes("wt"))
+        self.assertFalse((self.repo / "from-b").exists())
+        self.command("finish", "alpha")
+        preview = json.loads(self.command("apply", "wt", "--dry-run"))
+        self.command("apply", "wt", "--session", "thread-b", "--expect", preview["preview_sha256"])
+        self.assertTrue((self.repo / "from-b").exists())
+        self.command("cleanup", "wt", "--session", "thread-b")
+        self.assertFalse(Path(wt["cwd"]).exists())

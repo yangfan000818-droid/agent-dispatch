@@ -9,9 +9,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import agents, reporting, state as store, terminal, workspace, worktree
+from .state import saved_tasks, session_finished
 from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
 from .reporting import cmd_diff, cmd_report, cmd_resume, cmd_status
 
@@ -290,9 +291,10 @@ def cmd_init(args: argparse.Namespace) -> None:
         lock_ctx = (
             store.worktree_meta_lock(repo_root, wait_sec=10.0)
             if use_worktree
-            else store.cwd_lock(lock_target, shared=True)
+            else store.cwd_lock(lock_target)
         )
         with lock_ctx:
+            conflict = None if use_worktree else store.workspace_conflict(lock_target, session_id)
             phase = "initial"
             created_files: list[Path] = []
             try:
@@ -361,6 +363,9 @@ def cmd_init(args: argparse.Namespace) -> None:
                 }
                 if session_id:
                     state["main_session_id"] = session_id
+                if conflict:
+                    # Permit planning and board registration without granting write access.
+                    state["workspace_pending"] = True
                 if git_isolated_info is not None:
                     state["git_isolated"] = git_isolated_info
                 state_path = tdir / "state.json"
@@ -377,6 +382,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     summary.update(task_dir=str(tdir), is_git=baseline["is_git"], base_head=baseline["head"],
                    pre_dirty_count=len(baseline["files"]) if baseline["is_git"] else 0,
                    coverage=baseline["coverage"], warnings=baseline["warnings"])
+    if conflict:
+        summary["warnings"] = [*summary["warnings"], conflict]
     if not baseline["is_git"]:
         summary.update(baseline_file_count=len(baseline["files"]), non_git_truncated=baseline["coverage"] != "full")
     reporting.emit(summary)
@@ -397,13 +404,9 @@ def _parse_iso_utc(raw: str) -> Optional[datetime]:
         return None
 
 
-def session_finished(task: dict) -> bool:
-    finished = task.get("session_finished_round")
-    return type(finished) is int and finished == len(task["rounds"])
-
-
 def cmd_prune(args: argparse.Namespace) -> None:
     store.check_recursion_guard(getattr(args, "allow_nested", False))
+    session_id = store.main_session_id(getattr(args, "session", None))
     state_root = store.get_state_root()
     older_than_days = int(args.older_than_days)
     if older_than_days < 0:
@@ -413,6 +416,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
     pruned: List[Dict[str, Any]] = []
     skipped_active: List[str] = []
     skipped_sessions: List[str] = []
+    skipped_other: List[str] = []
     skipped_recent: List[str] = []
     skipped_locked: List[str] = []
     failed: List[Dict[str, Any]] = []
@@ -455,6 +459,9 @@ def cmd_prune(args: argparse.Namespace) -> None:
                     if st.get("main_session_id") and not session_finished(st):
                         skipped_sessions.append(tid)
                         continue
+                    if st.get("main_session_id") != session_id:
+                        skipped_other.append(tid)
+                        continue
 
                     size_bytes, _, _ = _dir_size_bytes(entry)
                     if not dry_run:
@@ -472,6 +479,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
         "dry_run": dry_run, "older_than_days": older_than_days,
         "pruned": pruned, "pruned_count": len(pruned), "skipped_active_worktrees": skipped_active,
         "skipped_active_sessions": skipped_sessions,
+        "skipped_other_sessions": skipped_other,
         "skipped_recent": skipped_recent, "skipped_locked": skipped_locked,
         "failed": failed, "freed_bytes": freed_bytes,
     })
@@ -491,8 +499,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         raise SystemExit("Supply non-empty steps with --done, --doing or --next.")
     with store.task_lock(args.task_id):
         task = store.load_state(args.task_id)
-        if task.get("main_session_id") != session_id:
-            raise SystemExit("Task does not belong to this main session.")
+        store.require_task_owner(task, session_id)
         if session_finished(task):
             raise SystemExit("Cannot update the plan of a finished task.")
         if task.get("plan") != steps:
@@ -515,16 +522,20 @@ def cmd_session(args: argparse.Namespace) -> None:
                 task["main_session_id"] = session_id
                 task.pop("session_finished_round", None)
                 task.pop("session_finished_plan", None)
+                if task.get("workspace_pending"):
+                    store.save_state(task)
+                else:
+                    with store._workspace_write_guards(task, Path(task["cwd"])):
+                        store.save_state(task)
+        else:
+            store.require_task_owner(task, session_id)
+            if not session_finished(task):
+                task["session_finished_round"] = len(task["rounds"])
+                # Reopening a task must not revive a previous session's pending steps.
+                task.pop("session_finished_plan", None)
+                if "plan" in task:
+                    task["session_finished_plan"] = task.pop("plan")
                 store.save_state(task)
-        elif owner != session_id:
-            raise SystemExit("Task does not belong to this main session.")
-        elif not session_finished(task):
-            task["session_finished_round"] = len(task["rounds"])
-            # Reopening a task must not revive a previous session's pending steps.
-            task.pop("session_finished_plan", None)
-            if "plan" in task:
-                task["session_finished_plan"] = task.pop("plan")
-            store.save_state(task)
     if args.command == "attach":
         terminal.register(session_id)
     reporting.emit({"task_id": args.task_id, "main_session_id": session_id, "finished": args.command == "finish"})
@@ -538,29 +549,6 @@ def query_session(args: argparse.Namespace) -> Optional[str]:
     if current or session is not None or getattr(args, "command", None) == "board":
         return store.main_session_id(session, required=current)
     return None
-
-
-def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = False) -> Iterator[tuple[Path, dict, bool]]:
-    root = store.get_state_root()
-    for entry in root.iterdir() if root.is_dir() else ():
-        path = entry / "state.json"
-        if entry.name.startswith(".") or entry.is_symlink() or path.is_symlink() or not path.is_file():
-            continue
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(state, dict):
-                continue
-            version = state.get("state_version", 1)
-            supported = type(version) is int and version == store.STATE_VERSION
-            if session_id and (not supported or state.get("main_session_id") != session_id):
-                continue
-            if supported:
-                store.validate_state(state, entry.name)
-                if session_id and not include_finished and session_finished(state):
-                    continue
-        except (OSError, ValueError, RecursionError):
-            continue
-        yield entry, state, supported
 
 
 def cmd_list(args: argparse.Namespace) -> None:

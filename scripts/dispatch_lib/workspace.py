@@ -525,6 +525,15 @@ def snapshot_freshness(before: Optional[WorkspaceSnapshot], after: Optional[Work
     return 'unknown' if unknown_index else 'fresh'
 
 
+def activate_pending_task(task: dict, current: WorkspaceSnapshot) -> None:
+    """A planning-only task must not inherit edits from the previous workspace owner."""
+    if not task.get("workspace_pending"):
+        return
+    if snapshot_freshness(task["baseline"], current) != "fresh":
+        raise SystemExit("Workspace changed or cannot be verified since init. Start a new task with a fresh baseline.")
+    del task["workspace_pending"]
+
+
 def read_snapshot(path: Optional[str]) -> Optional[WorkspaceSnapshot]:
     if not isinstance(path, str):
         return None

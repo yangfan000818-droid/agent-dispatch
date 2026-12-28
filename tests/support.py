@@ -62,7 +62,14 @@ def _init_git_repo(repo: Path) -> str:
 
 class DispatchTestBase(unittest.TestCase):
     def setUp(self) -> None:
-        session = mock.patch.dict(os.environ, OPENCODE_SESSION_ID="")
+        session = mock.patch.dict(
+            os.environ,
+            AGENT_DISPATCH_SESSION_ID="",
+            CODEX_THREAD_ID="",
+            CODEX_SESSION_ID="",
+            OPENCODE_SESSION_ID="",
+            AGENT_DISPATCH_DEPTH="0",
+        )
         session.start()
         self.addCleanup(session.stop)
         self._tmp = tempfile.TemporaryDirectory()

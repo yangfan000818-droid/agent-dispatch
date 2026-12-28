@@ -246,6 +246,8 @@ class RoundRunner:
 
     def _snapshot(self, stage: str) -> dict:
         snapshot = workspace.observe_workspace(self.cwd)
+        if stage == "pre":
+            workspace.activate_pending_task(self.task, snapshot)
         path = Path(f"{self.prefix}-{stage}.json")
         state.write_private_text(path, json.dumps(snapshot, ensure_ascii=False) + "\n")
         self.record["observation"][stage + "_snapshot"] = str(path)
@@ -541,12 +543,16 @@ class RoundRunner:
 def cmd_round(args: argparse.Namespace) -> None:
     state.check_recursion_guard(args.allow_nested)
     state.validate_timeout(args.timeout)
+    session_id = state.main_session_id(getattr(args, "session", None))
     task = state.load_state(args.task_id)
+    state.require_task_owner(task, session_id)
     cwd = state.ensure_cwd_exists(task)
     runner = RoundRunner(task, cwd, args)
     runner.preflight()
     with state.task_lock(args.task_id):
-        if state.load_state(args.task_id) != task:
+        latest = state.load_state(args.task_id)
+        state.require_task_owner(latest, session_id)
+        if latest != task:
             raise SystemExit("Task changed during preflight; retry with the current state.")
         state.ensure_cwd_exists(task)
         with state._workspace_write_guards(task, cwd):

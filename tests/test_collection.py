@@ -211,7 +211,8 @@ class TestCollection(DispatchTestBase):
 
     def test_isolation_session_and_locks(self):
         root = self.group("a", "one.md")
-        self._run_init(self.dest, task_id="plain", kind="docs")
+        self.command("init", "--cwd", str(self.dest), "--task-id", "plain",
+                     "--title", "plain", "--kind", "docs", "--spec", "New docs")
         with self.assertRaisesRegex(SystemExit, "git-isolated"):
             self.collect("plain")
         with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="other"), \
@@ -223,6 +224,17 @@ class TestCollection(DispatchTestBase):
         for lock in (state.task_lock("a"), state.cwd_lock(root), state.cwd_lock(self.dest)):
             with lock, self.assertRaises(state.LockContentionError):
                 self.collect("a")
+
+    def test_collection_rechecks_destination_owner_after_preview(self):
+        self.group("a", "one.md")
+        digest = self.collect("a")["manifest_sha256"]
+        self.command("init", "--cwd", str(self.dest), "--task-id", "other",
+                     "--title", "other", "--spec", "Other work", "--session", "other")
+        with self.assertRaisesRegex(SystemExit, "reserved.*other"):
+            self.collect("a", digest=digest)
+        self.assertFalse(list(self.dest.iterdir()))
+        self.command("finish", "other", "--session", "other")
+        self.assertEqual(self.collect("a", digest=digest)["delivered"], ["one.md"])
 
     def test_staging_tampering_does_not_deliver_or_delete_a_replacement(self):
         self.group("a", "one.md", "two.md")

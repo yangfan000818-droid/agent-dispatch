@@ -16,8 +16,12 @@ from . import process, progress, reporting, rounds, state as store, workspace, w
 
 def cmd_apply(args: argparse.Namespace) -> None:
     store.check_recursion_guard(getattr(args, "allow_nested", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    session_id = store.main_session_id(getattr(args, "session", None))
     with store.task_lock(args.task_id):
         state = store.load_state(args.task_id)
+        if not dry_run:
+            store.require_task_owner(state, session_id)
         wt = state.get("worktree")
         if not state.get("use_worktree") or not wt:
             raise SystemExit(
@@ -30,8 +34,14 @@ def cmd_apply(args: argparse.Namespace) -> None:
 
         wt_path = Path(wt["path"])
         repo_root = Path(wt["repo_root"])
-        result = dict(task_id=args.task_id, target_repo=str(repo_root), worktree=str(wt_path))
+        result = dict(task_id=args.task_id, main_session_id=state.get("main_session_id"),
+                      target_repo=str(repo_root), worktree=str(wt_path))
         with store.cwd_lock(repo_root, shared=False, wait_sec=3.0):
+            conflict = store.workspace_conflict(repo_root, state.get("main_session_id"))
+            if conflict and not dry_run:
+                raise SystemExit(conflict)
+            if conflict:
+                result["workspace_conflict"] = conflict
             try:
                 _deliver(state, args, result)
             except worktree.PatchRejected as error:
@@ -40,6 +50,17 @@ def cmd_apply(args: argparse.Namespace) -> None:
                 reporting.emit(result)
                 sys.exit(1)
             reporting.emit(result)
+
+
+def _preview_digest(task_id: str, repo: Path, patch_digest: str, head: str, status: dict) -> str | None:
+    target = workspace.observe_workspace(repo)
+    if not target["is_git"] or target["head"] != head or target["files"].keys() != status.keys():
+        raise worktree.PatchRejected("target_changed_during_check")
+    target_digest = worktree.observation_digest(target)
+    if target_digest is None:
+        return None
+    preview = json.dumps([task_id, str(repo), patch_digest, target_digest]).encode("utf-8")
+    return hashlib.sha256(preview).hexdigest()
 
 
 def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
@@ -141,9 +162,12 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
                   head_drifted=source != base, warnings=warnings, evidence_summary=evidence)
     if applied_overrides:
         result["applied_overrides"] = applied_overrides
+    expected = getattr(args, "expect", None)
     if not patch.data:
         if delta["changed_files"]:
             raise worktree.PatchRejected("patch_empty_despite_changes")
+        if expected is not None:
+            raise worktree.PatchRejected("preview_mismatch")
         result.update(applied=False, reason="no_changes")
         return
 
@@ -162,6 +186,14 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
     if check.returncode:
         raise worktree.PatchRejected("patch_check_failed", stderr=check.stderr.strip())
     digest = hashlib.sha256(patch.data).hexdigest()
+    if args.dry_run or expected is not None:
+        preview = _preview_digest(state["task_id"], repo, digest, source, source_status)
+        if expected is not None and expected != preview:
+            raise worktree.PatchRejected("preview_mismatch")
+        if preview is None:
+            warnings.append("Incomplete target snapshot; cannot confirm a preview with --expect.")
+        else:
+            result["preview_sha256"] = preview
     if args.dry_run:
         result.update(dry_run=True, check_passed=True, patch_sha256=digest)
         return
@@ -194,9 +226,12 @@ def cmd_cleanup(args: argparse.Namespace) -> None:
     purge = bool(getattr(args, "purge", False))
     if dry_run and (force or purge):
         raise SystemExit("Refusing cleanup: --dry-run cannot be combined with --force or --purge")
+    session_id = store.main_session_id(getattr(args, "session", None))
     try:
         with store.task_lock(args.task_id):
             state = store.load_state(args.task_id)
+            if not dry_run:
+                store.require_task_owner(state, session_id)
             tdir = store.task_dir_for(state["task_id"])
             wt = state.get("worktree") or {}
             repo_str = wt.get("repo_root")
@@ -204,6 +239,8 @@ def cmd_cleanup(args: argparse.Namespace) -> None:
                 if state.get("use_worktree") and repo_str and Path(repo_str).is_dir():
                     stack.enter_context(store.worktree_meta_lock(Path(repo_str), wait_sec=10.0))
                 res = worktree.remove_worktree_resources(state, force=force, dry_run=dry_run)
+            if dry_run:
+                res["main_session_id"] = state.get("main_session_id")
             if os.path.lexists(tdir / "worktree") and not res.get("error"):
                 if not (dry_run and res.get("status") == "cleanable"):
                     res["error"] = f"Refusing to purge task with remaining worktree: {tdir}"
@@ -292,8 +329,10 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
     store.check_recursion_guard(getattr(args, "allow_nested", False))
     terminate_child = bool(getattr(args, "terminate_child", False))
     confirm_stopped = bool(getattr(args, "confirm_stopped", False))
+    session_id = store.main_session_id(getattr(args, "session", None))
     with store.task_lock(args.task_id):
         task = store.load_state(args.task_id)
+        store.require_task_owner(task, session_id)
         running = [record for record in task["rounds"] if record["status"] == "running"]
         if not running:
             reporting.emit({"task_id": args.task_id, "reconciled": False, "reason": "no_running_round"})
@@ -387,7 +426,7 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
         with ExitStack() as stack:
             has_workspace = cwd_path.is_dir()
             if has_workspace:
-                stack.enter_context(store._workspace_write_guards(task, cwd_path))
+                stack.enter_context(store._workspace_write_guards(task, cwd_path, recovery=True))
             for record in running:
                 observation = record.setdefault("observation", {})
                 warnings = record.setdefault("warnings", [])

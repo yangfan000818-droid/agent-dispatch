@@ -43,7 +43,7 @@ description: >-
 
 ## 主会话进度
 
-- `dispatch init` 自动按主会话归组。宿主未提供稳定标识时，在主会话首次派发时生成并记住一个唯一标识，后续每次调用都传同一个 `AGENT_DISPATCH_SESSION_ID`。仅在明确接手其他会话或旧任务时执行 `dispatch attach TASK_ID`，只读查看用 `dispatch resume TASK_ID`。
+- `dispatch init` 自动按主会话归组。宿主未提供稳定标识时，在主会话首次派发时生成并记住一个唯一标识，后续每次调用都传同一个 `AGENT_DISPATCH_SESSION_ID`。不同主会话使用各自的标识，操作任务时只传自己的标识。明确接手其他会话或旧任务时执行 `dispatch attach TASK_ID`，只读查看用 `dispatch resume TASK_ID`。
 - 使用 Ghostty 任务面板时，主会话在多步骤任务立项后、步骤切换时、`finish` 前用 `dispatch plan TASK_ID --done '已完成的步骤' --doing '正在做的步骤' --next '接下来的步骤'` 更新流程图。每次提交该任务的完整步骤，按顺序重复相应参数，省略空组。用简短的工作目标描述实际计划。各并行任务分别更新，运行轮次持锁时等本轮结束再更新。
 - 用户询问进度或主动汇报时，默认直接在对话中只列本次会话仍在编排的任务，简述当前步骤、执行者、阻塞点和下一步。验证、复核和等待处理的任务也算在内。没有进行中的任务时直接说明。
 - 脚本任务先用 `dispatch list --current-session` 获取任务 ID，按需用 `dispatch board --current-session` 看进度或用 `dispatch status TASK_ID` 核对轮次。原生轮次按本次会话的宿主记录补充。仅在用户明确要求时扩大到已结束任务、历史记录或全局看板。
@@ -72,7 +72,9 @@ description: >-
 
 涉及 Git 推送、更新或冲突压测时，优先用 `init --git-isolated --cwd 私有临时目录`。把已检查的脚本和必要程序放入该目录，测试仓库与本地裸远端都建在其下。详见[Git 压测隔离](references/advanced.md#git-压测隔离)。
 
-任务状态、日志和工作树共用 `~/.cache/agent-dispatch`。有未交付文件时不能当作可丢弃缓存。建议立项前用 `AGENT_DISPATCH_HOME` 指向项目外的私有持久目录，后续命令保持一致。
+任务状态、日志和工作树默认存放在 `~/.cache/agent-dispatch`。有未交付文件时不能当作可丢弃缓存。同一项目的各主会话共用同一个 `AGENT_DISPATCH_HOME`，建议设为项目外的私有持久目录。
+
+**原地写入前检查 `init` 的 `workspace_pending` 和 `warnings`。** 若其他会话占用工作区，只做规划或只读查看，改用独立工作树或等对方 `finish`。等待期间工作区有变化时重新立项。原生工具和外部进程直接写文件时绕过调度锁，混合任务也要遵守占用提示，避免同时写入同一仓库或重叠目录。
 
 以下示例在技能目录运行；替换项目路径和验证命令。先检查 CLI、权限与状态目录，再立项。
 
@@ -131,7 +133,7 @@ dispatch report "$id" --refresh
 
 ```sh
 dispatch apply "$id" --dry-run
-dispatch apply "$id"
+dispatch apply "$id" --expect "$preview_sha256"
 ```
 
-预演时检查 `warnings`，留意源仓其他改动、验收证据和换行转换。回灌后比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。若有 `eol_conversion`，按需复验依赖文件字节的行为。最后单独运行 `dispatch cleanup "$id"`：若工作树与已回灌补丁指纹一致且无忽略文件，无需 `--force` 即可安全清理；若拒绝清理，先查看返回的 `dirty_files` / `ignored_files` 并保留现场。若运行中进程被强杀导致 `running` 僵死，先用 `dispatch reconcile "$id"` 检查并恢复。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。
+预演时检查 `workspace_conflict` 和 `warnings`，留意源仓其他改动、验收证据和换行转换。将返回的 `preview_sha256` 传给 `--expect`，核对补丁和源仓现场。回灌后比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。若有 `eol_conversion`，按需复验依赖文件字节的行为。最后单独运行 `dispatch cleanup "$id"`：若工作树与已回灌补丁指纹一致且无忽略文件，无需 `--force` 即可安全清理；若拒绝清理，先查看返回的 `dirty_files` / `ignored_files` 并保留现场。若运行中进程被强杀导致 `running` 僵死，先用 `dispatch reconcile "$id"` 检查并恢复。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。

@@ -242,9 +242,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
 
     with store.task_lock(args.task_id):
         task = store.load_state(args.task_id)
-        owner = task.get("main_session_id")
-        if owner and owner != session_id:
-            raise SystemExit("Task does not belong to this main session.")
+        store.require_task_owner(task, session_id)
         if any(isinstance(record, dict) and record.get("status") == "running"
                for record in task["rounds"]):
             raise SystemExit("Task has an unfinished running round; inspect it before finalizing.")
@@ -260,6 +258,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
         cwd = store.ensure_cwd_exists(task)
         with store._workspace_write_guards(task, cwd):
             current = workspace.observe_workspace(cwd)
+            workspace.activate_pending_task(task, current)
             digest = worktree.observation_digest(current)
             if digest is None:
                 raise SystemExit("Cannot finalize: live workspace observation is incomplete (no fingerprint).")

@@ -134,8 +134,7 @@ def _collect(args: argparse.Namespace, stack: ExitStack, delivered: list[str]) -
     for task_id in sorted(args.task_ids):
         stack.enter_context(state.task_lock(task_id, shared=True))
         task = state.load_state(task_id)
-        if task.get("main_session_id") and task["main_session_id"] != session:
-            raise SystemExit(f"{task_id}: task does not belong to this main session")
+        state.require_task_owner(task, session)
         if (task["kind"] != "docs" or not task.get("git_isolated")
                 or task["git_isolated"].get("initially_empty") is not True or task["baseline"]["files"]
                 or task["baseline"]["is_git"]):
@@ -154,6 +153,9 @@ def _collect(args: argparse.Namespace, stack: ExitStack, delivered: list[str]) -
         drafts.extend(_drafts(task, src))
 
     stack.enter_context(state.cwd_lock(target))
+    conflict = state.workspace_conflict(target, session)
+    if conflict:
+        raise SystemExit(conflict)
     dest = _directory(stack, target)
     state.require_non_git_directory(target, "Destination")
     info = os.fstat(dest)

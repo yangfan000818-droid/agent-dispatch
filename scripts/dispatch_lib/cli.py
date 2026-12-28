@@ -88,9 +88,6 @@ def build_parser() -> argparse.ArgumentParser:
     sp_plan.add_argument("--next", action="append", default=[], metavar="STEP", help="Upcoming step (repeatable)")
     sp_plan.set_defaults(func=cmd_plan)
 
-    for command in (sp_init, sp_attach, sp_finish, sp_plan):
-        command.add_argument("--session", metavar="ID", help="Override the main session ID")
-
     sp_work = sub.add_parser("work", help="Dispatch implementation to worker agent (default: claude)")
     sp_work.add_argument("task_id")
     sp_work.add_argument("--agent", choices=AGENT_NAMES, help="Override worker agent")
@@ -172,7 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply changes from a --worktree task back to the source repo as an atomic patch",
     )
     sp_apply.add_argument("task_id")
-    sp_apply.add_argument("--dry-run", action="store_true", help="Only check the patch and report its SHA-256")
+    apply_mode = sp_apply.add_mutually_exclusive_group()
+    apply_mode.add_argument("--dry-run", action="store_true", help="Check patch and preview target changes")
+    apply_mode.add_argument("--expect", metavar="SHA256", help="Require the previewed patch and target snapshot")
     sp_apply.add_argument(
         "--allow-out-of-scope",
         action="store_true",
@@ -228,6 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prune.add_argument("--older-than-days", type=int, default=7, help="Only prune tasks older than N days (default: 7)")
     sp_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting")
     sp_prune.set_defaults(func=cmd_prune)
+
+    for command in (sp_init, sp_attach, sp_finish, sp_plan, sp_work, sp_rework, sp_verify, sp_rev,
+                    sp_apply, sp_clean, sp_reconcile, sp_prune):
+        command.add_argument("--session", metavar="ID", help="Override the main session ID")
 
     sp_list = sub.add_parser("list", help="List tasks stored under ~/.cache/agent-dispatch (or $AGENT_DISPATCH_HOME)")
     sp_list.add_argument(

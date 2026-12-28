@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import glob
@@ -129,6 +129,15 @@ def main_session_id(explicit: Optional[str] = None, *, required: bool = False) -
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value):
         raise SystemExit("Invalid main session ID. Use 1-128 letters, digits, dots, underscores, colons or hyphens.")
     return value
+
+
+def require_task_owner(task: Dict[str, Any], session_id: Optional[str]) -> None:
+    """Standalone callers can still operate on their own unassigned tasks."""
+    if task.get("main_session_id") != session_id:
+        raise SystemExit(
+            f"Task {task['task_id']} does not belong to this main session. "
+            f"Use dispatch attach {task['task_id']} for an explicit handoff."
+        )
 
 
 def check_recursion_guard(allow_nested: bool) -> None:
@@ -400,17 +409,29 @@ def task_lock(task_id: str, *, shared: bool = False, wait_sec: float = 0.0) -> I
         yield
 
 
+def _directory_key(path: Path) -> str:
+    # resolve() can preserve distinct spellings on case-insensitive volumes.
+    try:
+        info = path.stat()
+    except (OSError, ValueError):
+        return str(path)
+    return f"{info.st_dev}:{info.st_ino}"
+
+
 @contextmanager
 def cwd_lock(cwd: Path, *, shared: bool = False, wait_sec: float = 0.0) -> Iterator[None]:
     root = get_state_root()
     ensure_dir_private(root)
-    digest = hashlib.sha256(str(cwd.resolve()).encode("utf-8")).hexdigest()[:16]
-    with acquire_lock(
-        root / ".locks" / f"cwd-{digest}.lock",
-        f"Workspace {cwd}",
-        shared=shared,
-        wait_sec=wait_sec,
-    ):
+    target = cwd.resolve()
+    # Shared ancestor locks allow siblings to run concurrently while excluding
+    # an in-place writer at any parent of this directory.
+    with ExitStack() as locks:
+        for path in (*reversed(target.parents), target):
+            digest = hashlib.sha256(_directory_key(path).encode("utf-8")).hexdigest()[:16]
+            locks.enter_context(acquire_lock(
+                root / ".locks" / f"cwd-{digest}.lock", f"Workspace {path}",
+                shared=shared or path != target, wait_sec=wait_sec,
+            ))
         yield
 
 
@@ -435,12 +456,44 @@ def workspace_lock_target(state: Dict[str, Any], cwd: Path) -> Path:
     return cwd
 
 
+def workspace_conflict(target: Path, session_id: Optional[str], task_id: Optional[str] = None) -> Optional[str]:
+    """Check saved reservations while holding the target's exclusive cwd_lock.
+
+    State files are replaced atomically. Taking other task locks here would
+    invert the task -> workspace lock order.
+    """
+    target = target.resolve()
+    target_key = _directory_key(target)
+    ancestors = {_directory_key(parent) for parent in target.parents}
+    ancestors.add(target_key)
+    for entry, task, supported in saved_tasks():
+        if not supported or entry.name == task_id or task["use_worktree"] or task.get("workspace_pending"):
+            continue
+        owner = task.get("main_session_id")
+        if owner == session_id or session_finished(task):
+            continue
+        # Older standalone tasks have no finish operation. Only an interrupted
+        # runner with a potentially live child can still hold this workspace.
+        if not owner and not any(item["status"] == "running" for item in task["rounds"]):
+            continue
+        root = workspace_lock_target(task, Path(task["cwd"]))
+        if _directory_key(root) in ancestors or any(_directory_key(p) == target_key for p in root.parents):
+            return (f"Workspace reserved by another main session (task {entry.name}). "
+                    "Wait for its owner to finish, or use --worktree or a separate directory.")
+    return None
+
+
 @contextmanager
-def _workspace_write_guards(state: Dict[str, Any], cwd: Path) -> Iterator[None]:
+def _workspace_write_guards(state: Dict[str, Any], cwd: Path, *, recovery: bool = False) -> Iterator[None]:
     if state.get("use_worktree"):
         yield
     else:
-        with cwd_lock(workspace_lock_target(state, cwd), shared=False):
+        target = workspace_lock_target(state, cwd)
+        with cwd_lock(target):
+            if not recovery:
+                conflict = workspace_conflict(target, state.get("main_session_id"), state["task_id"])
+                if conflict:
+                    raise SystemExit(conflict)
             yield
 
 
@@ -565,6 +618,34 @@ def load_state(task_id: str) -> Dict[str, Any]:
         return data
     except (OSError, ValueError, RecursionError) as exc:
         raise SystemExit(f"Cannot load {state_path}: {exc}") from exc
+
+
+def session_finished(task: dict) -> bool:
+    finished = task.get("session_finished_round")
+    return type(finished) is int and finished == len(task["rounds"])
+
+
+def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = False) -> Iterator[tuple[Path, dict, bool]]:
+    root = get_state_root()
+    for entry in root.iterdir() if root.is_dir() else ():
+        path = entry / "state.json"
+        if entry.name.startswith(".") or entry.is_symlink() or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                continue
+            version = state.get("state_version", 1)
+            supported = type(version) is int and version == STATE_VERSION
+            if session_id and (not supported or state.get("main_session_id") != session_id):
+                continue
+            if supported:
+                validate_state(state, entry.name)
+                if session_id and not include_finished and session_finished(state):
+                    continue
+        except (OSError, ValueError, RecursionError):
+            continue
+        yield entry, state, supported
 
 
 def save_state(state: Dict[str, Any]) -> None:

@@ -22,6 +22,7 @@
 
 - **只读分析。** 子会话基于同一版本独立回答，禁止改文件或再派发。指定一份报告时由一个写入者汇总。分析结果不能代替实施后的独立复核。
 - **CLI 限制。** `--kind research` 只调整提示，`work` 仍可写入。只对有明确验收标准的内容用 `review`，它要求验收 JSON。没有合适的只读执行者时，主会话自行分析。同一 Git 工作区的原地 CLI 轮次共用排他锁，包括 `review` 和 `verify --readonly`，需串行执行。
+- **跨会话协作。** 各主会话用独立标识和同一 `AGENT_DISPATCH_HOME`。原地任务从立项到 `finish` 占用整个 Git 工作区或非 Git 目录，重叠的父子目录也受保护。其他主会话仍可立项、排计划和查看看板。若 `init` 返回 `workspace_pending=true`，先查看 `warnings`，改用独立工作树或等占用方结案。等待后的首次轮次会核对初始快照，现场已变化或无法核实时重新立项。原生直接编辑、外部程序及使用不同状态目录的进程需自行错开写入。
 - **Git 并行写入。** 主会话为每项工作分别执行 `init --worktree`，使用同一主会话标识、核对过的基准提交、不同的任务 ID 和互不重叠的 `--scope`。把共享约定与各自验收标准写入任务说明。通过宿主并发启动各 ID 的 `work` 并分别跟踪结果。同一 ID 的工作、验证、复核和返工始终串行。
 - **依赖与隔离。** 新工作树看不到源仓未提交的改动，也看不到其他工作树的产物。只依赖接口约定时可传递约定并行开发。必须读取前序改动时，等它集成后在包含改动的工作区继续。必须原地写的任务与其他写入错开，保留能并行的只读分析。还要避免争用数据库、端口或生成目录。不得为并行擅自提交或切分支。
 - **回灌与验证。** 逐项检查实际差异、范围、验证与复核证据。向同一源仓回灌时串行处理，每次按源仓最新状态先执行 `apply --dry-run` 再决定是否 `apply`。遇到路径重叠先核对归属和改动，保留现场。集成后运行跨模块检查，集成改动影响原复核结论时重新复核。
@@ -118,11 +119,11 @@ dispatch init [--cwd DIR] --title TEXT (--spec TEXT | --spec-file FILE)
               [--kind general|code|docs|research] [--scope GLOBS] [--task-id ID] [--session SID]
               [--worker AGENT] [--reviewer AGENT] [--worktree [--base-ref REF] | --git-isolated]
 dispatch work ID [--agent AGENT] [--model M] [--effort E] [--permission-mode P]
-                 [--extra TEXT | --extra-file FILE] [--timeout SEC]
-dispatch verify ID --cmd CMD [--cmd CMD ...] [--readonly] [--timeout SEC]
-dispatch review ID [--agent AGENT] [--model M] [--effort E] [--focus TEXT] [--resume] [--timeout SEC]
+                 [--extra TEXT | --extra-file FILE] [--timeout SEC] [--session SID]
+dispatch verify ID --cmd CMD [--cmd CMD ...] [--readonly] [--timeout SEC] [--session SID]
+dispatch review ID [--agent AGENT] [--model M] [--effort E] [--focus TEXT] [--resume] [--timeout SEC] [--session SID]
 dispatch rework ID (--feedback TEXT | --feedback-file FILE) [--agent AGENT] [--fresh]
-                   [--model M] [--effort E] [--permission-mode P] [--timeout SEC]
+                   [--model M] [--effort E] [--permission-mode P] [--timeout SEC] [--session SID]
 dispatch list [--active-worktrees] [--current-session | --session SID] [--include-finished]
 dispatch board [--current-session | --session SID | --all] [--include-finished] [--details] [--watch]
 dispatch stats [--days N] [--current-session | --session SID]
@@ -134,12 +135,12 @@ dispatch resume ID
 dispatch status ID [--refresh]
 dispatch report ID [--refresh]
 dispatch diff ID [--stat]
-dispatch apply ID [--dry-run] [--allow-out-of-scope]
+dispatch apply ID [--dry-run | --expect SHA256] [--session SID] [--allow-out-of-scope]
                   [--allow-incomplete-audit] [--allow-readonly-edits]
 dispatch collect ID [ID ...] --dest DIR (--dry-run | --expect SHA256) [--session SID]
-dispatch cleanup ID [--dry-run | [--force] [--purge]]
-dispatch reconcile ID [--terminate-child] [--confirm-stopped]
-dispatch prune [--older-than-days N] [--dry-run]
+dispatch cleanup ID [--dry-run | [--force] [--purge]] [--session SID]
+dispatch reconcile ID [--terminate-child] [--confirm-stopped] [--session SID]
+dispatch prune [--older-than-days N] [--dry-run] [--session SID]
 ```
 
 `doctor` 检查 CLI、模型、当前主会话标识、项目权限、状态目录是否与工作区重叠、复核 Schema 和存储积压。`init` 默认使用当前目录；`--worktree` 仅适用于 Git，基准 `--base-ref` 默认 `HEAD`，以 detached HEAD 检出，不创建任务分支。自定义 ID 须唯一，以字母或数字开头，限 64 个 ASCII 字母、数字、点、下划线或连字符，不含 `..`。
@@ -207,6 +208,7 @@ Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。�
 
 - 主会话标识依次取 `--session SID`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID`。标识以 ASCII 字母或数字开头，限 128 个 ASCII 字母、数字、点、下划线、冒号或连字符。用独立的非敏感标识，同一主会话跨项目复用；Worker 和 Reviewer 的续接 ID 各自独立。
 - `init` 将标识存为 `main_session_id`，可从立项结果或 `status ID` 获取。没有标识的任务归入全局列表。旧任务由 `attach ID` 显式接手，转入目标会话并恢复编排。只读的 `resume ID`、`status ID` 和 `board` 不会变更归属。
+- 轮次、终审、交付、清理和恢复都校验任务归属。`apply --dry-run` 与 `cleanup --dry-run` 可跨会话预览，`collect` 预演要求每个草稿任务都属于当前会话。无标识的独立终端只能直接操作无归属任务。显式 `--session` 优先于环境变量，仅填写自己的主会话标识，接手用 `attach`。
 - 已识别主会话时，`board` 默认只看该会话正在编排的任务。独立终端没有会话标识时默认显示全局，使用 `board --session SID --watch` 每 2 秒查看指定会话，`--details` 显示完整 ID 和路径。`board --all` 与无会话筛选的 `list` 显示全部记录。`--current-session` 缺少标识时直接报错，避免误报其他会话的任务。
 - `finish ID` 只结束本会话对该任务的编排，保留历史和审计记录。会话查询加 `--include-finished` 可查看已结束任务。再次启动新轮次后自动恢复在所属会话中显示。任务锁忙或有未结束的 `running` 轮次时，`attach` 和 `finish` 都会拒绝操作。
 
@@ -242,6 +244,7 @@ dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
 `apply` 汇总工作树相对基准的已提交、暂存、未暂存和非忽略未跟踪改动。二进制补丁上限 **10 MiB**，通过标准输入交给 Git，不写补丁文件。预演和实际回灌都会核对补丁路径。非空补丁遗漏净改动时，命令以 `patch_missing_paths` 拒绝回灌，并在 `missing_patch_paths` 中列出遗漏文件。
 
 - `--dry-run` 检查通过后返回补丁摘要 `patch_sha256`。实际回灌时重新生成补丁，成功后返回 `applied_patch_sha256`，供主会话比对。源仓配置 `apply.whitespace=fix` 或 `strip` 时，本次应用采用 `warn` 保留空白，`error` 和 `error-all` 仍按配置检查。
+- 其他主会话占用源仓时，预演提示 `workspace_conflict`，实际回灌会被拒绝。`collect` 也会检查目标目录的占用情况。源仓快照完整且补丁非空时，预演返回 `preview_sha256`。将它传给 `apply ID --expect SHA256`，写入前会重新核对补丁、源仓 HEAD 和 Git 可见的改动，出现 `preview_mismatch` 时重新预演。
 - 预演和实写通过 `git ls-files --eol` 核对补丁路径。对工作树中由 Git 规范化的文本文件，优先按显式 `eol` 属性判定，只有 `text` 或 `text=auto` 时结合 `core.autocrlf` 和 `core.eol` 判断。预计换行会转换时提示 `eol_conversion`，检查失败时提示 `eol_check_unavailable`。即使补丁摘要一致，源仓文件字节也可能变化。
 - `source_head_drifted` 提示源仓 HEAD 漂移，`source_dirty` 提示与补丁路径无重叠的其他改动数量。核对源仓依赖和基准差异。已有验证或复核证据为 `stale` 或 `unknown` 时，`warnings` 标明角色和轮次。
 - **可显式放行（仅限主会话核对现场后）**：
@@ -253,6 +256,6 @@ dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
 - 回灌后单独执行 `cleanup`。若已回灌脏工作树的 `HEAD`、原始磁盘观察指纹、工作树指纹和索引 tree 均与 `applied` 记录完全一致，且无忽略文件、无暂存与工作区不一致路径、无 submodule/嵌入仓库、无 `assume-unchanged`/`skip-worktree` 标志、无 Git clean filter，无需 `--force` 即可安全清理（内部禁用 hooks/fsmonitor，并在移除前紧邻复检忽略文件与原始磁盘指纹）。未交付脏改动、缺失历史指纹的旧脏任务、未交付 detached 提交、含忽略文件或交付后发生变化的工作树默认拒绝清理，并在输出中返回 `dirty_files` / `ignored_files` 明细（截断前 20 条）。先备份并确认可丢弃，才考虑 `--force`。`--purge` 还删除任务记录、日志和对应的 `.locks/task-<id>.lock`。
 - 只要有轮次仍标记为 `running`，即使任务锁已释放，`cleanup` 也会拒绝清理。`--force` 和 `--purge` 同样受此限制。若父进程被强杀导致僵死，先运行 `dispatch reconcile ID`：仅在单条 `running` 轮次、任务锁空闲、`state.json` 与 `progress.json` 的 `child_seq` 严格匹配且 `child_pgid` 已退出时自动补拍快照并标为 `interrupted`（`error_kind=reconciled`，`audit_complete=false`）；若 `child_pgid` 仍存活（包括多条 `running` 记录场景），须先排查后显式加 `--terminate-child`（发送信号和升级 `SIGKILL` 前都会校验 `child_lstart`）；若无法证明全部子进程已停，须确认工作区无残留写入进程后显式加 `--confirm-stopped`。
 - 状态、产物和工作树共用 `AGENT_DISPATCH_HOME`，默认 `~/.cache/agent-dispatch`。使用不与项目或仓库重叠的持久私有目录，避免直接清空缓存。先运行 `dispatch prune --older-than-days 7 --dry-run`，确认后去掉 `--dry-run`。默认 7 天，天数非负。活跃工作树、运行中、锁定或无法确认安全的任务都会保留。
-- 已归属主会话的任务须经 `finish` 才可过期清理，启动新轮次后重新受保护。`skipped_active_sessions` 列出因会话仍在编排而跳过的任务 ID。
+- `prune` 仅清理当前主会话已 `finish` 的过期任务。无会话标识时仅清理无归属的过期任务。`skipped_active_sessions` 列出仍在编排的任务，`skipped_other_sessions` 列出因归属不同而跳过的任务。
 
 进度写入 stderr，`AGENT_DISPATCH_PROGRESS=0` 关闭，`AGENT_DISPATCH_HEARTBEAT_SEC` 默认 30 秒，设 0 关闭心跳。单流日志上限 50 MiB；`output_complete=false` 时 Agent 轮失败，验证保留命令退出码并告警。预览只尽力脱敏，原始日志、提示和模型输出可能含明文秘密，不直接分享。

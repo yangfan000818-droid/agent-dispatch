@@ -245,6 +245,8 @@ flowchart TD
 - **大白话**：开工前先把规矩立下来：写清楚要做什么、允许动哪些文件，然后给当前文件夹拍一张“初始合影”。如果怕改乱原目录，加个开关就能另开一份独立副本。
 - **新手只要记住**：
   - Git 项目同时开发多个功能时，各自开独立副本（`--worktree`）。
+  - 多个主会话共用同一个 `AGENT_DISPATCH_HOME`，各自使用独立的会话标识。操作别的会话或旧任务前先用 `dispatch attach ID` 接手。
+  - 若 `init` 返回 `workspace_pending=true`，可以排计划、看进度。写入前改用独立工作树，或等占用方 `finish`。等待时目录发生变化就重新立项。外部程序和原生工具直接编辑时也要错开写入。
   - 涉及 Git 推送、更新或冲突压测时，改用 `--git-isolated --cwd 私有临时目录`（与 `--worktree` 互斥），隔离全局配置和外部仓库。
   - 半托管模式一定要在 **第一次改文件之前** 建档，晚了就拍不到最初状态。
   - 在非 Git 目录中，批量新建文档时每组用独立私有空目录，指定 `--kind docs --git-isolated` 和完整文件名清单。更新该目录的既有文件时，可并行只读起草，由一个写入者统一落盘。
@@ -490,11 +492,11 @@ flowchart TD
 
 - **大白话**：如果你当初开了独立副本，这一步会把副本里做好的所有改动打包成一个完整补丁，一次性安全地贴回你的主项目。贴之前建议先“试演”一遍看看有没有冲突。
 - **新手只要记住**：
-  - 先跑 `--dry-run` 预演，确认没问题再去掉它真贴回去。
+  - 先跑 `--dry-run` 预演，查看 `workspace_conflict` 和 `warnings`。回灌时用 `--expect` 传入预演返回的 `preview_sha256`，写入前再核对补丁和源仓现场。
   - 真贴完后对比一下两个“指纹”（`patch_sha256` 和 `applied_patch_sha256`），一样就说明没走样。
   - 遇到敏感文件、补丁太大（>10 MiB）或跟主目录已有改动撞车，系统会死死拦住不让贴。
 - **命令入口**：
-  - 全托管（CLI）：`dispatch apply ID --dry-run` → `dispatch apply ID [--allow-out-of-scope] [--allow-incomplete-audit] [--allow-readonly-edits]`
+  - 全托管（CLI）：`dispatch apply ID --dry-run` → `dispatch apply ID [--expect SHA256] [--allow-out-of-scope] [--allow-incomplete-audit] [--allow-readonly-edits]`
   - 半托管（混合）/ 轻装（全原生）：跳过（改动本来就在原目录里，不用合回）。
 
 <details>
@@ -689,7 +691,7 @@ flowchart TD
 | **看使用统计** | `dispatch stats` | 只读汇总近 N 个自然日（默认 7 天）创建的任务统计、完成率、完整流程双通过率及已回灌未清理工作树积压。 | `[--days N] [--current-session \| --session SID]` |
 | **接手旧任务** | `dispatch attach` | 把以前或别的窗口的任务挪到当前会话继续管；正在跑的时候不让挪。 | `ID [--session SID]` |
 | **不打扰地偷看进度** | `dispatch resume` | 只读查看交接摘要，不会扫描文件也不会开工；锁忙时也能看心跳。 | `ID` |
-| **定期大扫除** | `dispatch prune` | 清理 7 天前的旧记录，自动避开正在跑的、带副本的和还没结案的任务。 | `[--older-than-days N] [--dry-run]` |
+| **定期大扫除** | `dispatch prune` | 清理当前会话 7 天前已结案的记录。无会话标识时只清理无归属记录。运行中的任务和活跃工作树会保留。 | `[--older-than-days N] [--dry-run] [--session SID]` |
 
 ---
 

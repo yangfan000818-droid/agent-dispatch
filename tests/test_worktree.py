@@ -169,10 +169,10 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
         for task_id in ("t1", "rollback"):
             self.assertTrue((store.task_dir_for(task_id) / "worktree" / ".git").is_file())
 
-    def _apply(self, override=False, dry=True, failure=False, task_id="t1"):
+    def _apply(self, override=False, dry=True, failure=False, task_id="t1", expect=None):
         output = io.StringIO()
         args = argparse.Namespace(task_id=task_id, allow_nested=True, dry_run=dry,
-                                  allow_out_of_scope=override)
+                                  allow_out_of_scope=override, expect=expect)
         with redirect_stdout(output):
             if failure:
                 with self.assertRaises(SystemExit) as raised:
@@ -181,6 +181,22 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
             else:
                 lifecycle.cmd_apply(args)
         return json.loads(output.getvalue())
+
+    def test_apply_preview_requires_same_patch_and_source_contents(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        (root / "new").write_text("incoming")
+        (self.repo / "other").write_text("before")
+        before = store.load_state("t1")
+        preview = self._apply()["preview_sha256"]
+        for path in (self.repo / "other", root / "new"):
+            path.write_text("changed")
+            result = self._apply(dry=False, expect=preview, failure=True)
+            self.assertEqual(result["reason"], "preview_mismatch")
+            self.assertEqual(store.load_state("t1"), before)
+            self.assertFalse((self.repo / "new").exists())
+            preview = self._apply()["preview_sha256"]
+        self.assertTrue(self._apply(dry=False, expect=preview)["applied"])
+        self.assertEqual((self.repo / "new").read_text(), "changed")
 
     def test_stdin_binary_delivery_and_clean_committed_cleanup(self):
         root = Path(self._run_init(self.repo, worktree=True)["cwd"])
