@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import state
+from . import native, state, terminal
 from .acceptance import DECISIONS, cmd_finalize
 from .agents import AGENT_NAMES
 from .board import cmd_board
@@ -12,6 +12,7 @@ from .lifecycle import (
     cmd_doctor,
     cmd_init,
     cmd_list,
+    cmd_plan,
     cmd_prune,
     cmd_session,
 )
@@ -80,7 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (sp_attach, sp_finish):
         command.add_argument("task_id")
         command.set_defaults(func=cmd_session)
-    for command in (sp_init, sp_attach, sp_finish):
+    sp_plan = sub.add_parser("plan", help="Replace the ordered steps of an active session task")
+    sp_plan.add_argument("task_id")
+    sp_plan.add_argument("--done", action="append", default=[], metavar="STEP", help="Completed step (repeatable)")
+    sp_plan.add_argument("--doing", action="append", default=[], metavar="STEP", help="Current step (repeatable)")
+    sp_plan.add_argument("--next", action="append", default=[], metavar="STEP", help="Upcoming step (repeatable)")
+    sp_plan.set_defaults(func=cmd_plan)
+
+    for command in (sp_init, sp_attach, sp_finish, sp_plan):
         command.add_argument("--session", metavar="ID", help="Override the main session ID")
 
     sp_work = sub.add_parser("work", help="Dispatch implementation to worker agent (default: claude)")
@@ -229,9 +237,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp_list.set_defaults(func=cmd_list)
 
+    native.add_parser(sub)
+    bind = sub.add_parser("bind", help="Link a main session to a local Ghostty terminal")
+    bind.add_argument("--session", metavar="ID", help="Override the main session ID")
+    bind.add_argument("--terminal", nargs=2, metavar=("TTY", "PID"), help="Explicit foreground process")
+    bind.set_defaults(func=terminal.cmd_bind)
+    hook = sub.add_parser("panel-hook", help="Read a session or native subagent hook from stdin")
+    hook.set_defaults(func=native.cmd_hook)
+
     sp_board = sub.add_parser("board", help="Show active tasks in this main session, or all tasks outside a session")
     sp_board.add_argument("--details", action="store_true", help="Show full task IDs, paths and saved results")
     sp_board.add_argument("--watch", action="store_true", help="Refresh every 2 seconds until Ctrl-C")
+    sp_board.add_argument("--json", action="store_true",
+                          help="Print one structured JSON snapshot (mutually exclusive with --watch and --details)")
+    sp_board.add_argument("--log", metavar="TASK_ID", help="Include a short log preview for one visible JSON task")
     sp_board.set_defaults(func=cmd_board)
 
     sp_stats = sub.add_parser("stats", help="Show read-only aggregate statistics for recent tasks")
@@ -259,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
         scope.add_argument("--session", metavar="ID", help="Filter by main session ID")
         if query is sp_board:
             scope.add_argument("--all", action="store_true", help="Include all sessions and unassigned tasks")
+            scope.add_argument("--terminal", nargs=2, metavar=("TTY", "PID"),
+                               help="With --json, restrict to this bound Ghostty foreground process")
         query.add_argument("--include-finished", action="store_true", help="Include finished tasks in the session")
 
     return p

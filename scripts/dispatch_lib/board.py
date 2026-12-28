@@ -10,7 +10,8 @@ import time
 from typing import Optional
 import unicodedata
 
-from . import acceptance, lifecycle, progress, rounds, state, workspace
+from . import acceptance, lifecycle, process, progress, reporting, rounds, state, workspace
+from . import native, terminal as ghostty
 
 
 def _unresolved_apply(task: dict) -> Optional[str]:
@@ -229,6 +230,16 @@ def _status(task: dict, verify: dict, review: dict, stale: bool,
     return "idle", "已结束"
 
 
+def _saved_plan(task: dict) -> list[dict]:
+    steps = task.get("session_finished_plan" if lifecycle.session_finished(task) else "plan")
+    if isinstance(steps, list) and all(
+        isinstance(step, dict) and isinstance(step.get("title"), str) and step["title"].strip()
+        and step.get("status") in ("completed", "in_progress", "pending") for step in steps
+    ):
+        return steps
+    return []
+
+
 def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
     project = Path(str(task.get("cwd") or task.get("source_cwd") or "")).name
     row = dict(title=task.get("title") or task_id, project=project,
@@ -260,6 +271,21 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
         except ValueError:
             pass
     row["group"], row["status"] = _status(task, verify, review, stale, finalization)
+    # Main-session work can continue between CLI rounds, including before the first one.
+    steps = _saved_plan(task)
+    if steps and row["group"] not in ("active", "attention"):
+        statuses = {step["status"] for step in steps}
+        if lifecycle.session_finished(task):
+            if statuses == {"completed"}:
+                row["group"], row["status"] = "passed", "已完成"
+            else:
+                row["group"], row["status"] = "idle", "已结束"
+        elif "in_progress" in statuses:
+            row["group"], row["status"] = "active", "进行中"
+        elif "pending" in statuses:
+            row["group"], row["status"] = "idle", "待继续" if "completed" in statuses else "待开始"
+        elif not records:
+            row["status"] = "步骤完成"
     return row
 
 
@@ -310,16 +336,21 @@ def _overview(rows: list[dict], width: int, height: Optional[int], color: bool, 
     return "\n".join(lines)
 
 
-def _render(width: int, height: Optional[int] = None, *, details=False, color=False, watch=False,
-            session_id=None, include_finished=False) -> str:
-    now = datetime.now(timezone.utc)
-    rows = []
+def _saved_entries(session_id: Optional[str], include_finished: bool):
     for entry, task, supported in lifecycle.saved_tasks(session_id, include_finished=include_finished):
         if supported:
             try:
                 state.validate_task_id(entry.name)
             except SystemExit:
                 continue
+        yield entry, task, supported
+
+
+def _render(width: int, height: Optional[int] = None, *, details=False, color=False, watch=False,
+            session_id=None, include_finished=False) -> str:
+    now = datetime.now(timezone.utc)
+    rows = []
+    for entry, task, supported in _saved_entries(session_id, include_finished):
         if details:
             row = _wrap(_details(entry.name, task, supported, now), width)
         else:
@@ -346,8 +377,103 @@ def _render(width: int, height: Optional[int] = None, *, details=False, color=Fa
     return "\n".join(lines + footer)
 
 
+def _log_preview(folder: Path, record: dict) -> str:
+    role = record.get("role")
+    if role not in _ROLES or type(record.get("round")) is not int:
+        return ""
+    prefix = f"{role}-r{record['round']}"
+    pattern = prefix + ("-c*.*" if role == "verify" else ".*")
+    try:
+        candidates = [path for path in folder.glob(pattern)
+                      if path.suffix in (".stdout", ".stderr") and not path.is_symlink()
+                      and path.is_file() and path.stat().st_size]
+        if candidates:
+            latest = max(candidates, key=lambda path: path.stat().st_mtime_ns)
+            return process.read_tail_preview(latest, 1024)
+    except OSError:
+        pass
+    return ""
+
+
+def _plan(task: dict, row: dict, finished: bool) -> list[dict]:
+    steps = _saved_plan(task)
+    if steps:
+        result = []
+        for step in steps:
+            status = step["status"]
+            if finished and status != "completed":
+                status = "stopped"
+            elif row["group"] == "attention" and status == "in_progress":
+                status = "attention"
+            result.append({"title": step["title"], "status": status})
+        return result
+
+    # Older tasks have only their recorded rounds. A check passing does not close the task.
+    result = []
+    for record in task["rounds"]:
+        role = record["role"]
+        agent = _AGENTS.get(str(record.get("agent")))
+        title = _ROLES[role] + (f" · {agent}" if agent else "")
+        if record["status"] == "running":
+            status = "in_progress" if row["group"] == "active" else "attention"
+        elif record["status"] == "completed" and record["outcome"] in (None, "PASS"):
+            status = "completed"
+        else:
+            status = "attention"
+        result.append({"title": title, "status": status})
+    if not result and not finished and row["group"] != "attention":
+        result.append({"title": "开始执行", "status": "pending"})
+    return result
+
+
+def json_board(session_id: Optional[str], include_finished: bool = False, log_id: Optional[str] = None) -> dict:
+    now = datetime.now(timezone.utc)
+    tasks = native.rows(session_id, include_finished)
+    if session_id and include_finished:
+        for row in tasks:
+            row["finished"] = row["group"] != "active"
+    for entry, task, supported in _saved_entries(session_id, include_finished):
+        row = _summary(entry.name, task, supported, now)
+        records = task.get("rounds")
+        if supported and records and entry.name == log_id:
+            row["log"] = _log_preview(entry, records[-1])
+        if session_id and supported and (include_finished or task.get("plan")):
+            row["finished"] = lifecycle.session_finished(task)
+            row["plan"] = _plan(task, row, row["finished"])
+        row.update(
+            task_id=entry.name,
+            title=str(row["title"]),
+            main_session_id=task.get("main_session_id") if isinstance(task.get("main_session_id"), str) else None,
+            source_cwd=str(task.get("source_cwd") or task.get("cwd") or ""),
+            updated_at=str(task.get("updated_at") or ""),
+            round=len(records) if isinstance(records, list) else 0,
+        )
+        tasks.append(row)
+    tasks.sort(key=lambda row: (row["updated_at"], row["task_id"]), reverse=True)
+    return {"session_id": session_id, "tasks": tasks}
+
+
 def cmd_board(args: argparse.Namespace) -> None:
-    session_id = lifecycle.query_session(args)
+    if args.json and (args.watch or args.details):
+        raise SystemExit("--json is mutually exclusive with --watch and --details")
+    if args.log and not args.json:
+        raise SystemExit("--log requires --json")
+    if args.terminal:
+        if not args.json:
+            raise SystemExit("--terminal requires --json")
+        session_id = ghostty.resolve(*args.terminal)
+        if session_id is None:
+            reporting.emit({"session_id": None, "tasks": []})
+            return
+    else:
+        session_id = lifecycle.query_session(args)
+    if args.json:
+        snapshot = json_board(session_id, include_finished=args.include_finished, log_id=args.log)
+        # A new conversation may take over the same foreground process mid-scan.
+        if args.terminal and ghostty.resolve(*args.terminal) != session_id:
+            snapshot = {"session_id": None, "tasks": []}
+        reporting.emit(snapshot)
+        return
     terminal = sys.stdout.isatty()
     interactive = terminal and os.getenv("TERM") != "dumb"
     redraw = args.watch and interactive

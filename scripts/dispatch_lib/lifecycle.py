@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from . import agents, reporting, state as store, workspace, worktree
+from . import agents, reporting, state as store, terminal, workspace, worktree
 from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
 from .reporting import cmd_diff, cmd_report, cmd_resume, cmd_status
 
@@ -372,6 +372,7 @@ def cmd_init(args: argparse.Namespace) -> None:
                 _rollback_init(repo_root, tdir, phase, created_files)
                 raise
 
+    terminal.register(session_id)
     summary = {key: value for key, value in state.items() if key not in ("baseline", "rounds")}
     summary.update(task_dir=str(tdir), is_git=baseline["is_git"], base_head=baseline["head"],
                    pre_dirty_count=len(baseline["files"]) if baseline["is_git"] else 0,
@@ -396,7 +397,7 @@ def _parse_iso_utc(raw: str) -> Optional[datetime]:
         return None
 
 
-def _session_finished(task: dict) -> bool:
+def session_finished(task: dict) -> bool:
     finished = task.get("session_finished_round")
     return type(finished) is int and finished == len(task["rounds"])
 
@@ -451,7 +452,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
                     if _has_uncleaned_worktree(entry, st):
                         skipped_active.append(tid)
                         continue
-                    if st.get("main_session_id") and not _session_finished(st):
+                    if st.get("main_session_id") and not session_finished(st):
                         skipped_sessions.append(tid)
                         continue
 
@@ -478,6 +479,29 @@ def cmd_prune(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_plan(args: argparse.Namespace) -> None:
+    store.check_recursion_guard(args.allow_nested)
+    session_id = store.main_session_id(args.session, required=True)
+    steps = [
+        {"title": title.strip(), "status": status}
+        for status, titles in (("completed", args.done), ("in_progress", args.doing), ("pending", args.next))
+        for title in titles
+    ]
+    if not steps or any(not step["title"] for step in steps):
+        raise SystemExit("Supply non-empty steps with --done, --doing or --next.")
+    with store.task_lock(args.task_id):
+        task = store.load_state(args.task_id)
+        if task.get("main_session_id") != session_id:
+            raise SystemExit("Task does not belong to this main session.")
+        if session_finished(task):
+            raise SystemExit("Cannot update the plan of a finished task.")
+        if task.get("plan") != steps:
+            task["plan"] = steps
+            store.save_state(task)
+    terminal.register(session_id)
+    reporting.emit({"task_id": args.task_id, "main_session_id": session_id, "plan": steps})
+
+
 def cmd_session(args: argparse.Namespace) -> None:
     store.check_recursion_guard(args.allow_nested)
     session_id = store.main_session_id(args.session, required=True)
@@ -490,12 +514,19 @@ def cmd_session(args: argparse.Namespace) -> None:
             if owner != session_id or "session_finished_round" in task:
                 task["main_session_id"] = session_id
                 task.pop("session_finished_round", None)
+                task.pop("session_finished_plan", None)
                 store.save_state(task)
         elif owner != session_id:
             raise SystemExit("Task does not belong to this main session.")
-        elif not _session_finished(task):
+        elif not session_finished(task):
             task["session_finished_round"] = len(task["rounds"])
+            # Reopening a task must not revive a previous session's pending steps.
+            task.pop("session_finished_plan", None)
+            if "plan" in task:
+                task["session_finished_plan"] = task.pop("plan")
             store.save_state(task)
+    if args.command == "attach":
+        terminal.register(session_id)
     reporting.emit({"task_id": args.task_id, "main_session_id": session_id, "finished": args.command == "finish"})
 
 
@@ -525,7 +556,7 @@ def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = Fa
                 continue
             if supported:
                 store.validate_state(state, entry.name)
-                if session_id and not include_finished and _session_finished(state):
+                if session_id and not include_finished and session_finished(state):
                     continue
         except (OSError, ValueError, RecursionError):
             continue

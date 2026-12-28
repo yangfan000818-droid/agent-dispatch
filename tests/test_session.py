@@ -115,6 +115,66 @@ class TestMainSession(DispatchTestBase):
         self.command("verify", "alpha", "--cmd", "true")
         self.assertEqual(self.ids("--current-session"), {"alpha"})
 
+    def test_plan_replacement_ownership_and_reopening(self):
+        self.init("alpha")
+        self.command("plan", "alpha", "--doing", "设计", "--next", "旧步骤")
+        self.command("plan", "alpha", "--done", " 设计 ", "--doing", "开发", "--doing", "补文档",
+                     "--next", "验收", "--next", "发布")
+        task, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertFalse(task["finished"])
+        overview, = board.json_board(None)["tasks"]
+        self.assertEqual((overview["group"], overview["status"]), ("active", "进行中"))
+        self.assertNotIn("plan", overview)
+        self.assertEqual([s["title"] for s in task["plan"]], ["设计", "开发", "补文档", "验收", "发布"])
+        self.assertEqual([s["status"] for s in task["plan"]],
+                         ["completed", "in_progress", "in_progress", "pending", "pending"])
+        before = state.load_state("alpha")
+        for args in ((), ("--doing", "  "), ("--next", "wrong", "--session", "thread-b")):
+            with self.assertRaises(SystemExit):
+                self.command("plan", "alpha", *args)
+        with state.task_lock("alpha"), self.assertRaises(state.LockContentionError):
+            self.command("plan", "alpha", "--doing", "busy")
+        self.assertEqual(state.load_state("alpha"), before)
+        self.command("finish", "alpha")
+        with self.assertRaises(SystemExit):
+            self.command("plan", "alpha", "--doing", "late")
+        self.assertEqual(board.json_board("thread-a")["tasks"], [])
+        closed, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertTrue(closed["finished"])
+        self.assertEqual((closed["group"], closed["status"]), ("idle", "已结束"))
+        self.assertEqual([s["status"] for s in closed["plan"]], ["completed"] + ["stopped"] * 4)
+        self.command("verify", "alpha", "--cmd", "true")
+        reopened, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertFalse(reopened["finished"])
+        self.assertEqual(reopened["plan"], [{"title": "验证", "status": "completed"}])
+        self.command("finish", "alpha")
+        self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"], reopened["plan"])
+
+    def test_plan_falls_back_to_rounds_and_flags_failed_steps(self):
+        self.init("alpha")
+        task = state.load_state("alpha")
+        task["plan"] = [{"title": "invalid", "status": "unknown"}]
+        task["rounds"] = [
+            dict(round=1, role="work", status="completed", outcome="PASS", agent="codex", observation={}),
+            dict(round=2, role="verify", status="running", outcome=None, observation={}),
+        ]
+        state.save_state(task)
+        self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"], [
+            {"title": "执行 · Codex", "status": "completed"},
+            {"title": "验证", "status": "in_progress"},
+        ])
+        # The task header names the current CLI round. The graph shows the user's plan.
+        task["plan"] = [{"title": "检查分屏", "status": "in_progress"}]
+        state.save_state(task)
+        running, = board.json_board("thread-a", True)["tasks"]
+        self.assertEqual((running["group"], running["status"]), ("active", "验证中"))
+        self.assertEqual(running["plan"], task["plan"])
+        task["rounds"][-1].update(status="completed", outcome="FAIL")
+        state.save_state(task)
+        self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"][-1]["status"], "attention")
+        self.command("plan", "alpha", "--done", "执行", "--doing", "验证")
+        self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"][-1]["status"], "attention")
+
     def test_prune_protects_active_and_reopened_sessions_across_owners(self):
         self.init("active", "--session", "thread-b")
         self.init("reopened")
@@ -133,10 +193,12 @@ class TestMainSession(DispatchTestBase):
         self.init("alpha")
         for target in ("thread-a", "thread-b"):
             with self.subTest(target=target):
+                self.command("plan", "alpha", "--next", "previous")
                 self.command("finish", "alpha")
                 self.assertNotIn("alpha", self.command("board"))
                 with mock.patch.dict(os.environ, CODEX_THREAD_ID=target):
                     self.command("attach", "alpha")
+                    self.assertNotIn("session_finished_plan", state.load_state("alpha"))
                     self.assertNotIn("session_finished_round", state.load_state("alpha"))
                     self.assertEqual(self.ids("--current-session"), {"alpha"})
                     self.assertIn("alpha", self.command("board", "--current-session"))

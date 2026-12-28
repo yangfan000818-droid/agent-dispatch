@@ -44,8 +44,10 @@ description: >-
 ## 主会话进度
 
 - `dispatch init` 自动按主会话归组。宿主未提供稳定标识时，在主会话首次派发时生成并记住一个唯一标识，后续每次调用都传同一个 `AGENT_DISPATCH_SESSION_ID`。仅在明确接手其他会话或旧任务时执行 `dispatch attach TASK_ID`，只读查看用 `dispatch resume TASK_ID`。
+- 使用 Ghostty 任务面板时，主会话在多步骤任务立项后、步骤切换时、`finish` 前用 `dispatch plan TASK_ID --done '已完成的步骤' --doing '正在做的步骤' --next '接下来的步骤'` 更新流程图。每次提交该任务的完整步骤，按顺序重复相应参数，省略空组。用简短的工作目标描述实际计划。各并行任务分别更新，运行轮次持锁时等本轮结束再更新。
 - 用户询问进度或主动汇报时，默认直接在对话中只列本次会话仍在编排的任务，简述当前步骤、执行者、阻塞点和下一步。验证、复核和等待处理的任务也算在内。没有进行中的任务时直接说明。
 - 脚本任务先用 `dispatch list --current-session` 获取任务 ID，按需用 `dispatch board --current-session` 看进度或用 `dispatch status TASK_ID` 核对轮次。原生轮次按本次会话的宿主记录补充。仅在用户明确要求时扩大到已结束任务、历史记录或全局看板。
+- 用户使用 Ghostty 面板时，主会话可用 `dispatch bind --session SID` 关联当前终端。宿主已配置 `panel-hook` 时由事件登记原生任务。需要手动登记时，在原生子会话启动后执行 `dispatch native ID --status running --title '简短标题' --session SID`，结束时用同一 ID 和 SID 更新为 `completed`、`failed` 或 `cancelled`。面板记录仅供显示，实际结论按宿主记录核对。
 - 终审交付或明确结束编排时执行 `dispatch finish TASK_ID`。仍待复核、返工或用户处理时保留在本次会话中。[会话筛选和接手规则](references/advanced.md#主会话归组)见进阶参考。
 - 回顾使用情况时用 `dispatch stats --days 7`，按需加 `--current-session`。查看已回灌工作树积压时，逐个用 `dispatch cleanup TASK_ID --dry-run` 核实。
 

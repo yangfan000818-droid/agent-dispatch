@@ -276,3 +276,118 @@ class TestBoard(DispatchTestBase):
             colored = self.query("board", width=120, tty=True)
         self.assertIn("\x1b[", colored)
         self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", colored), self.query("board", width=120))
+
+    def json_query(self, *argv, width=300, height=24, tty=False):
+        return json.loads(self.query("board", "--json", *argv, width=width, height=height, tty=tty))
+
+    def test_json_board_filters_sessions_in_same_directory(self):
+        for task_id, session, stamp in (
+            ("alpha", "session-a", "2026-01-01T00:00:01Z"),
+            ("beta", "session-b", "2026-01-01T00:00:02Z"),
+            ("unassigned", None, "2026-01-01T00:00:03Z"),
+        ):
+            with mock.patch.object(state, "utc_now", return_value=stamp):
+                self._run_init(self.repo, task_id=task_id)
+                if session is not None:
+                    task = state.load_state(task_id)
+                    task["main_session_id"] = session
+                    state.save_state(task)
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="session-a"):
+            default = self.json_query()
+            current = self.json_query("--current-session")
+            explicit = self.json_query("--session", "session-b")
+            every = self.json_query("--all")
+        self.assertEqual(default["session_id"], "session-a")
+        self.assertEqual(current, default)
+        self.assertEqual([item["task_id"] for item in default["tasks"]], ["alpha"])
+        self.assertEqual(explicit["session_id"], "session-b")
+        self.assertEqual([item["task_id"] for item in explicit["tasks"]], ["beta"])
+        self.assertIsNone(every["session_id"])
+        self.assertEqual([item["task_id"] for item in every["tasks"]], ["unassigned", "beta", "alpha"])
+        alpha = default["tasks"][0]
+        self.assertEqual(alpha["main_session_id"], "session-a")
+        self.assertEqual(alpha["source_cwd"], str(self.repo.resolve()))
+        self.assertEqual(alpha["project"], "project")
+        self.assertEqual(alpha["round"], 0)
+        self.assertEqual(set(alpha), {
+            "task_id", "main_session_id", "source_cwd", "updated_at", "round",
+            "title", "project", "group", "status", "step", "verify", "review", "finalization", "age",
+        })
+        self.assertIsNone(every["tasks"][0]["main_session_id"])
+
+    def test_json_board_finished_tasks_and_empty(self):
+        self.assertEqual(board.json_board(None), {"session_id": None, "tasks": []})
+        self.assertEqual(self.json_query("--session", "missing"), {"session_id": "missing", "tasks": []})
+        for task_id, stamp in (("active", "2026-01-01T00:00:01Z"), ("done", "2026-01-01T00:00:02Z")):
+            with mock.patch.object(state, "utc_now", return_value=stamp):
+                self._run_init(self.repo, task_id=task_id)
+                task = state.load_state(task_id)
+                task["main_session_id"] = "session-a"
+                if task_id == "done":
+                    task["rounds"] = [dict(round=1, role="verify", status="completed", outcome="PASS",
+                                           observation={})]
+                    task["session_finished_round"] = 1
+                state.save_state(task)
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="session-a"):
+            active = self.json_query()
+            finished = self.json_query("--include-finished")
+        self.assertEqual([item["task_id"] for item in active["tasks"]], ["active"])
+        self.assertEqual([item["task_id"] for item in finished["tasks"]], ["done", "active"])
+        done = finished["tasks"][0]
+        self.assertEqual(done["round"], 1)
+        self.assertEqual(done["status"], "验证通过")
+        self.assertEqual(done["verify"], "通过")
+        self.assertEqual(finished["session_id"], "session-a")
+
+    def test_json_board_ignores_terminal_width_and_legacy_fallback(self):
+        task = self.running_task()
+        narrow = self.query("board", "--json", width=16, tty=True)
+        wide = self.query("board", "--json", width=300, tty=False)
+        self.assertEqual(narrow, wide)
+        self.assertNotIn("\x1b", narrow)
+        item, = json.loads(narrow)["tasks"]
+        self.assertEqual(item["task_id"], "t1")
+        self.assertEqual(item["title"], task["title"])
+        self.assertEqual(item["round"], 3)
+        self.assertEqual(item["step"], "AGY / 返工")
+        self.assertEqual(item["status"], "返工中")
+        self.assertEqual(item["group"], "active")
+        self.assertEqual(item["verify"], "-")
+        self.assertEqual(item["review"], "-")
+        self.assertIsNone(item["main_session_id"])
+        self.assertEqual(item["source_cwd"], str(self.repo.resolve()))
+
+    def test_json_board_legacy_falls_back_to_cwd(self):
+        legacy = self.state_home / "legacy"
+        legacy.mkdir()
+        (legacy / "state.json").write_text(json.dumps({"title": "Old task", "cwd": "/tmp/only-cwd"}))
+        old, = self.json_query()["tasks"]
+        self.assertEqual(old["task_id"], "legacy")
+        self.assertEqual(old["title"], "Old task")
+        self.assertEqual(old["source_cwd"], "/tmp/only-cwd")
+        self.assertEqual(old["updated_at"], "")
+        self.assertEqual(old["round"], 0)
+        self.assertEqual(old["status"], "旧版")
+        self.assertEqual(old["group"], "idle")
+        self.assertIsNone(old["main_session_id"])
+
+    def test_json_board_rejects_watch_and_details(self):
+        self.running_task()
+        for argv in (("--json", "--watch"), ("--watch", "--json"),
+                     ("--json", "--details"), ("--details", "--json")):
+            with self.subTest(argv=argv):
+                with self.assertRaisesRegex(SystemExit, "mutually exclusive"):
+                    self.query("board", *argv)
+
+    def test_json_log_requires_visible_task_and_skips_links(self):
+        task = self.running_task()
+        task["main_session_id"] = "one"
+        state.save_state(task)
+        directory = self.state_home / "t1"
+        (directory / "rework-r3.stdout").write_text("current token=private-value")
+        (directory / "rework-r3.stderr").symlink_to(directory / "state.json")
+        self.assertNotIn("log", self.json_query("--session", "one")["tasks"][0])
+        with mock.patch.object(board.process, "read_tail_preview", side_effect=AssertionError):
+            self.assertEqual(self.json_query("--session", "other", "--log", "t1")["tasks"], [])
+        preview = self.json_query("--session", "one", "--log", "t1")["tasks"][0]["log"]
+        self.assertEqual(preview, "current token=[REDACTED]")

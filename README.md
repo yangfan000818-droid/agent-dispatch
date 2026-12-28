@@ -20,6 +20,63 @@
 
 ---
 
+## Ghostty 会话面板（macOS）
+
+使用支持 Agent Dispatch 的 GSToolbar 时，点击 Ghostty 标题栏最右侧的「任务」显示或隐藏面板。点击面板外部，或切换标签页、焦点分屏、窗口、应用或 macOS 桌面时，面板自动关闭。按钮和工具栏一起随 Ghostty 启停。工具栏构建时会从本仓库的 `macos/` 编译面板并打包任务脚本。
+
+也可在仓库根目录构建并单独打开面板。需要 macOS 13 或更高版本、Ghostty 1.4、Xcode Command Line Tools 提供的 Swift 和 Python 3。
+
+```sh
+bash macos/build.sh
+open ".tmp/Dispatch Panel.app"
+```
+
+首次打开时允许 GSToolbar 或独立运行的 Dispatch Panel 自动化访问 Ghostty。面板每半秒检查当前窗口、标签页和焦点分屏，任务约每两秒更新。面板显示已保存的结果，现场核验用 `dispatch status TASK_ID --refresh`。
+
+- **跟随当前会话**（默认）。新版 `init`、`attach` 和 `native --status running` 会尝试关联调用方的终端。面板同时核对设备名、前台进程和启动时间，再按主会话 ID 筛选。同目录的其他会话各自独立。未关联时显示空面板。
+- **固定当前会话**。切换窗口或分屏后，再次打开面板仍显示固定会话。通过顶部菜单切回跟随。
+- **全部任务**。包含历史记录。后台服务、旧版脚本或远程工具可能缺少本机终端信息。先在 Ghostty 选中目标分屏，再从面板的全部任务中搜索项目、任务或会话 ID，展开一条任务，点「关联到当前分屏」。该操作只更新面板映射。前台进程退出后映射失效。
+
+应用内置构建时的脚本副本。更新源码后退出应用，重新构建并打开。默认读取 `~/.cache/agent-dispatch`。若 CLI 使用自定义目录，请在启动应用时也传入相同的绝对路径，例如 `open --env AGENT_DISPATCH_HOME=/path/to/state ".tmp/Dispatch Panel.app"`。
+
+### 会话任务流程图
+
+跟随或固定会话时，点击带箭头的任务标题可展开或收起流程图。绿勾表示已完成，青色高亮表示进行中，第一个待办标为「下一步」。已结束的任务排在下方。没有进行中的编排时，面板默认展示最近结束的任务流程。
+
+主会话在立项后用 `plan` 记录实际步骤。每次更新都替换这项任务的完整计划，三种参数均可重复或省略，至少提供一个步骤。
+
+```sh
+python3 scripts/dispatch.py plan "$id" --done '确认需求' --doing '实现界面' --next '验证交互' --next '交付'
+python3 scripts/dispatch.py board --json --current-session --include-finished
+```
+
+在 `finish` 前更新最后一次进度。结束时仍在进行或等待的步骤会显示为「未完成」。旧任务按已保存的轮次展示，原生子任务显示宿主登记的状态。
+
+### 同一个终端进程切换会话与原生子任务
+
+在同一个前台进程内新建或恢复会话时，宿主可以在会话开始时执行 `python3 /绝对路径/scripts/dispatch.py bind --session SID`。缺少这一步时，面板在新会话首次立项、接手任务或手动关联后切换。
+
+支持相应命令 Hook 的宿主也可将以下事件接到 `panel-hook`。例如将下列条目合并到 Codex 的 `hooks.json`，把 `/path/to/agent-dispatch` 替换为本仓库的绝对路径，并在宿主中启用。会话事件更新终端映射，子任务事件记录启动和结束。子任务使用父会话 ID。自动关联需要 Hook 能追溯到运行在 Ghostty 中的前台进程。
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 -B '/path/to/agent-dispatch/scripts/dispatch.py' panel-hook"}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 -B '/path/to/agent-dispatch/scripts/dispatch.py' panel-hook"}]}],
+    "SubagentStart": [{"hooks": [{"type": "command", "command": "python3 -B '/path/to/agent-dispatch/scripts/dispatch.py' panel-hook"}]}],
+    "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 -B '/path/to/agent-dispatch/scripts/dispatch.py' panel-hook"}]}]
+  }
+}
+```
+
+也可以由主会话显式登记。原生记录单独存于状态目录的 `.native/`，供面板和 JSON 看板使用。运行中记录默认可见，结束后通过 `--include-finished` 查看。
+
+```sh
+python3 scripts/dispatch.py native agent-123 --session demo --status running --title '检查筛选条件' --agent Codex
+python3 scripts/dispatch.py board --json --session demo
+python3 scripts/dispatch.py native agent-123 --session demo --status completed
+```
+
 ## 三个核心角色
 
 | 角色 | 职责 |
