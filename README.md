@@ -33,11 +33,13 @@ open ".tmp/Dispatch Panel.app"
 
 首次打开时允许 GSToolbar 或独立运行的 Dispatch Panel 自动化访问 Ghostty。面板每半秒检查当前窗口、标签页和焦点分屏，任务约每两秒更新。面板显示已保存的结果，现场核验用 `dispatch status TASK_ID --refresh`。
 
-- **跟随当前会话**（默认）。新版 `init`、`attach` 和 `native --status running` 会尝试关联调用方的终端。面板同时核对设备名、前台进程和启动时间，再按主会话 ID 筛选。同目录的其他会话各自独立。未关联时显示空面板。
+- **跟随当前会话**（默认）。`init`、`plan`、`attach` 和 `native --status running` 会尝试关联调用方的终端。面板同时核对设备名、前台进程和启动时间，再按主会话 ID 筛选。同目录的其他会话各自独立。未关联时显示空面板。
 - **固定当前会话**。切换窗口或分屏后，再次打开面板仍显示固定会话。通过顶部菜单切回跟随。
 - **全部任务**。包含历史记录。后台服务、旧版脚本或远程工具可能缺少本机终端信息。先在 Ghostty 选中目标分屏，再从面板的全部任务中搜索项目、任务或会话 ID，展开一条任务，点「关联到当前分屏」。该操作只更新面板映射。前台进程退出后映射失效。
 
 应用内置构建时的脚本副本。更新源码后退出应用，重新构建并打开。默认读取 `~/.cache/agent-dispatch`。若 CLI 使用自定义目录，请在启动应用时也传入相同的绝对路径，例如 `open --env AGENT_DISPATCH_HOME=/path/to/state ".tmp/Dispatch Panel.app"`。
+
+Codex 后台服务执行派发命令时，脚本可能无法从父进程找到终端。此时脚本按当前会话 ID 只读查询 Codex 本地索引，结合 Ghostty 的完整标题「会话名称 | 项目目录名」、工作目录和前台 Codex 进程核对分屏。首次查询可能需要允许派发进程自动化访问 Ghostty。同项目会话重名、标题自定义、索引不可用或关联冲突时，任务照常保存，命令会提示通过「全部任务」手动关联。
 
 ### 会话任务流程图
 
@@ -54,7 +56,7 @@ python3 scripts/dispatch.py board --json --current-session --include-finished
 
 ### 同一个终端进程切换会话与原生子任务
 
-在同一个前台进程内新建或恢复会话时，宿主可以在会话开始时执行 `python3 /绝对路径/scripts/dispatch.py bind --session SID`。缺少这一步时，面板在新会话首次立项、接手任务或手动关联后切换。
+在同一个前台进程内新建或恢复会话时，宿主可以在会话开始时执行 `python3 /绝对路径/scripts/dispatch.py bind --session SID`。能追溯到该终端的前台命令也会在立项、更新计划或接手任务时切换关联。Codex 后台派发可更新同一分屏上由它自动建立的关联。手动关联和旧版关联需要在面板里手动切换。
 
 支持相应命令 Hook 的宿主也可将以下事件接到 `panel-hook`。例如将下列条目合并到 Codex 的 `hooks.json`，把 `/path/to/agent-dispatch` 替换为本仓库的绝对路径，并在宿主中启用。会话事件更新终端映射，子任务事件记录启动和结束。子任务使用父会话 ID。自动关联需要 Hook 能追溯到运行在 Ghostty 中的前台进程。
 

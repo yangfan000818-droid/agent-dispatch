@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 from unittest import mock
 
 from support import DispatchTestBase
-from dispatch_lib import cli, native, terminal
+from dispatch_lib import cli, codex_terminal, native, terminal
 
 
 class TestTerminal(DispatchTestBase):
@@ -35,6 +37,148 @@ class TestTerminal(DispatchTestBase):
 
     def snapshot(self, proc):
         return json.loads(self.command("board", "--json", "--terminal", proc.tty, str(proc.pid)))
+
+    def detached_codex(self):
+        self.project = self.tmp_path / "repo"
+        self.project.mkdir()
+        self.db = self.tmp_path / "state_5.sqlite"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE threads (id TEXT, cwd TEXT, name TEXT, archived INT, originator TEXT)")
+            db.executemany("INSERT INTO threads VALUES (?, ?, ?, 0, 'codex-tui')",
+                           [("one", str(self.project), "甲"), ("two", str(self.project), "乙")])
+        self.panes = []
+        for proc, name in ((self.a, "甲"), (self.b, "乙")):
+            self.processes[proc.pid] = proc._replace(command="codex")
+            self.panes.append(dict(id=name, tty=proc.tty, pid=proc.pid, name=f"⠧ {name} | repo",
+                                   workingDirectory=str(self.project), nameOverride=""))
+        for patch in (
+            mock.patch.dict(os.environ, CODEX_THREAD_ID="one", CODEX_SESSION_ID="", GHOSTTY_SURFACE_ID="stale"),
+            mock.patch.object(os, "getppid", return_value=800),
+            mock.patch.object(codex_terminal, "_state_database", return_value=self.db),
+            mock.patch.object(codex_terminal, "_panes", return_value=self.panes),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_detached_codex_same_project_keeps_separate_plans_and_history(self):
+        self.detached_codex()
+        with redirect_stderr(io.StringIO()) as errors:
+            for session in ("one", "two"):
+                with mock.patch.dict(os.environ, CODEX_THREAD_ID=session):
+                    self.command("init", "--cwd", str(self.project), "--task-id", session,
+                                 "--title", session, "--spec", "demo")
+                    self.command("plan", session, "--doing", session)
+            self.panes.reverse()
+            self.command("plan", "one", "--done", "first")
+            self.command("finish", "one")
+        self.assertEqual(errors.getvalue(), "")
+        first = json.loads(self.command("board", "--json", "--terminal", self.a.tty, "630", "--include-finished"))
+        self.assertEqual(first["session_id"], "one")
+        task, = first["tasks"]
+        self.assertTrue(task["finished"])
+        self.assertEqual(task["plan"], [{"status": "completed", "title": "first"}])
+        other, = self.snapshot(self.b)["tasks"]
+        self.assertEqual(other["task_id"], "two")
+
+    def test_detached_codex_refuses_ambiguous_or_unverified_panes(self):
+        self.detached_codex()
+        pane, other = self.panes
+        cases = ([], [pane, dict(other, name=pane["name"])], [dict(pane, nameOverride="甲 | repo")],
+                 [dict(pane, workingDirectory="/other/repo")], [dict(pane, pid=self.b.pid)],
+                 [dict(pane, name="甲的其他任务 | repo")])
+        for panes in cases:
+            with self.subTest(panes=panes), mock.patch.object(codex_terminal, "_panes", return_value=panes):
+                with redirect_stderr(io.StringIO()) as errors:
+                    terminal.register("one")
+                self.assertIn("Ghostty", errors.getvalue())
+        self.processes[self.a.pid] = self.a._replace(command="zsh")
+        with redirect_stderr(io.StringIO()):
+            terminal.register("one")
+        self.assertFalse(terminal._path(self.a.tty).exists())
+        self.assertFalse(terminal._path(self.b.tty).exists())
+
+    def test_detached_codex_duplicate_name_and_query_failure_keep_task(self):
+        self.detached_codex()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET name='甲' WHERE id='two'")
+        with redirect_stderr(io.StringIO()) as errors:
+            saved = json.loads(self.command("init", "--cwd", str(self.project), "--task-id", "demo",
+                                            "--title", "demo", "--spec", "test"))
+        self.assertEqual(saved["main_session_id"], "one")
+        self.assertIn("任务已保存", errors.getvalue())
+        codex_terminal._panes.assert_not_called()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET name='乙' WHERE id='two'")
+        codex_terminal._panes.side_effect = subprocess.TimeoutExpired("osascript", 2)
+        with redirect_stderr(io.StringIO()) as errors:
+            updated = json.loads(self.command("plan", "demo", "--doing", "check"))
+        self.assertEqual(updated["plan"][0]["title"], "check")
+        self.assertIn("关联到当前分屏", errors.getvalue())
+        self.assertFalse(terminal._path(self.a.tty).exists())
+
+    def test_detached_codex_rechecks_process_and_preserves_manual_binding(self):
+        self.detached_codex()
+        proc = self.processes[self.a.pid]
+        with mock.patch.object(terminal, "_process", side_effect=[None, proc, proc._replace(started="new")]):
+            with redirect_stderr(io.StringIO()):
+                terminal.register("one")
+        self.assertFalse(terminal._path(self.a.tty).exists())
+        self.command("bind", "--terminal", self.a.tty, "630", "--session", "manual")
+        with redirect_stderr(io.StringIO()) as errors:
+            terminal.register("one")
+        self.assertIn("Ghostty", errors.getvalue())
+        self.assertEqual(self.snapshot(self.a)["session_id"], "manual")
+
+    def test_detached_codex_rejects_session_mismatch_and_pane_reuse(self):
+        self.detached_codex()
+        with redirect_stderr(io.StringIO()):
+            terminal.register("two")
+            codex_terminal._panes.assert_not_called()
+            replacement = dict(self.panes[0], id="replacement")
+            codex_terminal._panes.side_effect = [self.panes, [replacement]]
+            terminal.register("one")
+        self.assertFalse(terminal._path(self.a.tty).exists())
+        self.assertFalse(terminal._path(self.b.tty).exists())
+
+    def test_detached_bind_and_registration_without_surface_id(self):
+        self.detached_codex()
+        self.command("bind", "--session", "one")
+        self.assertEqual(self.snapshot(self.a)["session_id"], "one")
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="two"):
+            os.environ.pop("GHOSTTY_SURFACE_ID", None)
+            os.environ.pop("TERM_PROGRAM", None)
+            with redirect_stderr(io.StringIO()) as errors:
+                terminal.register("two")
+            self.assertEqual(errors.getvalue(), "")
+            self.panes.clear()
+            for program in ("", "Ghostty"):
+                with mock.patch.dict(os.environ, TERM_PROGRAM=program), redirect_stderr(io.StringIO()) as errors:
+                    terminal.register("two")
+                self.assertIn("任务已保存", errors.getvalue())
+        self.assertEqual(self.snapshot(self.b)["session_id"], "two")
+        with self.assertRaisesRegex(SystemExit, "foreground"):
+            self.command("bind", "--terminal", self.b.tty, "630", "--session", "one")
+
+    def test_detached_thread_switch_only_replaces_same_surface_automatic_binding(self):
+        self.detached_codex()
+        terminal.register("one")
+        pane, other = self.panes
+        self.panes[:] = [dict(pane, name=other["name"], id="different")]
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="two"):
+            with redirect_stderr(io.StringIO()) as errors:
+                terminal.register("two")
+            self.assertIn("Ghostty", errors.getvalue())
+            self.assertEqual(self.snapshot(self.a)["session_id"], "one")
+            self.panes[0]["id"] = pane["id"]
+            terminal.register("two")
+            self.assertEqual(self.snapshot(self.a)["session_id"], "two")
+            self.command("bind", "--session", "two")
+            terminal.register("two")
+        self.panes[:] = [pane]
+        with redirect_stderr(io.StringIO()) as errors:
+            terminal.register("one")
+        self.assertIn("Ghostty", errors.getvalue())
+        self.assertEqual(self.snapshot(self.a)["session_id"], "two")
 
     def test_focus_filters_same_project_and_missing_binding_fails_closed(self):
         project = self.tmp_path / "repo"

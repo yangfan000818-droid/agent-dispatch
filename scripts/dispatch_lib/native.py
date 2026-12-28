@@ -224,7 +224,7 @@ def cmd_hook(args: argparse.Namespace) -> None:
         return
     session = state.main_session_id(os.getenv("AGENT_DISPATCH_SESSION_ID") or sid)
     if name in ("SessionStart", "UserPromptSubmit"):
-        terminal.register(session)
+        terminal.register(session, notify=False)
     elif name in ("SubagentStart", "SubagentStop"):
         agent_id = event.get("agent_id")
         if not isinstance(agent_id, str) or not state.TASK_ID_RE.fullmatch(agent_id):
