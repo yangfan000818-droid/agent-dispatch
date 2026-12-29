@@ -48,7 +48,11 @@ final class DispatchPanel: NSObject, NSWindowDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         for monitor in clickMonitors { NSEvent.removeMonitor(monitor) }
         clickMonitors.removeAll()
-        panel.parent?.removeChildWindow(panel)
+        if let toolbar = panel.parent {
+            // Hide the child while it still belongs to the outgoing Space.
+            panel.orderOut(nil)
+            toolbar.removeChildWindow(panel)
+        }
         store.stop()
     }
 
@@ -62,6 +66,9 @@ final class DispatchPanel: NSObject, NSWindowDelegate {
             return
         }
         guard let area = toolbar.screen?.visibleFrame else { return }
+        // A detached all-Spaces panel can flash on the incoming desktop during close.
+        panel.collectionBehavior = toolbar.collectionBehavior
+        panel.animationBehavior = .none
         toolbar.addChildWindow(panel, ordered: .above)
         position(below: toolbar, in: area)
         show()
