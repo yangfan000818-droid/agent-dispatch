@@ -739,3 +739,6 @@ flowchart TD
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
 ```
+
+- 运行单个测试文件：`python3 -m unittest tests/test_xxx.py`。
+- 在 macOS 上单独运行 Swift 面板测试：`python3 -m unittest tests/test_macos_panel.py`。

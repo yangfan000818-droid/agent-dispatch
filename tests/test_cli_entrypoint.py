@@ -47,7 +47,7 @@ class IsolatedProcessTest(unittest.TestCase):
         self.project.mkdir()
         self.env = dict(os.environ, AGENT_DISPATCH_HOME=str(self.home),
                         AGENT_DISPATCH_SESSION_ID="panel-tests", AGENT_DISPATCH_DEPTH="0",
-                        PYTHONDONTWRITEBYTECODE="1", CLANG_MODULE_CACHE_PATH=str(self.root / "modules"))
+                        PYTHONDONTWRITEBYTECODE="1")
         for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID",
                     "ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID",
                     "GHOSTTY_SURFACE_ID", "TERM_PROGRAM", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
@@ -189,25 +189,3 @@ case "$1" in */.copy-resources.*/new/resources) kill -TERM "$PPID" ;; esac
                         self.assertEqual(old.read_text(encoding="utf-8"), name)
                 else:
                     self.assertEqual(list(dest.iterdir()), [])
-
-
-class TestMacOSPanel(IsolatedProcessTest):
-    def swiftc(self, *args):
-        self.invoke("xcrun", "swiftc", *args, timeout=180)
-
-    @unittest.skipUnless(sys.platform == "darwin", "macOS Swift and AppKit required")
-    def test_typecheck_panel(self):
-        self.swiftc("-typecheck", "-parse-as-library", "-target", f"{os.uname().machine}-apple-macosx13.0",
-                    *sorted((SKILL_DIR / "macos").glob("*.swift")))
-
-    @unittest.skipUnless(sys.platform == "darwin", "macOS Swift and AppKit required")
-    def test_panel_behavior(self):
-        self.init_task("panel-task")
-        self.dispatch("plan", "panel-task", "--done", "Inspect", "--doing", "Test", "--next", "Deliver")
-        self.dispatch("native", "helper", "--status", "running", "--title", "Helper", "--cwd", self.project)
-        snapshot = self.root / "board.json"
-        snapshot.write_bytes(self.dispatch("board", "--json", "--current-session", "--include-finished").stdout)
-        binary = self.root / "panel-tests"
-        self.swiftc("-parse-as-library", "-target", f"{os.uname().machine}-apple-macosx13.0",
-                    SKILL_DIR / "macos/Board.swift", SKILL_DIR / "tests/macos_panel_tests.swift", "-o", binary)
-        self.invoke(binary, snapshot, timeout=45)

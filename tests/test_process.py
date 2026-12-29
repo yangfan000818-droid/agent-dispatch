@@ -11,7 +11,10 @@ import sys
 import time
 from unittest import mock
 
-from support import DispatchTestBase, SCRIPTS_DIR
+if __package__:
+    from .support import DispatchTestBase, SCRIPTS_DIR
+else:
+    from support import DispatchTestBase, SCRIPTS_DIR
 from dispatch_lib import delivery, process, progress, state
 
 

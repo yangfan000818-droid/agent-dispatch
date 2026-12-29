@@ -219,6 +219,41 @@ class TestNativeHooks(NativeTestBase):
         if name == "SubagentStop":
             self.assertEqual(json.loads(output.getvalue()), {})
 
+    def test_start_registers_session_and_records_resolved_cwd(self):
+        with mock.patch.object(native.terminal, "register") as register:
+            self.hook("SubagentStart", session="sess-b", cwd=str(self.cwd / ".." / "other"))
+            register.assert_called_once_with("sess-b", notify=False)
+            self.assertEqual(native._read_record("job")["source_cwd"], str(self.other_cwd.resolve()))
+            self.hook("SubagentStop", session="sess-b")
+            register.assert_called_once_with("sess-b", notify=False)
+
+    def test_invalid_cwd_is_ignored_without_losing_the_record(self):
+        file = self.cwd / "file"
+        file.touch()
+        loop = self.cwd / "loop"
+        loop.symlink_to(loop)
+        invalid = (None, 42, "", "bad\x00path", str(file), str(self.cwd / "missing"), str(loop))
+        with self._chdir(self.cwd), redirect_stderr(io.StringIO()) as errors:
+            for index, raw in enumerate(invalid):
+                with self.subTest(cwd=raw):
+                    task_id = f"job-{index}"
+                    self.hook("SubagentStart", task_id, cwd=raw)
+                    self.assertEqual(native._read_record(task_id)["source_cwd"], str(self.cwd.resolve()))
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_hook_title_uses_first_nonempty_line_in_priority_order(self):
+        fields = {"title": "  \n First\t  line \nignored", "description": "Second",
+                  "task": " \n  Check   " + "文" * 80 + "\nignored", "prompt": "private prompt"}
+        for key, expected in (("title", "First line"), ("description", "Second"),
+                              ("task", "Check " + "文" * 74)):
+            with self.subTest(key=key):
+                self.hook("SubagentStart", key, **fields)
+                self.assertEqual(native._read_record(key)["title"], expected)
+                fields[key] = " \n\t"
+        self.hook("SubagentStart", "job-12345678", agent_type="Worker", title=42, description=" \n", task=[],
+                  prompt="private prompt")
+        self.assertEqual(native._read_record("job-12345678")["title"], "Worker · 12345678")
+
     def test_stop_before_start_and_repeated_start_cannot_reopen(self):
         for first in ("SubagentStop", "SubagentStart"):
             with self.subTest(first=first):
@@ -298,17 +333,22 @@ class TestNativeIsolation(NativeTestBase):
             (folder / f"{bad}.json").write_text(json.dumps(dict(native._read_record("ours"), task_id=bad)))
         (folder / "broken.json").write_text("{")
         (folder / "link.json").symlink_to(folder / "ours.json")
-        with state.acquire_lock(self.state_home / ".locks" / "native-busy.lock", "holder"):
+        locks = self.state_home / ".locks"
+        with state.acquire_lock(locks / "native-busy.lock", "holder"):
             self.assertEqual(native.prune_records(1), 0)
             self.assertEqual(native.prune_records(1, "sess-a", dry_run=True), 1)
             self.assertIsNotNone(native._read_record("ours"))
+            self.assertTrue((locks / "native-ours.lock").is_file())
             self.assertEqual(native.prune_records(1, "sess-a"), 1)
+            self.assertFalse((locks / "native-ours.lock").exists())
             self.assertIsNotNone(native._read_record("other"))
+            self.assertTrue((locks / "native-other.lock").is_file())
             self.assertEqual(native.prune_records(1, all_sessions=True), 1)
         self.assertEqual({p.name for p in folder.iterdir()},
                          {"busy.json", "new.json", "bad..id.json", "bad\n.json", "broken.json", "link.json"})
-        self.assertTrue((self.state_home / ".locks" / "native-ours.lock").is_file())
-        self.assertFalse(any((self.state_home / ".locks").glob("native-bad*")))
+        self.assertFalse((locks / "native-other.lock").exists())
+        self.assertTrue((locks / "native-busy.lock").is_file())
+        self.assertFalse(any(locks.glob("native-bad*")))
 
     def test_corrupt_symlink_and_unexpected_files_are_ignored(self):
         self.run_native("good", "--status", "running", "--title", "Good")

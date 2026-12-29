@@ -134,6 +134,7 @@ struct BoardTask: Decodable, Identifiable, Equatable {
     let title, project, group, status, step, age: String
     let sourceCwd: String
     let finished: Bool?
+    let attentionReason: String?
     let plan: [PlanStep]?
 
     var id: String { taskId }

@@ -1,0 +1,45 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install ruff
+      - run: ruff check scripts tests
+      - name: Run Python tests without the Swift panel
+        run: |
+          python -B - <<'PY'
+          from pathlib import Path
+          import unittest
+
+          files = sorted(str(p) for p in Path("tests").glob("test_*.py") if p.name != "test_macos_panel.py")
+          unittest.main(module=None, argv=["unittest", *files])
+          PY
+
+  macos-panel:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check build scripts
+        run: |
+          bash -n macos/build.sh
+          bash -n macos/copy-resources.sh
+          test -x macos/build.sh && test -x macos/copy-resources.sh
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/test_macos_panel.py

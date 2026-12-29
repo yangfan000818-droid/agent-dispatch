@@ -186,6 +186,10 @@ def prune_records(older_than_days: int, session_id: Optional[str] = None, *,
                     continue
                 if not dry_run:
                     _record_path(task_id).unlink()
+                    try:
+                        (state.get_state_root() / ".locks" / f"native-{task_id}.lock").unlink(missing_ok=True)
+                    except OSError:
+                        pass  # The record was already pruned.
                 count += 1
         except (state.LockContentionError, OSError, ValueError, RecursionError):
             continue
@@ -272,6 +276,28 @@ def cmd_native(args: argparse.Namespace) -> None:
     reporting.emit(_row(record, datetime.now(timezone.utc)))
 
 
+def _hook_title(event: dict, agent: str, agent_id: str) -> str:
+    for key in ("title", "description", "task"):
+        value = event.get(key)
+        if not isinstance(value, str):
+            continue
+        for line in value.splitlines():
+            title = " ".join(line.split())
+            if title:
+                return title[:80]
+    return f"{agent} · {agent_id[-8:]}"
+
+
+def _hook_cwd(raw_cwd: Any) -> Optional[Path]:
+    if not isinstance(raw_cwd, str) or not raw_cwd:
+        return None
+    try:
+        cwd = Path(raw_cwd).resolve()
+        return cwd if cwd.is_dir() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def cmd_hook(args: argparse.Namespace) -> None:
     try:
         event = json.load(sys.stdin)
@@ -298,7 +324,10 @@ def cmd_hook(args: argparse.Namespace) -> None:
             agent = event.get("agent_type")
             agent = (agent.strip()[:80] if isinstance(agent, str) else "") or "Agent"
             status = "running" if name == "SubagentStart" else "completed"
-            _update(agent_id, session, status, f"{agent} · {agent_id[-8:]}", agent, hook=True)
+            _update(agent_id, session, status, _hook_title(event, agent, agent_id), agent,
+                    cwd=_hook_cwd(event.get("cwd")), hook=True)
+            if name == "SubagentStart":
+                terminal.register(session, notify=False)
     except (OSError, ValueError, RecursionError, SystemExit):
         # Invalid IDs, stale ownership or a busy record must not block the host.
         return

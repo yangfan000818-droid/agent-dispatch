@@ -19,7 +19,8 @@ def _unresolved_apply(task: dict) -> Optional[str]:
     return phase if phase in ("applying", "uncertain") else None
 
 
-def _attention(task: dict, verify: dict, review: dict, finalization: Optional[dict] = None) -> tuple[str, str]:
+def _attention(task: dict, verify: dict, review: dict, finalization: Optional[dict] = None,
+               *, include_role: bool = False) -> tuple[str, str]:
     # A later successful round cannot clear an earlier delivery blocker.
     for record in task["rounds"]:
         audit = record["observation"]
@@ -38,18 +39,23 @@ def _attention(task: dict, verify: dict, review: dict, finalization: Optional[di
         ]
     if not warnings:
         return "", ""
+
+    def reference(record: dict) -> str:
+        number = f"R{record['round']}"
+        return f"{number} {record['role']}" if include_role else number
+
     warning = warnings[0]
     code = warning.partition(":")[0]
     if code == "verdict_inconsistency":
-        return "复核矛盾", f"R{review['round']} {code}"
+        return "复核矛盾", f"{reference(review)} {code}"
     if code == "zero_tests":
-        return "零项测试", f"R{verify['round']} {code}"
+        return "零项测试", f"{reference(verify)} {code}"
     if code == "verify_output_incomplete":
-        return "证据不足", f"R{verify['round']} output_complete=false"
+        return "证据不足", f"{reference(verify)} output_complete=false"
     if warning.startswith("verify R"):
         return ("证据过期" if warning.endswith("stale") else "证据不足"), warning
     reason = "UNVERIFIED" if code == "verdict_advisory" else code
-    return "证据不足", f"R{review['round']} {reason}"
+    return "证据不足", f"{reference(review)} {reason}"
 
 
 def _finalization_summary(task_id: str, task: dict) -> Optional[dict]:
@@ -230,6 +236,49 @@ def _status(task: dict, verify: dict, review: dict, stale: bool,
     return "idle", "已结束"
 
 
+def _error_reason(record: dict, fallback: str) -> str:
+    diagnosis = record.get("diagnosis")
+    kind = diagnosis.get("kind") if isinstance(diagnosis, dict) else None
+    for value in (kind, record.get("error_kind")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return fallback
+
+
+def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, finalization: Optional[dict]) -> str:
+    # Keep the reason in the same priority order as the status badge.
+    phase = _unresolved_apply(task)
+    if phase:
+        return f"apply_state={phase}"
+    records = task["rounds"]
+    if not records:
+        return ""
+    latest = records[-1]
+    if any(record["status"] == "running" for record in records[:-1]):
+        return "stale_running_round"
+    if latest["status"] == "running":
+        return "heartbeat_stale" if stale else ""
+    if latest["status"] in ("interrupted", "timeout", "failed"):
+        return _error_reason(latest, latest["status"])
+    if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
+        return _error_reason(latest, latest["outcome"])
+    if review.get("outcome") == "BLOCKED":
+        return "review_blocked"
+    if review.get("outcome") == "REQUEST_CHANGES":
+        return "review_changes_requested"
+    if verify.get("outcome") in ("FAIL", "ERROR"):
+        return f"verify_{verify['outcome'].lower()}"
+    if review.get("outcome") == "ERROR":
+        return _error_reason(review, "review_error")
+    _, detail = _attention(task, verify, review, finalization, include_role=True)
+    if detail:
+        return detail
+    if (finalization and finalization["freshness"] == "not_checked"
+            and finalization["decision"] in ("blocked", "changes_requested")):
+        return f"finalization_{finalization['decision']}"
+    return ""
+
+
 def _saved_plan(task: dict) -> list[dict]:
     steps = task.get("session_finished_plan" if lifecycle.session_finished(task) else "plan")
     if isinstance(steps, list) and all(
@@ -240,7 +289,7 @@ def _saved_plan(task: dict) -> list[dict]:
     return []
 
 
-def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
+def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, include_reason: bool = False) -> dict:
     project = Path(str(task.get("cwd") or task.get("source_cwd") or "")).name
     row = dict(title=task.get("title") or task_id, project=project,
                group="idle", status="旧版", step="-", verify="-", review="-", finalization="-", age="-")
@@ -271,6 +320,10 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime) -> dict:
         except ValueError:
             pass
     row["group"], row["status"] = _status(task, verify, review, stale, finalization)
+    if include_reason and row["group"] == "attention":
+        reason = _attention_reason(task, verify, review, stale, finalization)
+        if reason:
+            row["attention_reason"] = reason
     # Main-session work can continue between CLI rounds, including before the first one.
     steps = _saved_plan(task)
     if steps and row["group"] not in ("active", "attention"):
@@ -429,17 +482,19 @@ def _plan(task: dict, row: dict, finished: bool) -> list[dict]:
 def json_board(session_id: Optional[str], include_finished: bool = False, log_id: Optional[str] = None) -> dict:
     now = datetime.now(timezone.utc)
     tasks = native.rows(session_id, include_finished)
-    if session_id and include_finished:
+    if session_id is None or include_finished:
         for row in tasks:
             row["finished"] = row["status"] in native.TERMINAL_STATUS_TEXT
     for entry, task, supported in _saved_entries(session_id, include_finished):
-        row = _summary(entry.name, task, supported, now)
+        row = _summary(entry.name, task, supported, now, include_reason=True)
         records = task.get("rounds")
         if supported and records and entry.name == log_id:
             row["log"] = _log_preview(entry, records[-1])
         if session_id and supported and (include_finished or task.get("plan")):
             row["finished"] = lifecycle.session_finished(task)
             row["plan"] = _plan(task, row, row["finished"])
+        elif session_id is None and supported:
+            row["finished"] = lifecycle.session_finished(task)
         row.update(
             task_id=entry.name,
             title=str(row["title"]),

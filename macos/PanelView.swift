@@ -320,6 +320,10 @@ private struct TaskCard: View, Equatable {
                 }
             }
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if task.group == "attention", let reason = task.attentionReason, !reason.isEmpty {
+                Text(reason).font(.caption2).foregroundStyle(.orange)
+                    .lineLimit(1).truncationMode(.tail)
+            }
         }
     }
 

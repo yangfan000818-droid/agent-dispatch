@@ -187,6 +187,8 @@ class TestBoard(DispatchTestBase):
             self.assertIn("需关注 1", text)
             self.assertIn("回灌待查", text)
             self.assertIn(f"apply_state={phase}", self.query("board", "--details"))
+            row, = self.json_query("--all")["tasks"]
+            self.assertEqual(row["attention_reason"], f"apply_state={phase}")
         task["rounds"].append(dict(round=1, role="verify", status="completed", outcome="FAIL",
                                    observation={"audit_complete": True}))
         state.save_state(task)
@@ -342,6 +344,61 @@ class TestBoard(DispatchTestBase):
         self.assertEqual(done["status"], "验证通过")
         self.assertEqual(done["verify"], "通过")
         self.assertEqual(finished["session_id"], "session-a")
+
+    def test_json_all_marks_finished_without_plans(self):
+        for task_id in ("open", "done"):
+            self._run_init(self.repo, task_id=task_id)
+            task = state.load_state(task_id)
+            task["main_session_id"] = "session-a"
+            steps = [dict(title="Inspect", status="completed")]
+            if task_id == "done":
+                task.update(session_finished_round=0, session_finished_plan=steps)
+            else:
+                task["plan"] = steps
+            state.save_state(task)
+            board.native._update(task_id, "session-a", "running", task_id, "", cwd=self.repo)
+        board.native._update("done", "session-a", "completed", "", "")
+
+        rows = self.json_query("--all")["tasks"]
+        self.assertEqual({row["task_id"]: row["finished"] for row in rows},
+                         {"open": False, "done": True, "native:open": False, "native:done": True})
+        for row in rows:
+            self.assertNotIn("plan", row)
+            self.assertNotIn("attention_reason", row)
+
+    def test_json_attention_reason_prefers_diagnosis_and_handles_invalid_kinds(self):
+        task = self.running_task()
+        task["main_session_id"] = "session-a"
+        latest = task["rounds"][-1]
+        for status, diagnosis, error_kind, reason in (
+            ("failed", {"kind": "rate_limit"}, "exit", "rate_limit"),
+            ("timeout", ["invalid"], "deadline", "deadline"),
+            ("interrupted", {"kind": 3}, "", "interrupted"),
+            ("completed", {"kind": ""}, None, "ERROR"),
+        ):
+            with self.subTest(status=status):
+                latest.update(status=status, outcome="ERROR", diagnosis=diagnosis, error_kind=error_kind)
+                state.save_state(task)
+                row, = self.json_query("--session", "session-a")["tasks"]
+                self.assertEqual((row["group"], row["attention_reason"]), ("attention", reason))
+
+    def test_json_attention_reason_tracks_current_evidence(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        for role, warnings, reason in (
+            ("verify", ["zero_tests: verify command 1 reported zero tests"], "R1 verify zero_tests"),
+            ("review", ["verdict_advisory: verdict=PASS with 1 UNVERIFIED dod_checks item(s)"], "R2 review UNVERIFIED"),
+            ("rework", [], None),
+        ):
+            with self.subTest(role=role):
+                task["rounds"].append(dict(round=len(task["rounds"]) + 1, role=role, status="completed",
+                                           outcome="PASS", observation={}, warnings=warnings))
+                state.save_state(task)
+                row, = self.json_query("--all")["tasks"]
+                if reason:
+                    self.assertEqual(row["attention_reason"], reason)
+                else:
+                    self.assertNotIn("attention_reason", row)
 
     def test_json_board_ignores_terminal_width_and_legacy_fallback(self):
         task = self.running_task()

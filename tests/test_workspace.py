@@ -7,7 +7,10 @@ import subprocess
 import unittest
 from unittest import mock
 
-from support import DispatchTestBase, _git, _init_git_repo
+if __package__:
+    from .support import DispatchTestBase, _git, _init_git_repo
+else:
+    from support import DispatchTestBase, _git, _init_git_repo
 from dispatch_lib import workspace
 from dispatch_lib.workspace import compare_snapshots, matches_scope, observe_workspace, render_diff, snapshot_freshness
 

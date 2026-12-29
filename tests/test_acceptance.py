@@ -8,7 +8,10 @@ import json
 import os
 from unittest import mock
 
-from support import DispatchTestBase
+if __package__:
+    from .support import DispatchTestBase
+else:
+    from support import DispatchTestBase
 from dispatch_lib import acceptance, board, reporting, state, workspace, worktree
 
 

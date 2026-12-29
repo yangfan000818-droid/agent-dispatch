@@ -10,7 +10,10 @@ import shlex
 import sys
 from unittest import mock
 
-from support import DispatchTestBase, _git, _init_git_repo, _mock_process
+if __package__:
+    from .support import DispatchTestBase, _git, _init_git_repo, _mock_process
+else:
+    from support import DispatchTestBase, _git, _init_git_repo, _mock_process
 from dispatch_lib import agents, cli, lifecycle, process, progress, prompts, reporting, rounds, state, workspace
 
 

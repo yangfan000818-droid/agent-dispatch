@@ -15,10 +15,10 @@ EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 AGENT_NAMES = ("claude", "codex", "agy", "pi", "opencode")
 GENERIC_SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
 PI_REVIEW_TOOLS = "read,grep,find,ls"
-PI_SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+PI_SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
 OPENCODE_REVIEW_TOOLS = ("read", "glob", "grep")
 OPENCODE_REVIEW_AGENT = "agent-dispatch-review"
-OPENCODE_SESSION_ID = re.compile(r"ses_[a-zA-Z0-9_-]+")
+OPENCODE_SESSION_ID = re.compile(r"ses_[a-zA-Z0-9_-]{1,124}")
 AGY_MODES = ("accept-edits", "auto", "plan")
 CLAUDE_PERMISSION_MODES = (
     "acceptEdits",
@@ -836,7 +836,7 @@ def opencode_resume_reason(session_id: str, cwd: Path, role: str, task_id: str,
         info = _opencode_session(bin_path, session_id, cwd, env)
         directory = _text(_object(info.get("location")).get("directory"))
         if (info.get("id") != session_id or info.get("title") != f"agent-dispatch {task_id} {role}"
-                or not directory or Path(directory).resolve() != cwd.resolve()):
+                or not directory or state.canonical_path(Path(directory)) != state.canonical_path(cwd)):
             return "OpenCode session does not match this task, role or directory"
     except (OSError, ValueError, subprocess.SubprocessError):
         return "cannot verify OpenCode session"

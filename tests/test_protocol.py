@@ -14,9 +14,11 @@ from unittest import mock
 
 if __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from .support import DispatchTestBase, SKILL_DIR, _init_git_repo, _mock_process
+else:
+    from support import DispatchTestBase, SKILL_DIR, _init_git_repo, _mock_process
 
 from fixtures_protocol import MESSAGE, MODEL, OPENCODE_USAGE, SAMPLES, SESSION_ID, UNICODE_MESSAGE, USAGE
-from support import DispatchTestBase, SKILL_DIR, _init_git_repo, _mock_process
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -113,6 +115,30 @@ class ProtocolTests(unittest.TestCase):
                     self.assertIn("protocol error", " ".join(result["errors"]))
                     with self.assertRaises(SystemExit):
                         self.invoke(agent, data, options={"resume_session": invalid})
+
+    def test_pi_and_opencode_session_id_length_limit(self):
+        for agent, boundary in (("pi", "p._-" + "a" * 124), ("opencode", "ses_" + "a" * 124)):
+            with self.subTest(agent=agent):
+                self.assertTrue(agents.valid_session_id(agent, boundary))
+                invalid = boundary + "x"
+                self.assertFalse(agents.valid_session_id(agent, invalid))
+                data = SAMPLES[agent]["success"]
+                result = self.invoke(agent, data.replace(SESSION_ID.encode(), invalid.encode()))
+                self.assertTrue(result["is_error"])
+                self.assertIsNone(result["session_id"])
+                with self.assertRaisesRegex(SystemExit, "session ID"):
+                    self.invoke(agent, data, options={"resume_session": invalid})
+
+    def test_opencode_resume_accepts_apfs_case_alias_only_for_same_directory(self):
+        cwd = self.cwd / "Project"
+        alias = self.cwd / "PROJECT"
+        info = {"id": SESSION_ID, "title": "agent-dispatch task worker", "location": {"directory": str(alias)}}
+        with mock.patch.object(state, "resolve_bin", return_value="opencode"), \
+                mock.patch.object(agents, "_opencode_session", return_value=info), \
+                mock.patch.object(state, "canonical_path", side_effect=lambda path: path.with_name(path.name.lower())):
+            self.assertIsNone(agents.opencode_resume_reason(SESSION_ID, cwd, "worker", "task", None))
+            reason = agents.opencode_resume_reason(SESSION_ID, self.cwd / "other", "worker", "task", None)
+            self.assertIn("directory", reason)
 
     def test_agy_rejects_invalid_nested_session_ids(self):
         for kind in ("step_update", "result"):

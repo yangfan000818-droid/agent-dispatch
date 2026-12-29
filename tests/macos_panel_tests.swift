@@ -242,6 +242,18 @@ private func testStore(_ data: Data) async throws {
 }
 
 private func testDecode(_ data: Data) throws {
+    let all = try Query.all.decode(Data("""
+    {"session_id": null, "tasks": [
+        {"task_id": "open", "title": "Review", "project": "project", "source_cwd": "/project",
+         "group": "attention", "status": "证据不足", "step": "复核", "age": "1秒前",
+         "finished": false, "attention_reason": "R2 review UNVERIFIED"},
+        {"task_id": "native:done", "title": "Helper", "project": "project", "source_cwd": "/project",
+         "group": "passed", "status": "已完成", "step": "原生", "age": "2秒前", "finished": true}
+    ]}
+    """.utf8))
+    try check(all.tasks.map(\.finished) == [false, true], "lost completion flags in all tasks")
+    try check(all.tasks.map(\.attentionReason) == ["R2 review UNVERIFIED", nil], "wrong attention reasons")
+
     let board = try Query.session("panel-tests").decode(data)
     try check(board.sessionId == "panel-tests" && board.tasks.count == 2, "wrong session or task count")
     let task = board.tasks.first { $0.id == "panel-task" }

@@ -10,6 +10,7 @@ import shutil
 import signal
 import sys
 import time
+from typing import Optional
 
 from . import process, progress, reporting, rounds, state as store, workspace, worktree
 
@@ -52,7 +53,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
             reporting.emit(result)
 
 
-def _preview_digest(task_id: str, repo: Path, patch_digest: str, head: str, status: dict) -> str | None:
+def _preview_digest(task_id: str, repo: Path, patch_digest: str, head: str, status: dict) -> Optional[str]:
     target = workspace.observe_workspace(repo)
     if not target["is_git"] or target["head"] != head or target["files"].keys() != status.keys():
         raise worktree.PatchRejected("target_changed_during_check")

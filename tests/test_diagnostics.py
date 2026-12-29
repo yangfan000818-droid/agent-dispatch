@@ -3,8 +3,12 @@ from __future__ import annotations
 import json
 from unittest import mock
 
-from fixtures_protocol import SAMPLES
-from support import DispatchTestBase
+if __package__:
+    from .fixtures_protocol import SAMPLES
+    from .support import DispatchTestBase
+else:
+    from fixtures_protocol import SAMPLES
+    from support import DispatchTestBase
 from dispatch_lib import agents, diagnostics, process
 
 
