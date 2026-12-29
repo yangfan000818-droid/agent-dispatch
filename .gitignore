@@ -2,3 +2,9 @@ __pycache__/
 *.py[cod]
 .DS_Store
 .tmp/
+.venv/
+.coverage
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

@@ -8,7 +8,10 @@ import re
 import unicodedata
 from unittest import mock
 
-from support import DispatchTestBase
+if __package__:
+    from .support import DispatchTestBase
+else:
+    from support import DispatchTestBase
 from dispatch_lib import board, cli, progress, state, workspace
 
 
@@ -91,6 +94,7 @@ class TestBoard(DispatchTestBase):
         with mock.patch.object(progress, "read", side_effect=AssertionError):
             item, = json.loads(self.query("list", "--active-worktrees"))
         self.assertEqual(item, dict(task_id="t1", state_version=2, title="Test Task", kind="code",
+                                   main_session_id=None, finished=False,
                                    cwd=task["source_cwd"], use_worktree=True, worktree_active=True,
                                    worktree_applied=False, apply_state="pending", worktree_path="/worktree",
                                    updated_at=task["updated_at"], worker_rounds=1, verify_rounds=1,

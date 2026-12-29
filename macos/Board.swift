@@ -13,21 +13,34 @@ enum PanelError: String, Error {
     case offline = "打开 Ghostty 后，面板会自动跟随当前标签页。"
     case noPane = "等待 Ghostty 窗口或分屏。"
     case permission = "请在系统设置的「隐私与安全性 → 自动化」中允许此应用访问 Ghostty。"
+    case timeout = "等待 Ghostty 响应超时，请确认已在系统设置中允许自动化访问 Ghostty。"
     case scripting = "读取分屏失败，请检查 Ghostty 版本和 macos-applescript 设置。"
     case board = "读取任务失败，请检查 Python 3 和任务目录。"
     case binding = "关联失败，请确认目标分屏仍在运行。"
 }
 
-private actor GhosttySession {
+actor GhosttySession {
     private typealias Descriptor = NSAppleEventDescriptor
+    private static let eventQueue = DispatchQueue(label: "dispatch-panel.ghostty")
+    // The descriptor is created and used only on eventQueue, never mutated after construction.
+    nonisolated(unsafe) private static let properties = Result { try paneProperties() }
+    private let paneProvider: (@Sendable () async throws -> Pane)?
+    private let cliRunner: @Sendable ([String]) async throws -> Data
+    private var bindTail: Task<Void, Never>?
 
-    private func code(_ name: String) -> OSType {
+    init(paneProvider: (@Sendable () async throws -> Pane)? = nil,
+         cliRunner: (@Sendable ([String]) async throws -> Data)? = nil) {
+        self.paneProvider = paneProvider
+        self.cliRunner = cliRunner ?? { try await DispatchCLI.run($0, waitForReapOnCancel: true) }
+    }
+
+    private static func code(_ name: String) -> OSType {
         name.utf8.reduce(0) { ($0 << 8) | OSType($1) }
     }
 
     // Ghostty.sdef: properties of focused terminal of selected tab of front window.
     // Resolve the whole path in one event so ID, tty and pid describe the same pane.
-    private func paneProperties() throws -> Descriptor {
+    private static func paneProperties() throws -> Descriptor {
         var path = Descriptor.null()
         for name in ["GFWn", "GWsT", "GTfT", "pALL"] {
             let property = Descriptor.record()
@@ -43,23 +56,33 @@ private actor GhosttySession {
         return path
     }
 
-    private func failure(_ number: Int) -> PanelError {
+    private static func failure(_ number: Int) -> PanelError {
         switch number {
         case errAEEventNotPermitted: return .permission
+        case errAETimeout: return .timeout
         case procNotFound: return .offline
         case errAENoSuchObject, errAEIllegalIndex: return .noPane
         default: return .scripting
         }
     }
 
-    func focusedPane() throws -> Pane {
+    func focusedPane() async throws -> Pane {
         try Task.checkCancellation()
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.mitchellh.ghostty").first
-        else { throw PanelError.offline }
+        if let paneProvider { return try await paneProvider() }
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.eventQueue.async {
+                continuation.resume(with: Result { try Self.readPane() })
+            }
+        }
+    }
+
+    private static func readPane() throws -> Pane {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.mitchellh.ghostty")
+        guard let app = apps.first(where: \.isActive) ?? apps.first else { throw PanelError.offline }
         let event = Descriptor(eventClass: kAECoreSuite, eventID: kAEGetData,
                                targetDescriptor: Descriptor(processIdentifier: app.processIdentifier),
                                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
-        event.setParam(try paneProperties(), forKeyword: keyDirectObject)
+        event.setParam(try properties.get(), forKeyword: keyDirectObject)
         let reply: Descriptor
         do {
             reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 2)
@@ -78,9 +101,20 @@ private actor GhosttySession {
     }
 
     // Keep writes serialized across panel close/reopen, even if an earlier CLI call is already running.
-    func bind(_ session: String, to pane: Pane) throws {
-        try Task.checkCancellation()
-        _ = try DispatchCLI.run(["bind", "--session", session] + pane.arguments)
+    func bind(_ session: String, to pane: Pane) async throws {
+        let previous = bindTail
+        let work = Task<Void, Error> {
+            await previous?.value
+            try Task.checkCancellation()
+            _ = try await cliRunner(["bind", "--session", session] + pane.arguments)
+        }
+        // The tail waits for completion without passing errors or cancellation to the next bind.
+        bindTail = Task { _ = await work.result }
+        try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 }
 
@@ -148,19 +182,178 @@ enum Query: Equatable {
 }
 
 enum DispatchCLI {
-    static func run(_ arguments: [String]) throws -> Data {
-        let process = Process()
-        let output = Pipe()
-        guard let resources = Bundle.main.resourceURL else { throw PanelError.board }
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = ["-I", "-B", resources.appendingPathComponent("scripts/dispatch.py").path] + arguments
+    static func run(_ arguments: [String], executableURL: URL = URL(fileURLWithPath: "/usr/bin/python3"),
+                    scriptPath: String? = nil, timeout: TimeInterval = 5,
+                    waitForReapOnCancel: Bool = false) async throws -> Data {
+        try Task.checkCancellation()
+        guard let script = scriptPath ?? Bundle.main.resourceURL?.appendingPathComponent("scripts/dispatch.py").path,
+              timeout > 0 else { throw PanelError.board }
+        let session = ProcessSession(waitForReapOnCancel: waitForReapOnCancel)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                session.launch(executableURL, ["-I", "-B", script] + arguments, timeout, continuation)
+            }
+        } onCancel: {
+            session.cancel(CancellationError())
+        }
+    }
+}
+
+private final class ProcessSession: @unchecked Sendable {
+    private enum State {
+        case prelaunch, launching, running(pid_t), terminating(pid_t, Error), completed
+    }
+
+    private let lock = NSLock()
+    private let process = Process()
+    private let output = Pipe()
+    private var timer: DispatchSourceTimer?
+    private var keepAliveUntilExit: ProcessSession?
+    private let waitForReapOnCancel: Bool
+    private var state = State.prelaunch
+    private var pendingStop: Error?
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var stdout = Data()
+    private var reachedEOF = false
+    private var exitStatus: Int32?
+
+    init(waitForReapOnCancel: Bool) {
+        self.waitForReapOnCancel = waitForReapOnCancel
         process.standardOutput = output
         process.standardInput = FileHandle.nullDevice
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw PanelError.board }
-        return data
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] task in self?.exited(task.terminationStatus) }
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in self?.read(handle) }
+    }
+
+    func launch(_ url: URL, _ arguments: [String], _ timeout: TimeInterval,
+                _ continuation: CheckedContinuation<Data, Error>) {
+        process.executableURL = url
+        process.arguments = arguments
+        let shouldLaunch = lock.withLock {
+            self.continuation = continuation
+            guard pendingStop == nil else { return false }
+            state = .launching
+            let timer = DispatchSource.makeTimerSource()
+            self.timer = timer
+            timer.setEventHandler { [weak self] in self?.cancel(PanelError.board) }
+            timer.schedule(deadline: .now() + timeout)
+            timer.activate()
+            return true
+        }
+        guard shouldLaunch else {
+            finishIfNeeded(launchError: CancellationError())
+            return
+        }
+        do {
+            try process.run()
+        } catch {
+            finishIfNeeded(launchError: error)
+            return
+        }
+
+        // A fast process can already have exited and completed on another thread.
+        let pid = process.processIdentifier
+        let shouldTerminate = lock.withLock {
+            guard case .launching = state else { return false }
+            if let pendingStop {
+                state = .terminating(pid, pendingStop)
+                return true
+            }
+            state = .running(pid)
+            return false
+        }
+        if shouldTerminate { terminate(pid) }
+    }
+
+    func cancel(_ error: Error) {
+        let pid: pid_t? = lock.withLock {
+            switch state {
+            case .prelaunch, .launching:
+                if pendingStop == nil { pendingStop = error }
+                return nil
+            case let .running(pid):
+                state = .terminating(pid, error)
+                return pid
+            case .terminating, .completed:
+                return nil
+            }
+        }
+        if let pid { terminate(pid) }
+    }
+
+    private func terminate(_ pid: pid_t) {
+        lock.withLock {
+            guard pid > 0, exitStatus == nil, process.isRunning else { return }
+            // A cancelled query can return before escalation. Keep the session until the child exits.
+            keepAliveUntilExit = self
+            kill(pid, SIGTERM)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.lock.withLock {
+                    guard self.exitStatus == nil, self.process.isRunning else { return }
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+        finishIfNeeded()
+    }
+
+    private func read(_ handle: FileHandle) {
+        let eof = lock.withLock {
+            guard continuation != nil, !reachedEOF else { return false }
+            let bytes = handle.availableData
+            stdout.append(bytes)
+            reachedEOF = bytes.isEmpty
+            return reachedEOF
+        }
+        if eof {
+            handle.readabilityHandler = nil
+            finishIfNeeded()
+        }
+    }
+
+    private func exited(_ status: Int32) {
+        let needsDrain = lock.withLock {
+            exitStatus = status
+            keepAliveUntilExit = nil
+            return !reachedEOF
+        }
+        finishIfNeeded()
+        // A descendant can inherit stdout and keep the pipe open indefinitely.
+        if needsDrain {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.finishIfNeeded(drainExpired: true)
+            }
+        }
+    }
+
+    private func finishIfNeeded(launchError: Error? = nil, drainExpired: Bool = false) {
+        lock.lock()
+        guard let continuation else { lock.unlock(); return }
+        let result: Result<Data, Error>
+        if let launchError {
+            result = .failure(pendingStop ?? launchError)
+        } else if case let .terminating(_, error) = state {
+            // Queries can return immediately, but binds must hold the FIFO barrier until reap.
+            guard !waitForReapOnCancel || exitStatus != nil else { lock.unlock(); return }
+            result = .failure(error)
+        } else {
+            guard let exitStatus, reachedEOF || drainExpired else { lock.unlock(); return }
+            if let pendingStop {
+                result = .failure(pendingStop)
+            } else {
+                result = exitStatus == 0 ? .success(stdout) : .failure(PanelError.board)
+            }
+        }
+        state = .completed
+        self.continuation = nil
+        lock.unlock()
+
+        timer?.cancel()
+        output.fileHandleForReading.readabilityHandler = nil
+        try? output.fileHandleForReading.close()
+        continuation.resume(with: result)
     }
 }
 
@@ -176,15 +369,25 @@ final class PanelStore: ObservableObject {
 
     var onPaneChange: (() -> Void)?
     private var openingPaneID: String?
-    private let ghostty = GhosttySession()
+    private var permissionDeniedThisPresentation = false
+    private var consecutiveFailures = 0
+    private let ghostty: GhosttySession
+    private let cliRunner: @Sendable ([String]) async throws -> Data
     private var current: Query?
     private var probe: Task<Void, Never>?
     private var request: Task<Void, Never>?
     private var nextRefresh = Date.distantPast
     private var timer: Timer?
 
+    init(ghostty: GhosttySession = GhosttySession(),
+         cliRunner: @escaping @Sendable ([String]) async throws -> Data = { try await DispatchCLI.run($0) }) {
+        self.ghostty = ghostty
+        self.cliRunner = cliRunner
+    }
+
     func start() {
         guard timer == nil else { return }
+        permissionDeniedThisPresentation = false
         if current == nil { loading = true }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -192,6 +395,7 @@ final class PanelStore: ObservableObject {
                 self.refresh()
             }
         }
+        timer?.tolerance = 0.15
         refresh()
     }
 
@@ -211,6 +415,7 @@ final class PanelStore: ObservableObject {
 
     private func clear(_ error: PanelError? = nil) {
         cancelRequests()
+        consecutiveFailures = 0
         current = nil
         if board != .empty { board = .empty }
         if !expansion.isEmpty { expansion.removeAll() }
@@ -240,6 +445,7 @@ final class PanelStore: ObservableObject {
 
     // A different foreground process in the same terminal only changes the board query.
     private func accept(_ pane: Pane) -> Bool {
+        permissionDeniedThisPresentation = false
         if let openingPaneID, pane.id != openingPaneID, let onPaneChange {
             onPaneChange()
             return false
@@ -251,7 +457,7 @@ final class PanelStore: ObservableObject {
     private func query() async -> Query? {
         guard !Task.isCancelled else { return nil }
         do {
-            if scope == .follow || onPaneChange != nil {
+            if scope == .follow || (onPaneChange != nil && !permissionDeniedThisPresentation) {
                 let pane = try await ghostty.focusedPane()
                 guard !Task.isCancelled, accept(pane) else { return nil }
                 if scope == .follow { return .terminal(pane) }
@@ -259,6 +465,7 @@ final class PanelStore: ObservableObject {
         } catch {
             guard !Task.isCancelled else { return nil }
             let reason = error as? PanelError ?? .scripting
+            if reason == .permission { permissionDeniedThisPresentation = true }
             if openingPaneID != nil, reason == .noPane || reason == .offline, let onPaneChange {
                 onPaneChange()
                 return nil
@@ -274,13 +481,31 @@ final class PanelStore: ObservableObject {
 
     func refresh(force: Bool = false) {
         if problem == .permission && !force { return }
-        if force { nextRefresh = .distantPast }
+        if force {
+            permissionDeniedThisPresentation = false
+            nextRefresh = .distantPast
+            if problem != nil {
+                loading = true
+                problem = nil
+            }
+        }
         guard probe == nil else { return }
         if force && request != nil { return }
         probe = Task {
             guard let target = await query() else { return }
             probe = nil
             load(target)
+        }
+    }
+
+    private nonisolated static func fetch(_ target: Query, using run: @Sendable ([String]) async throws -> Data) async -> Result<Board, Error> {
+        do {
+            try Task.checkCancellation()
+            let data = try await run(["board", "--json"] + target.arguments)
+            try Task.checkCancellation()
+            return .success(try target.decode(data))
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -292,9 +517,7 @@ final class PanelStore: ObservableObject {
         }
         guard request == nil, Date() >= nextRefresh else { return }
         request = Task {
-            let result = await Task.detached {
-                try target.decode(DispatchCLI.run(["board", "--json"] + target.arguments))
-            }.result
+            let result = await Self.fetch(target, using: cliRunner)
             // A response for a previous tab must never repaint the new one.
             guard let latest = await query() else { return }
             request = nil
@@ -306,11 +529,15 @@ final class PanelStore: ObservableObject {
             nextRefresh = Date().addingTimeInterval(2)
             switch result {
             case let .success(snapshot):
+                consecutiveFailures = 0
                 if board != snapshot { updateBoard(snapshot) }
                 if problem != nil { problem = nil }
             case .failure:
-                board = .empty
-                problem = .board
+                consecutiveFailures += 1
+                if consecutiveFailures >= 2 || board.tasks.isEmpty {
+                    board = .empty
+                    problem = .board
+                }
             }
         }
     }
@@ -344,7 +571,12 @@ final class PanelStore: ObservableObject {
                 guard !Task.isCancelled else { return }
                 probe = nil
                 loading = false
-                bindingError = (error as? PanelError) == .permission ? .permission : .binding
+                if (error as? PanelError) == .permission {
+                    permissionDeniedThisPresentation = true
+                    bindingError = .permission
+                } else {
+                    bindingError = .binding
+                }
             }
         }
     }

@@ -51,7 +51,7 @@ def _host() -> Optional[Process]:
             break
         if pid == proc.foreground:
             host = proc
-        elif pid == os.getppid() and proc.foreground == os.getpid():
+        elif proc.foreground in (os.getpid(), os.getpgrp()) and proc.foreground != pid:
             # A direct shell invocation returns control to this shell on exit.
             host = proc
         pid = proc.parent
@@ -67,7 +67,10 @@ def _path(tty: str) -> Path:
 def _binding(path: Path, proc: Process) -> dict:
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return {}
     if not isinstance(data, dict) or data.get("pid") != proc.pid or data.get("started") != proc.started:
         return {}
     return data
@@ -81,26 +84,25 @@ def _save(proc: Process, session: Optional[str], *, pane: Optional[codex_termina
     lock = state.get_state_root() / ".locks" / f"terminal-{path.stem}.lock"
     with state.acquire_lock(lock, "Terminal binding", wait_sec=1):
         data = {"pid": proc.pid, "started": proc.started, "session_id": session}
+        previous = _binding(path, proc)
         if pane is not None:
-            # Recheck after taking the lock. A pane may have switched threads,
-            # been reused or been explicitly bound since the first lookup.
-            if not session or codex_terminal.find_pane(session) != pane:
-                return False
-            if _focused(proc.tty, str(proc.pid)) != proc:
-                return False
-            previous = _binding(path, proc)
             # Only a prior automatic match on this exact surface can follow
             # a thread switch. Manual and legacy bindings have no marker.
             if previous.get("session_id") and previous.get("codex_surface") != pane.surface:
                 return previous["session_id"] == session
+            # A pane may have switched threads or been reused since the first lookup.
+            if not session or codex_terminal.find_pane(session) != pane:
+                return False
+            if _focused(proc.tty, str(proc.pid)) != proc:
+                return False
             if not manual:
                 data["codex_surface"] = pane.surface
-        state.write_private_text(path, json.dumps(data))
+        if previous != data:
+            state.write_private_text(path, json.dumps(data))
         return True
 
 
-def _register_detached(session: str, *, manual: bool = False) -> bool:
-    pane = codex_terminal.find_pane(session)
+def _register_detached(session: str, pane: Optional[codex_terminal.Pane], *, manual: bool = False) -> bool:
     if pane is None:
         return False
     host = _focused(pane.tty, str(pane.pid))
@@ -124,7 +126,10 @@ def register(session: Optional[str], *, notify: bool = True) -> None:
             if ghostty and (session or _path(host.tty).is_file()):
                 _save(host, session)
             return
-        if not session or _register_detached(session):
+        if not session:
+            return
+        status, pane = codex_terminal.lookup_pane(session)
+        if (status == "offline" and not ghostty) or _register_detached(session, pane):
             return
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError, SystemExit):
         # A failed panel update must not turn a committed init into a failure.
@@ -157,8 +162,9 @@ def cmd_bind(args: argparse.Namespace) -> None:
     try:
         host = _focused(*args.terminal) if args.terminal else _host()
         if host is None:
-            if not args.terminal and sys.platform == "darwin" and _register_detached(session, manual=True):
-                return
+            if not args.terminal and sys.platform == "darwin":
+                if _register_detached(session, codex_terminal.find_pane(session), manual=True):
+                    return
             raise SystemExit("No matching foreground terminal.")
         _save(host, session)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

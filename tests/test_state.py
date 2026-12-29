@@ -132,6 +132,34 @@ class TestDetachedInit(DispatchTestBase):
 
 
 class TestStateDirAndLocks(DispatchTestBase):
+    def test_task_id_rejects_trailing_line_breaks(self):
+        for suffix in ("\n", "\r", "\r\n"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(SystemExit, "Invalid task_id"):
+                storage.validate_task_id("valid-id" + suffix)
+
+    def test_workspace_conflict_prefilters_ineligible_tasks_before_validation(self):
+        target = self.tmp_path / "project"
+        target.mkdir()
+        self._run_init(target)
+        task = storage.load_state("t1")
+        task["main_session_id"] = "other"
+        for name, changes in (
+            ("broken", dict(rounds=None, session_finished_round=0)),
+            ("finished", dict(session_finished_round=0)),
+            ("pending", dict(workspace_pending=True)),
+            ("detached", dict(use_worktree=True)),
+            ("same", dict(main_session_id="current")),
+        ):
+            directory = storage.task_dir_for(name)
+            directory.mkdir()
+            (directory / "state.json").write_text(json.dumps(dict(task, task_id=name, **changes)))
+        storage.save_state(task)
+        with mock.patch.object(storage, "validate_state", wraps=storage.validate_state) as validate:
+            self.assertIsNone(storage.workspace_conflict(target, "current", task_id="t1"))
+            validate.assert_not_called()
+            self.assertIn("task t1", storage.workspace_conflict(target, "current"))
+            validate.assert_called_once_with(task, "t1")
+
     def test_atomic_failure_preserves_state_and_private_modes(self):
         repo = self.tmp_path / "repo"
         repo.mkdir()
@@ -309,11 +337,45 @@ class TestStateDirAndLocks(DispatchTestBase):
 
         moved = self.state_home / "old"
         with mock.patch.object(storage.fcntl, "flock", side_effect=replace_once):
-            with storage.acquire_lock(lock, "example", wait_sec=1):
+            with storage.acquire_lock(lock, "example", wait_sec=0):
                 with self.assertRaises(storage.LockContentionError):
                     with storage.acquire_lock(lock, "example"):
                         self.fail("replacement inode not locked")
 
+    def test_lock_bounds_immediate_retries_after_unlink(self):
+        lock = self.state_home / "task-example.lock"
+        original = storage.fcntl.flock
+
+        def unlink_after_lock(fd, mode):
+            original(fd, mode)
+            if mode != storage.fcntl.LOCK_UN:
+                lock.unlink()
+
+        with mock.patch.object(storage.fcntl, "flock", side_effect=unlink_after_lock) as flock:
+            with self.assertRaises(storage.LockContentionError):
+                with storage.acquire_lock(lock, "example", wait_sec=0):
+                    self.fail("unlinked lock accepted")
+            self.assertEqual(flock.call_count, 4)  # Initial attempt plus three immediate retries.
+
+    def test_canonical_path_recovers_existing_ancestor_and_rejects_escape(self):
+        parent = self.tmp_path.resolve() / "Project"
+        parent.mkdir()
+        alias = parent.with_name("PROJECT")
+        missing = alias / "New" / "file"
+        with mock.patch.object(storage.sys, "platform", "darwin"), \
+                mock.patch.object(storage.fcntl, "F_GETPATH", 50, create=True), \
+                mock.patch.object(storage.fcntl, "fcntl") as getpath:
+            getpath.return_value = os.fsencode(parent) + b"\0"
+            # Use an existing parent on case-sensitive filesystems too.
+            if not alias.exists():
+                alias.mkdir()
+            self.assertEqual(storage.canonical_path(missing), parent / "New" / "file")
+            getpath.side_effect = OSError("unsupported")
+            self.assertEqual(storage.canonical_path(missing), missing.resolve())
+        (parent / "link").symlink_to(self.state_home)
+        self.assertFalse(storage.is_within_dir(parent / "link" / "file", parent))
+        self.assertFalse(storage.paths_overlap(parent, self.state_home))
+        self.assertTrue(storage.paths_overlap(parent / "new", parent))
 
     def test_secret_families_and_controls(self):
         for raw in ("Bearer private", "Basic private", "Authorization: private other", "Authorization: Basic private",

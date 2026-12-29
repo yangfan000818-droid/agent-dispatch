@@ -1,12 +1,10 @@
 ---
 name: agent-dispatch
 description: >-
-  主会话收到两个或更多可独立验收的功能、修复或文档时主动使用，即使每项都很小，默认并行派发值得分工的工作。
-  批量文档写作和需要逐项判断的批量任务按工作量分组、按空位补派。也适用于复杂开发、重构、迁移、大范围审计和多方向调研。
-  需求分析、方案设计、产品规划、架构设计、决策评估时主动使用。即使只问「帮我分析一下这个需求」「下一版做什么」，也先核对已有上下文，必要时在授权范围内只读查找相关工作区材料，再决定是否追问。主动分角度独立分析、交叉验证。
-  支持原生 Subagent 及 claude、codex、agy、pi、opencode CLI，负责任务编排、集成、验证和独立只读复核。
-  用户要求多 Agent 协作、独立复核、Git 工作树隔离或文件范围审计时使用。
-  简单问答、单项低风险小修和机械批量替换默认直接完成。用户禁止派发或当前为子会话时不使用。
+  主会话收到两项或更多可独立验收的功能、修复或文档时主动使用，即使每项都小也默认并行派发。
+  需求分析、方案设计、产品规划、架构设计和决策评估等开放问题，即使只有一问也分头只读查证、交叉验证。
+  也用于复杂开发、重构、迁移、大范围审计、多方向调研、批量写作、逐项判断的批量任务及独立复核。
+  简单问答、单项低风险小修和机械批量替换默认直接完成。用户禁止派发时不使用，子会话不得调用。
 ---
 
 # Agent Dispatch
@@ -47,9 +45,9 @@ description: >-
 - 使用 Ghostty 任务面板时，主会话在多步骤任务立项后、步骤切换时、`finish` 前用 `dispatch plan TASK_ID --done '已完成的步骤' --doing '正在做的步骤' --next '接下来的步骤'` 更新流程图。每次提交该任务的完整步骤，按顺序重复相应参数，省略空组。用简短的工作目标描述实际计划。各并行任务分别更新，运行轮次持锁时等本轮结束再更新。
 - 用户询问进度或主动汇报时，默认直接在对话中只列本次会话仍在编排的任务，简述当前步骤、执行者、阻塞点和下一步。验证、复核和等待处理的任务也算在内。没有进行中的任务时直接说明。
 - 脚本任务先用 `dispatch list --current-session` 获取任务 ID，按需用 `dispatch board --current-session` 看进度或用 `dispatch status TASK_ID` 核对轮次。原生轮次按本次会话的宿主记录补充。仅在用户明确要求时扩大到已结束任务、历史记录或全局看板。
-- 用户使用 Ghostty 面板时，主会话可用 `dispatch bind --session SID` 关联当前终端。宿主已配置 `panel-hook` 时由事件登记原生任务。需要手动登记时，在原生子会话启动后执行 `dispatch native ID --status running --title '简短标题' --session SID`，结束时用同一 ID 和 SID 更新为 `completed`、`failed` 或 `cancelled`。面板记录仅供显示，实际结论按宿主记录核对。
+- [Ghostty 分屏关联与原生任务登记](references/advanced.md#ghostty-面板与原生任务)：`bind`、`native`、`panel-hook`。
 - 终审交付或明确结束编排时执行 `dispatch finish TASK_ID`。仍待复核、返工或用户处理时保留在本次会话中。[会话筛选和接手规则](references/advanced.md#主会话归组)见进阶参考。
-- 回顾使用情况时用 `dispatch stats --days 7`，按需加 `--current-session`。查看已回灌工作树积压时，逐个用 `dispatch cleanup TASK_ID --dry-run` 核实。
+- [`stats` 使用统计与工作树积压](references/advanced.md#查询与判读)。
 
 ## 派发前选择执行方式
 
@@ -76,13 +74,13 @@ description: >-
 
 **原地写入前检查 `init` 的 `workspace_pending` 和 `warnings`。** 若其他会话占用工作区，只做规划或只读查看，改用独立工作树或等对方 `finish`。等待期间工作区有变化时重新立项。原生工具和外部进程直接写文件时绕过调度锁，混合任务也要遵守占用提示，避免同时写入同一仓库或重叠目录。
 
-以下示例在技能目录运行；替换项目路径和验证命令。先检查 CLI、权限与状态目录，再立项。
+以下示例在用户指定的目标项目目录运行；将 `SKILL_DIR` 换成技能目录的绝对路径，按项目调整验证命令。先检查 CLI、权限与状态目录，再立项。
 
 ```sh
-dispatch() { PYTHONDONTWRITEBYTECODE=1 python3 scripts/dispatch.py "$@"; }
-project=/path/to/project
-dispatch doctor --cwd "$project"
-dispatch init --cwd "$project" --kind code --title '修复空输入解析' \
+SKILL_DIR=/absolute/path/to/agent-dispatch
+dispatch() { PYTHONDONTWRITEBYTECODE=1 python3 "$SKILL_DIR/scripts/dispatch.py" "$@"; }
+dispatch doctor --cwd "$PWD"
+dispatch init --cwd "$PWD" --kind code --title '修复空输入解析' \
   --scope 'src/parser.py,tests/test_parser.py' --worktree --spec-file - <<'EOF'
 目标：空字符串返回空列表，合法输入结果不变。
 范围：只改解析器和对应测试；不改依赖，不执行 Git 写操作。
@@ -133,7 +131,11 @@ dispatch report "$id" --refresh
 
 ```sh
 dispatch apply "$id" --dry-run
+preview_sha256='替换为核对过的 preview_sha256'
 dispatch apply "$id" --expect "$preview_sha256"
 ```
 
-预演时检查 `workspace_conflict` 和 `warnings`，留意源仓其他改动、验收证据和换行转换。将返回的 `preview_sha256` 传给 `--expect`，核对补丁和源仓现场。回灌后比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。若有 `eol_conversion`，按需复验依赖文件字节的行为。最后单独运行 `dispatch cleanup "$id"`：若工作树与已回灌补丁指纹一致且无忽略文件，无需 `--force` 即可安全清理；若拒绝清理，先查看返回的 `dirty_files` / `ignored_files` 并保留现场。若运行中进程被强杀导致 `running` 僵死，先用 `dispatch reconcile "$id"` 检查并恢复。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。
+- 预演时检查 `workspace_conflict`、`warnings` 和验收证据。确认补丁和源仓现场后，把返回的 `preview_sha256` 传给 `--expect`。
+- 回灌成功后，比对预演的 `patch_sha256` 与实写的 `applied_patch_sha256`，在源仓核对交付结果。有 `eol_conversion` 时按需复验依赖文件字节的行为。
+- 用 `dispatch cleanup "$id" --dry-run` 核对能否清理，再单独运行 `dispatch cleanup "$id"`。若被拒绝，检查 `dirty_files` / `ignored_files`，保留现场。遇到僵死的 `running` 轮次，先用 `dispatch reconcile "$id"` 排查。
+- 交付核对完毕、无需继续编排时，执行 `dispatch finish "$id"`。向用户说明实际变更、验证结果、复核与返工情况、交付位置及残余风险。

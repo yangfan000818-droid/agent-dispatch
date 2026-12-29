@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import select
+import selectors
 import shutil
 import subprocess
 import tempfile
@@ -44,20 +44,32 @@ def _read_patch(root: Path, index: Path, base: str) -> bytes:
     env = {**store.clean_git_env(), 'GIT_INDEX_FILE': str(index), 'LC_ALL': 'C'}
     deadline = time.monotonic() + 120
     data = bytearray()
-    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE) as process:
+    errors = bytearray()
+    with subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
-                    raise subprocess.TimeoutExpired(command, 120)
-                chunk = os.read(process.stdout.fileno(), min(65536, MAX_PATCH_BYTES + 1 - len(data)))
-                if not chunk:
-                    break
-                data.extend(chunk)
-                if len(data) > MAX_PATCH_BYTES:
-                    raise PatchRejected('patch_too_large', limit_bytes=MAX_PATCH_BYTES)
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                selector.register(process.stderr, selectors.EVENT_READ)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 120)
+                    for key, _ in selector.select(remaining):
+                        stdout = key.fileobj is process.stdout
+                        size = min(65536, MAX_PATCH_BYTES + 1 - len(data)) if stdout else 65536
+                        chunk = os.read(key.fd, size)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                        elif stdout:
+                            data.extend(chunk)
+                            if len(data) > MAX_PATCH_BYTES:
+                                raise PatchRejected('patch_too_large', limit_bytes=MAX_PATCH_BYTES)
+                        else:
+                            # Keep draining stderr even after the diagnostic buffer fills.
+                            errors.extend(chunk[:4096 - len(errors)])
             if process.wait(timeout=max(0, deadline - time.monotonic())):
-                raise SystemExit('git diff failed in temporary index')
+                detail = errors.decode('utf-8', 'replace').strip()
+                raise SystemExit('git diff failed in temporary index' + (f': {detail}' if detail else ''))
         except subprocess.TimeoutExpired as exc:
             raise SystemExit('git diff timed out in temporary index') from exc
         finally:
@@ -266,7 +278,7 @@ def _has_clean_filters(path: Path, dirty_paths: list[str]) -> bool:
     all_paths = sorted(set(filter(None, listed.stdout.split('\0'))) | set(dirty_paths))
     if not all_paths:
         return False
-    payload = ('\0'.join(all_paths) + '\0').encode('utf-8')
+    payload = os.fsencode('\0'.join(all_paths) + '\0')
     checked = workspace.run_git(
         path,
         [*_READONLY_GIT_FLAGS, 'check-attr', '--stdin', '-z', 'filter'],
@@ -376,18 +388,17 @@ def _worktree_registration(repo: Path, path: Path) -> tuple[Optional[bool], Opti
     listing = workspace.run_git(repo, ['worktree', 'list', '--porcelain', '-z'])
     if listing.returncode:
         return None, None, listing.stderr.strip() or 'Cannot list worktrees'
-    target = path.resolve()
+    target = store.canonical_path(path)
     for block in listing.stdout.split('\0\0'):
         records = [record for record in block.split('\0') if record]
         if not records or not records[0].startswith('worktree '):
             continue
         listed = records[0][len('worktree '):]
-        if listed != str(path):
-            try:
-                if Path(listed).resolve() != target:
-                    continue
-            except (OSError, RuntimeError):
+        try:
+            if store.canonical_path(Path(listed)) != target:
                 continue
+        except (OSError, RuntimeError):
+            continue
         for record in records[1:]:
             if record == 'locked':
                 return True, '', ''
@@ -425,7 +436,7 @@ def remove_worktree_resources(state: dict, force: bool = False, persist: bool = 
     repo, path = Path(tree['repo_root']), Path(tree['path'])
     task = store.task_dir_for(state['task_id'])
     result = dict(had_worktree=True, worktree_path=str(path), worktree_removed=False)
-    if task.is_symlink() or path.is_symlink() or path != task / 'worktree':
+    if task.is_symlink() or path.is_symlink() or not store.is_same_child_path(path, task, 'worktree'):
         return finish(dict(result, error=f'Refusing unsafe worktree path: {path}'),
                       'refused', f'Refusing unsafe worktree path: {path}')
     exists = path.exists()
@@ -441,20 +452,16 @@ def remove_worktree_resources(state: dict, force: bool = False, persist: bool = 
     registered = exists
     guard_details: dict = {}
     if not exists:
+        registered, _, listing_error = _worktree_registration(repo, path)
+        if listing_error:
+            return finish(dict(result, error=listing_error), 'refused', listing_error)
         if dry_run:
-            registered, _, listing_error = _worktree_registration(repo, path)
-            if listing_error:
-                return finish(dict(result, error=listing_error), 'refused', listing_error)
             if registered:
                 error = 'Refusing cleanup: worktree path is missing but still registered'
                 return finish(dict(result, error=error, registered=True), 'missing', error)
             return finish(dict(result, missing=True, registered=False), 'missing',
                           'Worktree path is missing and not registered; cleanup would only mark it cleaned.',
                           cleanable=True)
-        listing = workspace.run_git(repo, ['worktree', 'list', '--porcelain', '-z'])
-        if listing.returncode:
-            return dict(result, error=listing.stderr.strip() or 'Cannot list worktrees')
-        registered = f'worktree {path.resolve()}' in listing.stdout.split('\0')
     else:
         if not force:
             error, guard_details = _cleanup_guard(path, tree, task)
@@ -477,21 +484,18 @@ def remove_worktree_resources(state: dict, force: bool = False, persist: bool = 
                                    locked_reason=locked_reason, **guard_details),
                               'locked', error)
     if registered:
-        verified_dirty = bool(guard_details.get('verified_delivered_dirty'))
-        if not force and verified_dirty:
-            re_ign_err, re_ign_details = ignored_cleanup_details(path)
-            if re_ign_err:
-                details = {**guard_details, **re_ign_details} if dry_run else re_ign_details
-                return finish(dict(result, error=re_ign_err, **details), 'refused', re_ign_err)
-            re_obs = workspace.observe_workspace(path)
-            if observation_digest(re_obs) != tree.get('applied_observation_sha256'):
-                error = 'Refusing cleanup: detached worktree changed after delivery'
-                return finish(dict(result, error=error, **(guard_details if dry_run else {})),
-                              'refused', error)
         if dry_run:
             return finish(dict(result, **guard_details), 'cleanable',
                           'Worktree passes all cleanup safety checks.',
                           cleanable=True, would_remove=True)
+        verified_dirty = bool(guard_details.get('verified_delivered_dirty'))
+        if not force and verified_dirty:
+            re_ign_err, re_ign_details = ignored_cleanup_details(path)
+            if re_ign_err:
+                return dict(result, error=re_ign_err, **re_ign_details)
+            re_obs = workspace.observe_workspace(path)
+            if observation_digest(re_obs) != tree.get('applied_observation_sha256'):
+                return dict(result, error='Refusing cleanup: detached worktree changed after delivery')
         remove_force = force or verified_dirty
         args = ['worktree', 'remove'] + (['--force'] if remove_force else []) + [str(path)]
         removed = workspace.run_git(repo, args)

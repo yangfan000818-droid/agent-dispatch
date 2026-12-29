@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from unittest import mock
 
@@ -181,6 +182,47 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
             else:
                 lifecycle.cmd_apply(args)
         return json.loads(output.getvalue())
+
+    def test_apply_and_cleanup_accept_apfs_task_parent_alias(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        alias = root.parent.with_name("T1") / "worktree"
+        if sys.platform != "darwin" or not alias.is_dir():
+            self.skipTest("requires a case-insensitive Darwin volume")
+        task = store.load_state("t1")
+        task["worktree"]["path"] = str(alias)
+        store.save_state(task)
+        (root / "README.md").write_text("change\n")
+        with store.worktree_meta_lock(self.repo):
+            with self.assertRaises(store.LockContentionError):
+                with store.worktree_meta_lock(self.repo.with_name("REPO"), wait_sec=0):
+                    self.fail("case alias bypassed the metadata lock")
+        self.assertTrue(self._apply(dry=False)["applied"])
+        self.assertEqual((self.repo / "README.md").read_text(), "change\n")
+        preview = worktree.remove_worktree_resources(store.load_state("t1"), dry_run=True)
+        self.assertTrue(preview["cleanable"], preview)
+        self.assertTrue(preview["would_remove_worktree"])
+        self.assertFalse(store.is_same_child_path(root.with_name("WORKTREE"), alias.parent, "worktree"))
+
+    def test_default_apply_rejects_same_path_edits_after_patch_check(self):
+        root = Path(self._run_init(self.repo, worktree=True)["cwd"])
+        before = store.load_state("t1")
+        run_git = git.run_git
+
+        def edit_after_check(cwd, args, **kwargs):
+            result = run_git(cwd, args, **kwargs)
+            if args[0] == "apply" and "--check" in args and not result.returncode:
+                (root / "README.md").write_text("mutated\n")
+            return result
+
+        for dry in (True, False):
+            (root / "README.md").write_text("incoming\n")
+            with self.subTest(dry=dry), mock.patch.object(git, "run_git", side_effect=edit_after_check):
+                result = self._apply(dry=dry, failure=True)
+                self.assertEqual(result["reason"], "worktree_changed_during_apply")
+                self.assertFalse(result["live_observation_complete"])
+                self.assertNotIn("preview_sha256", result)
+                self.assertEqual(store.load_state("t1"), before)
+                self.assertEqual((self.repo / "README.md").read_text(), "# Repo\n")
 
     def test_apply_preview_requires_same_patch_and_source_contents(self):
         root = Path(self._run_init(self.repo, worktree=True)["cwd"])
@@ -408,6 +450,30 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
         with mock.patch.object(git, "run_git", side_effect=hide_committed), \
                 mock.patch.object(worktree, "_read_patch", side_effect=AssertionError):
             self.assertEqual(self._apply(override=True, failure=True)["reason"], "sensitive_files_in_patch")
+
+    def test_read_patch_drains_and_bounds_stderr_on_failure(self):
+        popen = subprocess.Popen
+        script = ("import sys; sys.stderr.buffer.write(b'bad diff: \\xff' + b'x' * 200000 + b'END'); "
+                  "sys.stdout.buffer.write(b'partial patch'); sys.exit(1)")
+
+        def failing_diff(command, **kwargs):
+            return popen([sys.executable, "-c", script], **kwargs)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=failing_diff), self.assertRaises(SystemExit) as raised:
+            worktree._read_patch(self.repo, self.tmp_path / "index", self.base)
+        message = str(raised.exception)
+        self.assertIn("git diff failed in temporary index: bad diff: \ufffd", message)
+        self.assertNotIn("END", message)
+        self.assertNotIn("partial patch", message)
+        self.assertLessEqual(len(message.split(": ", 1)[1]), 4096)
+
+    def test_clean_filter_check_round_trips_non_utf8_paths(self):
+        filename = os.fsdecode(b"file-\xff")
+        listed = subprocess.CompletedProcess([], 0, filename + "\0")
+        checked = subprocess.CompletedProcess([], 0, filename + "\0filter\0unspecified\0")
+        with mock.patch.object(git, "run_git", side_effect=[listed, checked]) as run:
+            self.assertFalse(worktree._has_clean_filters(self.repo, [filename]))
+            self.assertEqual(run.call_args.kwargs["input_bytes"], b"file-\xff\0")
 
     def test_oversize_stream_stops_at_limit_plus_one(self):
         root = Path(self._run_init(self.repo, worktree=True)["cwd"])

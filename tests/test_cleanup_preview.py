@@ -109,8 +109,13 @@ class TestCleanupPreview(DispatchTestBase):
         objects_before = self._object_files()
 
         patched, _ = self._forbid_remove_git()
-        with patched:
+        with patched, mock.patch.object(worktree, "ignored_cleanup_details",
+                                        wraps=worktree.ignored_cleanup_details) as ignored, \
+                mock.patch.object(workspace, "observe_workspace", wraps=workspace.observe_workspace) as observe:
             res = self._preview("wt-dirty")
+        for scan in (ignored, observe):
+            scan.assert_called_once()
+            self.assertTrue(root.samefile(scan.call_args.args[0]))
 
         self.assertEqual(res["status"], "cleanable")
         self.assertTrue(res["cleanable"])

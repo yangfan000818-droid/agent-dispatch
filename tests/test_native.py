@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
 from pathlib import Path
 from unittest import mock
 
-from support import DispatchTestBase
-from dispatch_lib import lifecycle, native, state
+if __package__:
+    from .support import DispatchTestBase
+else:
+    from support import DispatchTestBase
+from dispatch_lib import board, lifecycle, native, progress, state
 
 ROW_KEYS = {
     "task_id", "main_session_id", "source_cwd", "updated_at", "round", "title",
@@ -91,6 +95,17 @@ class TestNativeRegistration(NativeTestBase):
                          {key: record[key] for key in ROW_KEYS - {"age"}})
         self.assertEqual(native.rows("other-session"), [])
 
+    def test_explicit_cwd_must_be_a_directory(self):
+        row = self.run_native("job", "--status", "running", "--title", "demo", "--cwd", str(self.other_cwd))
+        self.assertEqual(row["source_cwd"], str(self.other_cwd.resolve()))
+        self.assertEqual(row["project"], "other")
+        file = self.cwd / "file"
+        file.touch()
+        for path in (file, self.cwd / "missing"):
+            self.run_native("bad", "--status", "running", "--title", "demo", "--cwd", str(path),
+                            expect="Working directory")
+        self.assertIsNone(native._read_record("bad"))
+
     def test_new_record_requires_running_and_nonempty_title(self):
         self.run_native("abc", "--status", "running", expect="--title")
         self.run_native("abc", "--status", "running", "--title", "   ", expect="--title")
@@ -157,6 +172,18 @@ class TestNativeUpdates(NativeTestBase):
         self.assertEqual((again["round"], again["title"]), (3, "Second"))
         self.assertEqual(first["round"], 1)
 
+    def test_stale_running_row_needs_attention_but_is_not_finished(self):
+        with mock.patch.object(state, "utc_now", return_value="2000-01-01T00:00:00Z"):
+            row = self.run_native("job", "--status", "running", "--title", "stale")
+        self.assertEqual(set(row), ROW_KEYS)
+        self.assertEqual((row["group"], row["status"]), ("attention", "久未更新"))
+        item, = board.json_board("sess-a", include_finished=True)["tasks"]
+        self.assertFalse(item["finished"])
+        self.assertEqual(native.prune_records(0, all_sessions=True), 0)
+        self.run_native("job", "--status", "failed")
+        item, = board.json_board("sess-a", include_finished=True)["tasks"]
+        self.assertTrue(item["finished"])
+
     def test_session_filter_isolation_and_finished_visibility(self):
         self.run_native("a1", "--status", "running", "--title", "A active")
         self.run_native("a2", "--status", "running", "--title", "A done")
@@ -183,7 +210,106 @@ class TestNativeUpdates(NativeTestBase):
         self.assertEqual(done_ids, {"native:a1", "native:a2"})
 
 
+class TestNativeHooks(NativeTestBase):
+    def hook(self, name, task_id="job", session="sess-a", **extra):
+        event = dict(hook_event_name=name, session_id=session, agent_id=task_id, **extra)
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID=""), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps(event))), redirect_stdout(io.StringIO()) as output:
+            native.cmd_hook(argparse.Namespace())
+        if name == "SubagentStop":
+            self.assertEqual(json.loads(output.getvalue()), {})
+
+    def test_stop_before_start_and_repeated_start_cannot_reopen(self):
+        for first in ("SubagentStop", "SubagentStart"):
+            with self.subTest(first=first):
+                if first == "SubagentStart":
+                    self.hook(first, first, agent_type="Worker")
+                self.hook("SubagentStop", first)
+                closed = native._read_record(first)
+                self.assertTrue(closed["hook_closed"])
+                self.assertEqual(closed["status"], "completed")
+                self.hook("SubagentStart", first, agent_type="Worker")
+                enriched = native._read_record(first)
+                self.assertEqual(enriched["agent"], "Worker")
+                self.assertEqual(enriched["title"], f"Worker · {first[-8:]}")
+                self.assertTrue(enriched["hook_closed"])
+                self.assertEqual((enriched["status"], enriched["round"]), ("completed", 1))
+                self.hook("SubagentStart", first)
+                self.hook("SubagentStart", first, agent_type="Worker")
+                self.hook("SubagentStop", first)
+                self.assertEqual(native._read_record(first), enriched)
+                reopened = self.run_native(first, "--status", "running")
+                self.assertEqual((reopened["round"], reopened["status"]), (2, "运行中"))
+                self.assertNotIn("hook_closed", native._read_record(first))
+
+    def test_bad_input_and_invalid_ids_do_not_write(self):
+        for raw in ("", "{", "null", "[]", '"text"', "0"):
+            with self.subTest(raw=raw), mock.patch("sys.stdin", io.StringIO(raw)):
+                native.cmd_hook(argparse.Namespace())
+        for task_id in (None, 42, "bad..id", "..", "bad\n", "a" * 65):
+            for name in ("SubagentStart", "SubagentStop"):
+                self.hook(name, task_id)
+        self.hook("SubagentStop", session="invalid id")
+        self.assertFalse((self.state_home / ".native").exists())
+        session = "t:" + "s" * 126
+        self.hook("SubagentStart", session=session)
+        record = native._read_record("job")
+        self.assertEqual(record["main_session_id"], session)
+        self.hook("SubagentStop", session="foreign")
+        self.assertEqual(native._read_record("job"), record)
+        self.hook("SubagentStop", session=session)
+        self.assertTrue(native._read_record("job")["hook_closed"])
+
+    def test_busy_hook_is_advisory_and_stop_still_replies(self):
+        with mock.patch.object(state, "acquire_lock", side_effect=state.LockContentionError("busy")) as lock:
+            self.hook("SubagentStop")
+            self.assertEqual(lock.call_args.kwargs["wait_sec"], 1.0)
+        self.assertIsNone(native._read_record("job"))
+        self.run_native("job", "--status", "running", "--title", "Specific title")
+        self.hook("SubagentStop")
+        self.hook("SubagentStart", agent_type="Worker")
+        record = native._read_record("job")
+        self.assertEqual((record["title"], record["agent"], record["status"]), ("Specific title", "Worker", "completed"))
+
+    def test_zero_day_prune_keeps_recent_stop_marker(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        for age in (0, 59, 60):
+            stamp = (now - timedelta(seconds=age)).strftime(progress.TIME_FORMAT)
+            with mock.patch.object(state, "utc_now", return_value=stamp):
+                self.hook("SubagentStop", f"job-{age}")
+        with mock.patch.object(native, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            self.assertEqual(native.prune_records(0, "sess-a"), 1)
+        self.assertIsNone(native._read_record("job-60"))
+        for age in (0, 59):
+            self.assertTrue(native._read_record(f"job-{age}")["hook_closed"])
+
+
 class TestNativeIsolation(NativeTestBase):
+    def test_prune_records_checks_owner_age_lock_and_filenames(self):
+        with mock.patch.object(state, "utc_now", return_value="2000-01-01T00:00:00Z"):
+            for task, session in (("ours", "sess-a"), ("other", "sess-b"), ("busy", "sess-a")):
+                self.run_native(task, "--status", "running", "--title", task, "--session", session)
+                self.run_native(task, "--status", "cancelled", "--session", session)
+        self.run_native("new", "--status", "running", "--title", "recent")
+        self.run_native("new", "--status", "completed")
+        folder = self.state_home / ".native"
+        for bad in ("bad..id", "bad\n"):
+            (folder / f"{bad}.json").write_text(json.dumps(dict(native._read_record("ours"), task_id=bad)))
+        (folder / "broken.json").write_text("{")
+        (folder / "link.json").symlink_to(folder / "ours.json")
+        with state.acquire_lock(self.state_home / ".locks" / "native-busy.lock", "holder"):
+            self.assertEqual(native.prune_records(1), 0)
+            self.assertEqual(native.prune_records(1, "sess-a", dry_run=True), 1)
+            self.assertIsNotNone(native._read_record("ours"))
+            self.assertEqual(native.prune_records(1, "sess-a"), 1)
+            self.assertIsNotNone(native._read_record("other"))
+            self.assertEqual(native.prune_records(1, all_sessions=True), 1)
+        self.assertEqual({p.name for p in folder.iterdir()},
+                         {"busy.json", "new.json", "bad..id.json", "bad\n.json", "broken.json", "link.json"})
+        self.assertTrue((self.state_home / ".locks" / "native-ours.lock").is_file())
+        self.assertFalse(any((self.state_home / ".locks").glob("native-bad*")))
+
     def test_corrupt_symlink_and_unexpected_files_are_ignored(self):
         self.run_native("good", "--status", "running", "--title", "Good")
         folder = self.state_home / ".native"
@@ -220,6 +346,7 @@ class TestNativeIsolation(NativeTestBase):
         with mock.patch.dict(os.environ, AGENT_DISPATCH_HOME=str(home)):
             self.run_native("abc", "--status", "running", "--title", "x", expect="symlink")
             self.assertEqual(native.rows("sess-a"), [])
+            self.assertEqual(native.prune_records(0, all_sessions=True), 0)
             self.assertEqual(list(real.iterdir()), [])
 
         real_home = self.tmp_path / "real_home"

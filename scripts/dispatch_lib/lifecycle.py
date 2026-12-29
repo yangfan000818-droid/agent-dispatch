@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import agents, reporting, state as store, terminal, workspace, worktree
+from . import agents, native, reporting, state as store, terminal, workspace, worktree
 from .state import saved_tasks, session_finished
 from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
 from .reporting import cmd_diff, cmd_report, cmd_resume, cmd_status
@@ -85,6 +85,17 @@ def _collect_cache_stats(state_root: Path) -> Dict[str, Any]:
     }
 
 
+def _contains_path(root: Path, path: Path) -> bool:
+    # The cache may not exist yet. Walk up to existing ancestors so aliases
+    # on case-insensitive volumes compare by device and inode, not spelling.
+    key = store._directory_key(root)
+    return any(store._directory_key(parent) == key for parent in (path, *path.parents))
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    return _contains_path(a, b) or _contains_path(b, a)
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     state_root = store.get_state_root()
     cwd = Path(args.cwd).resolve() if getattr(args, "cwd", None) else None
@@ -112,9 +123,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 repo_root = workspace.git_root(cwd) or cwd
         except (OSError, SystemExit) as exc:
             git_check_warning = f"git_repo_check_unavailable: {exc}"
-        state_root_overlaps = any(
-            cache == root or cache in root.parents or root in cache.parents for root in (cwd, repo_root)
-        )
+        state_root_overlaps = any(_paths_overlap(cache, root) for root in (cwd, repo_root))
 
     report: Dict[str, Any] = {
         "python": sys.version.split()[0],
@@ -273,7 +282,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     state_root = store.get_state_root()
     cache = state_root.resolve()
-    if any(cache == root or cache in root.parents or root in cache.parents for root in (source_cwd, repo_root)):
+    if any(_paths_overlap(cache, root) for root in (source_cwd, repo_root)):
         raise SystemExit(f"State root must not overlap the workspace: {cache}")
     store.ensure_dir_private(state_root)
     tdir = store.task_dir_for(task_id)
@@ -304,7 +313,10 @@ def cmd_init(args: argparse.Namespace) -> None:
             try:
                 if use_worktree:
                     base_commit = rev_pre.stdout.strip()
-                    rel_sub = source_cwd.relative_to(repo_root)
+                    prefix = workspace.run_git(source_cwd, ["rev-parse", "--show-prefix"])
+                    if prefix.returncode:
+                        raise SystemExit(f"Cannot determine working subdirectory: {prefix.stderr.strip()}")
+                    rel_sub = Path(prefix.stdout.removesuffix("\n"))
                     if rel_sub != Path("."):
                         sub_type = workspace.run_git(repo_root, ["cat-file", "-t", f"{base_commit}:{rel_sub}"])
                         if sub_type.returncode or sub_type.stdout.strip() != "tree":
@@ -330,9 +342,10 @@ def cmd_init(args: argparse.Namespace) -> None:
                         "cleaned": False,
                     }
                     wt_resolved = wt_path.resolve()
-                    work_cwd = (wt_path / rel_sub).resolve() if str(rel_sub) != "." else wt_resolved
-                    if ((work_cwd != wt_resolved and wt_resolved not in work_cwd.parents)
-                            or not work_cwd.is_dir() or workspace.git_root(work_cwd) != wt_resolved):
+                    work_cwd = (wt_path / rel_sub).resolve()
+                    inside = work_cwd.is_dir() and _contains_path(wt_resolved, work_cwd)
+                    work_root = workspace.git_root(work_cwd) if inside else None
+                    if work_root is None or store._directory_key(work_root) != store._directory_key(wt_resolved):
                         raise SystemExit(
                             f"Working subdirectory `{rel_sub}` missing or outside worktree `{wt_path}` at `{base_ref}`."
                         )
@@ -342,7 +355,10 @@ def cmd_init(args: argparse.Namespace) -> None:
                     raise SystemExit(f"Spec already exists: {spec_path}")
                 created_files.append(spec_path)
                 store.write_private_text(spec_path, spec_text)
-                baseline = workspace.observe_workspace(work_cwd, backup_root=tdir, created_files=created_files)
+                # The snapshot computes a lexical prefix against Git's spelling of the root.
+                # Keep the stored cwd under the configured cache path for task ownership checks.
+                snapshot_cwd = work_root / rel_sub if use_worktree else work_cwd
+                baseline = workspace.observe_workspace(snapshot_cwd, backup_root=tdir, created_files=created_files)
 
                 state = {
                     "state_version": store.STATE_VERSION,
@@ -412,6 +428,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
     if older_than_days < 0:
         raise SystemExit("--older-than-days must be non-negative")
     dry_run = bool(args.dry_run)
+    all_sessions = bool(getattr(args, "all_sessions", False))
 
     pruned: List[Dict[str, Any]] = []
     skipped_active: List[str] = []
@@ -456,10 +473,11 @@ def cmd_prune(args: argparse.Namespace) -> None:
                     if _has_uncleaned_worktree(entry, st):
                         skipped_active.append(tid)
                         continue
-                    if st.get("main_session_id") and not session_finished(st):
+                    # Cross-session cleanup requires an explicit finish, including for unassigned tasks.
+                    if (all_sessions or st.get("main_session_id")) and not session_finished(st):
                         skipped_sessions.append(tid)
                         continue
-                    if st.get("main_session_id") != session_id:
+                    if not all_sessions and st.get("main_session_id") != session_id:
                         skipped_other.append(tid)
                         continue
 
@@ -475,8 +493,10 @@ def cmd_prune(args: argparse.Namespace) -> None:
             except store.LockContentionError:
                 skipped_locked.append(tid)
 
+    pruned_native_count = native.prune_records(older_than_days, session_id, all_sessions=all_sessions, dry_run=dry_run)
     reporting.emit({
         "dry_run": dry_run, "older_than_days": older_than_days,
+        "pruned_native_count": pruned_native_count,
         "pruned": pruned, "pruned_count": len(pruned), "skipped_active_worktrees": skipped_active,
         "skipped_active_sessions": skipped_sessions,
         "skipped_other_sessions": skipped_other,
@@ -563,6 +583,8 @@ def cmd_list(args: argparse.Namespace) -> None:
             continue
         item = {
             "task_id": entry.name,
+            "main_session_id": state.get("main_session_id"),
+            "finished": session_finished(state) if supported else False,
             "state_version": version,
             "title": state.get("title", ""),
             "kind": state.get("kind", "general"),

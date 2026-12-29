@@ -16,6 +16,7 @@ WORKER_ROLES = ("work", "rework")
 PREVIEW_BYTES = 16_000
 REVIEW_STREAM_CHARS = 2000
 REVIEW_FAIL_STREAM_CHARS = 4000
+SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
 ZERO_TESTS = re.compile(r"\b(?:ran 0 tests?|collected 0 items?|no tests (?:ran|found))\b", re.IGNORECASE)
 
 
@@ -70,8 +71,10 @@ def _resume_reason(previous: Optional[dict], record: dict) -> Optional[str]:
             return f"{key} changed"
     if previous["status"] != "completed":
         return f"previous round {previous['status']}"
-    if not previous.get("session_id"):
-        return "no session_id"
+    sid = previous.get("session_id")
+    pattern = {"opencode": agents.OPENCODE_SESSION_ID, "pi": agents.PI_SESSION_ID}.get(record["agent"], SESSION_ID)
+    if not isinstance(sid, str) or not pattern.fullmatch(sid):
+        return "invalid session_id"
     if record["role"] == "review":
         if previous.get("policy") != record["policy"]:
             return "readonly policy changed"
@@ -286,7 +289,7 @@ class RoundRunner:
         self.before = self._snapshot("pre")
         self.record["started_at"] = state.utc_now()
         self.task["rounds"].append(self.record)
-        state.save_state(self.task)
+        self._next_child_seq()
         started = time.monotonic()
         self.heartbeat_sec = process.heartbeat_interval()
         try:
@@ -351,7 +354,8 @@ class RoundRunner:
         for index, command in enumerate(self.args.cmd, 1):
             if self.git_isolated_root is not None:
                 state.validate_git_isolation(self.task)
-            self._next_child_seq()
+            if index > 1:
+                self._next_child_seq()
             self._publish("verifying")
             run = process.run_subprocess_managed(
                 ["/bin/sh", "-c", command], input_text=None, cwd=self.cwd, env=env,
@@ -410,7 +414,7 @@ class RoundRunner:
         if resumed_round is not None:
             prev = next((r for r in self.task["rounds"] if r["round"] == resumed_round), None)
             prev_post = workspace.read_snapshot((prev or {}).get("observation", {}).get("post_snapshot"))
-            if prev_post and all(prev_post.get(k) == current.get(k) for k in ("is_git", "root", "cwd_prefix")):
+            if prev_post and workspace.same_workspace_identity(prev_post, current):
                 try:
                     delta = workspace.compare_snapshots(prev_post, current, self.task["scope"])
                     since_resumed = {
@@ -482,7 +486,6 @@ class RoundRunner:
         self.artifacts.update(prompt=f"{self.prefix}-prompt.md", stdout=f"{self.prefix}.stdout",
                               stderr=f"{self.prefix}.stderr", output=f"{self.prefix}.md")
         state.write_private_text(Path(self.artifacts["prompt"]), prompt)
-        self._next_child_seq()
         self._publish("agent_running")
         result = self._invoke(prompt)
         for key in ("exit_code", "session_id", "models_used", "cost_usd", "usage", "permission_denials",

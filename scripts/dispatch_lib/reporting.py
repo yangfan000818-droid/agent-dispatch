@@ -4,7 +4,9 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Optional
 
@@ -61,6 +63,9 @@ def _round_summary(state: dict) -> dict:
 
 
 def _totals(state: dict) -> dict:
+    def valid_metric(value: Any) -> bool:
+        return type(value) in (int, float) and 0 <= value <= sys.float_info.max and math.isfinite(value)
+
     duration = 0.0
     duration_rounds = 0
     costs: list[float] = []
@@ -70,11 +75,11 @@ def _totals(state: dict) -> dict:
         if record.get("role") != "verify":
             agent_rounds += 1
         dur = record.get("duration_sec")
-        if isinstance(dur, (int, float)) and not isinstance(dur, bool):
+        if valid_metric(dur):
             duration += float(dur)
             duration_rounds += 1
         cost = record.get("cost_usd")
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        if valid_metric(cost):
             costs.append(float(cost))
         for model in store.as_list(record.get("models_used")):
             if isinstance(model, str) and model and model not in models:
@@ -119,10 +124,18 @@ def _inspect(state: dict, refresh: bool = False) -> dict:
         current, delta = observe(state)
         observed_at = store.utc_now()
     else:
+        warnings = ["Workspace missing; live delta unavailable."]
+        if not refresh:
+            # Evidence warnings are selected and ordered separately by rounds.evidence_warnings.
+            saved = state["baseline"].get("warnings", []) + store.as_list((latest or {}).get("warnings"))
+            warnings = [w for w in saved if isinstance(w, str)
+                        and not w.startswith(("verdict_inconsistency:", "review_evidence_missing:",
+                                              "verdict_advisory:", "zero_tests:"))
+                        and not re.match(r"verify R[0-9]+ freshness:", w)]
         delta = {
             "changed_files": [], "out_of_scope_files": [],
             "coverage": recorded.get("coverage", "unknown"), "hash_skipped": recorded.get("hash_skipped"),
-            "warnings": ["Workspace missing; live delta unavailable."] if refresh else recorded.get("warnings", []),
+            "warnings": warnings,
         }
         if applied:
             for key in ("changed_files", "out_of_scope_files", "pre_dirty_touched", "head_changed"):
@@ -228,6 +241,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     info["warnings"].extend(rounds.evidence_warnings(*rounds.current_checks(state["rounds"]), live=live))
     if refresh:
         _read_review(info["latest_review"], Path(info["task_dir"]), info["warnings"])
+    info["warnings"] = list(dict.fromkeys(info["warnings"]))
     emit(info)
 
 
@@ -242,7 +256,7 @@ def _read_review(record: Optional[dict], task_dir: Path, warnings: list[str]) ->
         return None
     try:
         artifact = Path(path)
-        if artifact.is_symlink() or task_dir.resolve() not in artifact.resolve().parents:
+        if artifact.is_symlink() or not store.is_within_dir(artifact, task_dir):
             warnings.append(f"review_artifact_invalid: {label} unsafe path")
             return None
         if not artifact.is_file():

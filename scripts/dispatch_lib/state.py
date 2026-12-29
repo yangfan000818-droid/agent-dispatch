@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 STATE_VERSION = 2
 SKILL_DIR = Path(__file__).resolve().parent.parent.parent
@@ -110,10 +110,20 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+SESSION_ENV_VARS = (
+    "AGENT_DISPATCH_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+)
+
+
 def detect_main_session(explicit: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
     if explicit is not None:
         return explicit, "--session"
-    for name in ("AGENT_DISPATCH_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "OPENCODE_SESSION_ID"):
+    for name in SESSION_ENV_VARS:
         value = os.getenv(name)
         if value:
             return value, name
@@ -361,20 +371,29 @@ def acquire_lock(
     ensure_dir_private(lock_path.parent)
     mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
     deadline = time.monotonic() + max(0.0, wait_sec)
+    stale_retries = 3
     while True:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "r+", encoding="utf-8") as fobj:
             try:
                 fcntl.flock(fobj.fileno(), mode)
-                current = os.path.samestat(os.fstat(fobj.fileno()), os.stat(lock_path))
-            except (BlockingIOError, FileNotFoundError):
-                current = False
-            if current:
+            except BlockingIOError:
+                pass
+            else:
                 try:
-                    yield
-                finally:
-                    fcntl.flock(fobj.fileno(), fcntl.LOCK_UN)
-                return
+                    current = os.path.samestat(os.fstat(fobj.fileno()), os.lstat(lock_path))
+                except FileNotFoundError:
+                    current = False
+                if current:
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(fobj.fileno(), fcntl.LOCK_UN)
+                    return
+                # A concurrent purge can unlink the inode between open and flock.
+                if stale_retries:
+                    stale_retries -= 1
+                    continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise LockContentionError(
@@ -409,6 +428,43 @@ def task_lock(task_id: str, *, shared: bool = False, wait_sec: float = 0.0) -> I
         yield
 
 
+def canonical_path(path: Path) -> Path:
+    """Resolve links and recover on-disk spelling on case-insensitive Darwin volumes."""
+    resolved = path.resolve()
+    if sys.platform != "darwin" or not hasattr(fcntl, "F_GETPATH"):
+        return resolved
+    ancestor = resolved
+    try:
+        while not ancestor.exists() and ancestor != ancestor.parent:
+            ancestor = ancestor.parent
+        fd = os.open(ancestor, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        finally:
+            os.close(fd)
+        if raw.startswith(b"/"):
+            return Path(os.fsdecode(raw)) / resolved.relative_to(ancestor)
+    except (OSError, ValueError):
+        pass
+    return resolved
+
+
+def paths_overlap(a: Path, b: Path) -> bool:
+    a, b = canonical_path(a), canonical_path(b)
+    return a == b or a in b.parents or b in a.parents
+
+
+def is_within_dir(child: Path, parent: Path) -> bool:
+    try:
+        return canonical_path(child).is_relative_to(canonical_path(parent))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def is_same_child_path(actual: Path, expected_parent: Path, child_name: str) -> bool:
+    return canonical_path(actual.parent) == canonical_path(expected_parent) and actual.name == child_name
+
+
 def _directory_key(path: Path) -> str:
     # resolve() can preserve distinct spellings on case-insensitive volumes.
     try:
@@ -439,7 +495,7 @@ def cwd_lock(cwd: Path, *, shared: bool = False, wait_sec: float = 0.0) -> Itera
 def worktree_meta_lock(repo_root: Path, *, wait_sec: float = 10.0) -> Iterator[None]:
     root = get_state_root()
     ensure_dir_private(root)
-    digest = hashlib.sha256(str(repo_root.resolve()).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(_directory_key(repo_root.resolve()).encode("utf-8")).hexdigest()[:16]
     with acquire_lock(
         root / ".locks" / f"wtmeta-{digest}.lock",
         f"Worktree metadata for {repo_root}",
@@ -462,16 +518,19 @@ def workspace_conflict(target: Path, session_id: Optional[str], task_id: Optiona
     State files are replaced atomically. Taking other task locks here would
     invert the task -> workspace lock order.
     """
+    def candidate(task: dict) -> bool:
+        return (task.get("task_id") != task_id and not task.get("use_worktree")
+                and not task.get("workspace_pending") and task.get("main_session_id") != session_id
+                and isinstance(task.get("rounds"), list) and not session_finished(task))
+
     target = target.resolve()
     target_key = _directory_key(target)
     ancestors = {_directory_key(parent) for parent in target.parents}
     ancestors.add(target_key)
-    for entry, task, supported in saved_tasks():
-        if not supported or entry.name == task_id or task["use_worktree"] or task.get("workspace_pending"):
+    for entry, task, supported in saved_tasks(prefilter=candidate):
+        if not supported:
             continue
         owner = task.get("main_session_id")
-        if owner == session_id or session_finished(task):
-            continue
         # Older standalone tasks have no finish operation. Only an interrupted
         # runner with a potentially live child can still hold this workspace.
         if not owner and not any(item["status"] == "running" for item in task["rounds"]):
@@ -512,7 +571,9 @@ def validate_task_id(task_id: str) -> str:
         or ".." in task_id
         or "/" in task_id
         or "\\" in task_id
-        or not TASK_ID_RE.match(task_id)
+        or "\n" in task_id
+        or "\r" in task_id
+        or not TASK_ID_RE.fullmatch(task_id)
     ):
         raise SystemExit(f"Invalid task_id: {task_id!r}")
     return task_id
@@ -625,7 +686,8 @@ def session_finished(task: dict) -> bool:
     return type(finished) is int and finished == len(task["rounds"])
 
 
-def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = False) -> Iterator[tuple[Path, dict, bool]]:
+def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = False,
+                prefilter: Optional[Callable[[dict], bool]] = None) -> Iterator[tuple[Path, dict, bool]]:
     root = get_state_root()
     for entry in root.iterdir() if root.is_dir() else ():
         path = entry / "state.json"
@@ -640,6 +702,8 @@ def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = Fa
             if session_id and (not supported or state.get("main_session_id") != session_id):
                 continue
             if supported:
+                if prefilter is not None and not prefilter(state):
+                    continue
                 validate_state(state, entry.name)
                 if session_id and not include_finished and session_finished(state):
                     continue
@@ -687,9 +751,7 @@ def ensure_cwd_exists(state: Dict[str, Any]) -> Path:
         raise SystemExit(f"Task workspace directory does not exist: {cwd}{hint}")
     wt = state.get("worktree") or {}
     if state.get("use_worktree") and wt.get("path"):
-        wt_resolved = Path(wt["path"]).resolve()
-        cwd_resolved = cwd.resolve()
-        if cwd_resolved != wt_resolved and wt_resolved not in cwd_resolved.parents:
+        if not is_within_dir(cwd, Path(wt["path"])):
             raise SystemExit(f"Task workspace escapes worktree: {cwd}")
     return cwd
 

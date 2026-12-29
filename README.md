@@ -16,7 +16,7 @@
 
 主会话负责[分组与补位](references/advanced.md#分组与补位)，每次 `dispatch work` 只运行一个 Worker。Git 项目[并行写入各用独立工作树](references/advanced.md#并行派发与集成)。普通目录也能[并行新建文档](references/advanced.md#非-git-文档并行交付)，各组在私有目录起草，独立只读复核后统一交付。
 
-[三个核心角色](#三个核心角色) · [运行方式](#三种运行方式怎么选) · [快速开始](#快速开始全程-cli-最小闭环) · [流程图](#从头到尾怎么跑) · [12 节点详解](#12-个流程节点大白话详解) · [后台 8 步](#每干一轮后台偷偷帮你做哪-8-件事) · [安全闸门](#安全闸门什么情况会拦住你) · [常用小工具](#平时还会用到的-6-个小工具) · [Agent 策略与项目结构](#支持的-agent-策略与项目结构)
+[三个核心角色](#三个核心角色) · [运行方式](#三种运行方式怎么选) · [快速开始](#快速开始全程-cli-最小闭环) · [流程图](#从头到尾怎么跑) · [12 节点详解](#12-个流程节点大白话详解) · [后台 8 步](#每干一轮后台偷偷帮你做哪-8-件事) · [安全闸门](#安全闸门什么情况会拦住你) · [常用小工具](#平时还会用到的-10-个小工具) · [Agent 策略与项目结构](#支持的-agent-策略与项目结构)
 
 ---
 
@@ -71,10 +71,10 @@ python3 scripts/dispatch.py board --json --current-session --include-finished
 }
 ```
 
-也可以由主会话显式登记。原生记录单独存于状态目录的 `.native/`，供面板和 JSON 看板使用。运行中记录默认可见，结束后通过 `--include-finished` 查看。
+也可以由主会话显式登记。原生记录单独存于状态目录的 `.native/`，供面板和 JSON 看板使用。首次用 `--status running` 和非空 `--title` 登记，`--cwd` 指定已有项目目录（默认当前目录，更新时不改变）。按会话查询时，运行中记录默认可见，结束后通过 `--include-finished` 查看。
 
 ```sh
-python3 scripts/dispatch.py native agent-123 --session demo --status running --title '检查筛选条件' --agent Codex
+python3 scripts/dispatch.py native agent-123 --session demo --status running --title '检查筛选条件' --agent Codex --cwd "$PWD"
 python3 scripts/dispatch.py board --json --session demo
 python3 scripts/dispatch.py native agent-123 --session demo --status completed
 ```
@@ -104,7 +104,7 @@ python3 scripts/dispatch.py native agent-123 --session demo --status completed
 
 ## 快速开始（全程 CLI 最小闭环）
 
-在仓库目录中运行以下示例（替换为你的项目路径、允许范围与验证命令）：
+在仓库目录中分步运行以下示例（替换为你的项目路径、允许范围与验证命令）。如果宿主未提供[主会话标识](references/advanced.md#主会话归组)，先为本次会话设置唯一且固定的 `AGENT_DISPATCH_SESSION_ID`，否则无法 `finish`。
 
 ```sh
 dispatch() { PYTHONDONTWRITEBYTECODE=1 python3 scripts/dispatch.py "$@"; }
@@ -141,7 +141,10 @@ dispatch finalize "$id" --decision accepted --evidence '验证与复核通过，
 
 # 6. 合回主目录（仅 --worktree 任务；先预演拿指纹再实写）
 dispatch apply "$id" --dry-run
-dispatch apply "$id"
+# 确认无占用冲突并核对预演结果；没有 preview_sha256 时不要继续实写
+preview_sha256='替换为预演返回的 preview_sha256'
+dispatch apply "$id" --expect "$preview_sha256"
+# 确认 applied=true，核对 applied_patch_sha256 与预演的 patch_sha256 及源仓实际改动
 
 # 7. 清掉副本（先预演再清理） → 8. 正式结案
 dispatch cleanup "$id" --dry-run
@@ -227,14 +230,15 @@ flowchart TD
 | 字段 | 说明 |
 | --- | --- |
 | `tools` | `claude`、`codex`、`agy`、`pi`、`opencode`、`git` 的路径与 `--version` |
-| `configured_models` | 只读检测各 Agent 配置文件里的默认模型 |
+| `configured_models` | 只读检测配置中的默认模型（如 Claude 用户设置、Codex 的 `config.toml`、AGY 的 `settings.json`）；未识别为 `null`，不代表实际轮次一定使用该模型 |
 | `session` | `detected` / `source` / `session_id`（无效时写入 `warnings`） |
-| `claude_default_permission_mode` | 检查 local / project / user 设置；`bypassPermissions` 与 `acceptEdits` 会告警 |
+| `claude_default_permission_mode` | 按 local / project / user 检测；`bypassPermissions`、`acceptEdits` 及默认回退到 `acceptEdits` 的情形会告警 |
 | `state_root_overlaps_workspace` | `AGENT_DISPATCH_HOME` 或默认缓存是否与工作区 / 仓库重叠 |
 | `schemas.review` / `cache_stats` | Schema 合法性、任务数、活跃工作树数与体积（>200 MB 告警） |
 
 **实现规则**
 
+- `doctor` 不测试实际工具权限。派发时 Claude 复核使用 `--safe-mode` 和 `--tools Read,Glob,Grep`，Codex 使用 `--no-daemon`，AGY 使用 `--no-server`。详见[默认权限策略](#默认权限策略)。
 - 可用 `dispatch list --active-worktrees` 核查告警中提到的未清理副本。
 - 状态目录体积遍历上限为 10,000 个条目，超限时 `size_truncated=true`。
 
@@ -268,7 +272,7 @@ flowchart TD
 | `kind` | `general`（默认，含迁移）、`code`、`docs`、`research` |
 | `default_worker` / `default_reviewer` | 新任务默认由 `claude` 执行、`opencode` 复核，已有任务沿用立项时保存的配置 |
 | `scope` | CLI 传入逗号分隔的 glob 或前缀，落盘为字符串列表；只做事后审计 |
-| `main_session_id` | 依次取 `--session`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID` |
+| `main_session_id` | 依次取 `--session`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID`、`ANTIGRAVITY_ROOT_CONVERSATION_ID`、`ANTIGRAVITY_CONVERSATION_ID` |
 | `use_worktree` / `worktree.apply_state` | 默认 `false` 原地；`true` 时初始 `pending` → `applying` → `applied` 或 `uncertain` |
 | `--git-isolated` | 与 `--worktree` 互斥，要求显式 `--cwd` 且非 Git 仓库/子目录；启用 `GIT_ALLOW_PROTOCOL=file` 并禁用全局与系统配置 |
 
@@ -303,11 +307,11 @@ flowchart TD
 | 字段 | 说明 |
 | --- | --- |
 | `rounds[-1].status` | `running` → `completed` / `failed` / `timeout` / `interrupted`（`timeout` 为独立状态） |
-| `exit_code` / `error_kind` | `process`、`protocol`、`timeout`、`interrupted`、`execution`、`audit` |
-| `diagnosis.kind` / `diagnosis.advice` | 失败或超时时的原因分类：`upstream_429`、`upstream_5xx`、`timeout_progress`、`timeout_no_progress` 及处理建议 |
+| `exit_code` / `error_kind` | 进程退出码与错误分类：`process`、`protocol`、`schema`、`timeout`、`interrupted`、`execution`、`audit` |
+| `diagnosis.kind` / `diagnosis.advice` | 失败或超时时的原因分类：`upstream_429`、`upstream_5xx`、`timeout_progress`、`timeout_no_progress`、`protocol_failure`、`process_failure` 及处理建议（基于有限日志，不能替代退出码） |
 | `session_id` | 供 `rework` 默认续接；新 `work` 默认不续接 |
 | `observation.touched_files` | 轮前后快照对比出的改动 |
-| `warnings` | `out_of_scope_files`、`permission_denials`、Git `HEAD` 变化、输出不完整（`output_complete=false`）等 |
+| `warnings` / `output_complete` | 留意 `out_of_scope_files`、`permission_denials` 和 Git `HEAD` 变化；Agent 输出不完整时 `output_complete=false`，即使退出码为 0 也不能采信 |
 
 **实现规则**
 
@@ -340,14 +344,14 @@ flowchart TD
 | 字段 | 说明 |
 | --- | --- |
 | `commands[].outcome` | `PASS` / `FAIL` / `ERROR`（超时或中断记 `ERROR`） |
-| `status` / `exit_code` | 轮次 `status` 为 `completed` / `timeout` / `interrupted` / `failed`；`exit_code` 取首个非零退出码（超时 `124` / 中断 `130`）；命令级另记 `commands[].timed_out` |
+| `status` / `exit_code` | 轮次 `status` 为 `completed` / `timeout` / `interrupted` / `failed`；正常跑完取首个非零退出码（全通过为 `0`），超时 `124`，信号中断为 `128 + 信号编号`（如 Ctrl+C 为 `130`）；命令级另记 `timed_out`、`interrupted` |
 | `warnings` | `zero_tests`（匹配 `Ran 0 tests` 等）、`output_complete=false`、`--readonly` 下的 `unexpected_edits` |
 | `freshness` | 之后用 `status --refresh` 核对证据时效 |
 
 **实现规则**
 
-- 每条 `--cmd` 默认超时 300 秒；按顺序用 `/bin/sh -c` 执行，只运行主会话审核过的命令。
-- 单条日志落盘末尾最多 16 KiB 脱敏预览；传给 Reviewer 时 stdout / stderr 各取末尾最多 2000 字符，失败命令放宽到 4000 字符。
+- `--timeout` 为正整数秒，每条 `--cmd` 默认超时 300 秒；按顺序用 `/bin/sh -c` 执行，只运行主会话审核过的命令。
+- 每条命令的 stdout / stderr 日志各最多 50 MiB，状态记录中每个流的末尾预览最多 16,000 字节；传给 Reviewer 时 stdout / stderr 各取末尾最多 2000 字符，失败命令放宽到 4000 字符。
 
 </details>
 
@@ -478,7 +482,7 @@ flowchart TD
 
 **实现规则**
 
-- `status` 与 `report` 默认只读 `state.json`；加 `--refresh` 才会重新扫描工作区并逐轮核对复核 JSON 摘要。
+- `status` 与 `report` 默认只读已存状态；加 `--refresh` 才会重新扫描工作区，`status` 核对最新复核 JSON，`report` 逐轮核对。
 - 遇到 `stale`、`unknown` 或 `review_artifact_*` 告警先排查、按需重跑；历史轮次告警会保留。
 - `finalize` 不会自动结束会话编排，终审后仍需单独执行 `finish`；新轮次或现场变化后重新核对并终审。
 
@@ -498,7 +502,7 @@ flowchart TD
   - 真贴完后对比一下两个“指纹”（`patch_sha256` 和 `applied_patch_sha256`），一样就说明没走样。
   - 遇到敏感文件、补丁太大（>10 MiB）或跟主目录已有改动撞车，系统会死死拦住不让贴。
 - **命令入口**：
-  - 全托管（CLI）：`dispatch apply ID --dry-run` → `dispatch apply ID [--expect SHA256] [--allow-out-of-scope] [--allow-incomplete-audit] [--allow-readonly-edits]`
+  - 全托管（CLI）：`dispatch apply ID --dry-run` → `dispatch apply ID --expect SHA256` → 核对源仓后 `dispatch cleanup ID`。需要显式放行时，预演和实写传入相同的[放行开关](#手动放行开关与不可放行红线)。
   - 半托管（混合）/ 轻装（全原生）：跳过（改动本来就在原目录里，不用合回）。
 
 <details>
@@ -508,6 +512,7 @@ flowchart TD
 
 | 字段 | 说明 |
 | --- | --- |
+| `preview_sha256` | 绑定任务、源仓路径、补丁和源仓快照，传给 `--expect`；补丁为空或目标快照不完整时不返回 |
 | `patch_sha256` / `applied_patch_sha256` | 预演摘要与实写摘要；回灌后比对两者 |
 | `apply_state` | `pending` → `applying` → `applied` 或 `uncertain` |
 | `warnings` | `out_of_scope_files`、`eol_conversion`、`source_head_drifted`、`source_dirty`、证据 `stale` / `unknown` 等 |
@@ -516,7 +521,7 @@ flowchart TD
 **实现规则**
 
 - 可显式放行：`--allow-out-of-scope`、`--allow-incomplete-audit`（仅当前现场完整时）、`--allow-readonly-edits`。
-- 不可放行：`apply_state_blocked`、`running_round_active`、当前现场不完整、`dirty_overlap`、`sensitive_files_in_patch`、`patch_too_large`、`patch_check_failed`、`patch_missing_paths`、`unobserved_patch_paths`、`patch_empty_despite_changes`、`whitespace_config_failed`。
+- 当前现场观察不完整、预演不匹配或检查期间现场变化均不可放行，详见[安全闸门](#安全闸门什么情况会拦住你)。
 - 出现 `eol_conversion` 时，即使补丁摘要一致，源仓文件字节也可能因换行符转换变化。
 
 </details>
@@ -545,12 +550,13 @@ flowchart TD
 | `cleanable` / `would_remove_worktree` / `status` / `reason` | `--dry-run` 预演输出，用于判断能否普通清理及拒绝原因（与 `--force` / `--purge` 互斥） |
 | `worktree.cleaned` | `state.json` 中的清理完成标记 |
 | `worktree_removed` / `artifacts_purged` | 命令返回的实际清理布尔值 |
-| `dirty_files` / `ignored_files` / `staged_divergent_files` | 默认拒绝时返回的前 20 条明细及计数 |
+| `dirty_files` / `ignored_files` / `staged_divergent_files` | 相应检查返回的前 20 条明细；前两类另有 `dirty_file_count` / `ignored_file_count` |
 
 **实现规则**
 
+- `cleanup --dry-run` 对任务状态、工作树、真实 Git 索引和仓库对象库零写入，不删除工作树或记录。计算指纹时使用临时索引和临时对象目录。相比之下，`apply --dry-run` 虽不贴补丁，但 `build_worktree_patch` 用临时索引执行 `git add -A` 和 `git write-tree`，可能写入仓库对象库。
 - 已交付且 `HEAD`、原始磁盘观察指纹、工作树指纹与索引 tree 均与 `applied` 一致，且无忽略文件、submodule、assume-unchanged / skip-worktree、clean filter 时可安全清理。
-- 只有 `running` 轮次会连同 `--force` 与 `--purge` 一起硬拒绝；`apply_state` 为 `applying` / `uncertain` 属于默认拒绝，需人工核对现场后再决定是否 `--force`。
+- `running` 轮次会连同 `--force` 与 `--purge` 一起硬拒绝；`apply_state` 为 `applying` / `uncertain` 属于默认拒绝，需人工核对现场后再决定是否 `--force`。
 
 </details>
 
@@ -644,28 +650,32 @@ flowchart TD
 
 | 遇到了什么情况 | 对应原因码 | `apply`（合回主目录） | `cleanup`（清掉副本） |
 | --- | --- | --- | --- |
-| 改到了允许范围之外的文件 | `out_of_scope_files` | 默认拦住；确认需要可加 `--allow-out-of-scope` | 不拦 |
+| 改到了允许范围之外的文件 | `out_of_scope_files` / `worker_out_of_scope_files` | 默认拦住；确认需要可加 `--allow-out-of-scope` | 不拦 |
 | 之前只读的质检 / 验证环节误改了文件 | `unexpected_edits` / `readonly_unexpected_edits` | 默认拦住；确认处理好可加 `--allow-readonly-edits` | 不拦 |
 | 之前有轮次的记录不完整（比如曾经卡死过） | `audit_complete=false` / `audit_incomplete` | 默认拦住；**仅当下现场完整时** 可加 `--allow-incomplete-audit` | 不拦 |
-| 现在工作区没扫全，连当下状态都说不准 | `live_observation_incomplete` | **直接拦住**（不可放行） | 不拦 |
+| 现在工作区没扫全，连当下状态都说不准 | `audit_incomplete`（`live_observation_complete=false`） | **直接拦住**（不可放行） | 另查交付指纹 |
+| 检查中工作树或源仓变化 | `worktree_changed_during_apply` / `target_changed_during_check` | 停止，核对现场后重新预演 | 保留未交付改动 |
+| `--expect` 与当前补丁或源仓快照不符 | `preview_mismatch` | 停止，重新核对预演结果 | 保留未交付改动 |
+| Git 实写补丁失败 | `patch_apply_failed` | 标记 `apply_state=uncertain`，不可直接重试 | 默认拦住，保留现场 |
 | 补丁要改的文件，主目录里也正改到一半 | `dirty_overlap` | **直接拦住**（不可放行） | 不拦 |
 | 带了密钥等敏感文件、补丁超 10 MiB 或贴不上去 | `sensitive_files_in_patch` / `patch_too_large` / `patch_check_failed` | **直接拦住**（不可放行） | 不拦 |
 | 还有一轮卡在“进行中”没收尾 | `running_round_active` | **直接拦住**（不可放行） | **死死拦住**（`--force` / `--purge` 都没用） |
 | 上次合回卡在半路，结果不确定 | `apply_state=applying\|uncertain` / `apply_state_blocked` | **直接拦住**（不可放行） | 默认拦住（文本报错保现场，核对后再 `--force`） |
 | 证据过期了，或者测试跑了 0 个用例 | `freshness: stale\|unknown` / `zero_tests` | 仅提醒，不拦 | 不拦 |
-| 副本里还有没交的改动或被忽略的文件 | `undelivered` / `ignored` | 不拦 | 默认拦住并列出清单（备份确认不要后再 `--force`） |
+| 副本里还有没交的改动或被忽略的文件 | `dirty_files` / `ignored_files`（清理明细） | 另查补丁和现场 | 默认拦住并列出清单（备份确认不要后再 `--force`） |
 
 ### 手动放行开关与不可放行红线
 
 - **可显式放行（仅对 `apply` 生效，放行会记入 `applied_overrides` 与 `warnings`）**：
   - `--allow-out-of-scope`：逐项确认越界修改确实有授权。
-  - `--allow-incomplete-audit`：仅当无 `running` 轮次且当下现场观察完整（`coverage=full` 且 `hash_skipped=false`）时生效。
+  - `--allow-incomplete-audit`：仅当无 `running` 轮次且当下现场观察完整（`coverage=full`、`hash_skipped=false` 且能计算观察摘要）时生效。
   - `--allow-readonly-edits`：确认历史只读误改已处置且当前差异符合预期。
 - **不可放行红线（`apply` 一律拦截）**：
-  - `apply_state_blocked`、`running_round_active`、`live_observation_incomplete`、`dirty_overlap`、`sensitive_files_in_patch`、`patch_too_large`（>10 MiB）、`patch_check_failed`。
+  - `apply_state_blocked`、`running_round_active`、`audit_incomplete`（`live_observation_complete=false`）、`dirty_overlap`、`sensitive_files_in_patch`、`patch_too_large`（>10 MiB）、`patch_check_failed`。
+  - `worktree_changed_during_apply`、`target_changed_during_check`、`preview_mismatch`：检查差异后重新预演；`patch_apply_failed`：先人工核对源仓和工作树，不要重复应用。
   - 补丁漏了净改动（`patch_missing_paths`）、出现未观测路径（`unobserved_patch_paths`）、有改动却打出空补丁（`patch_empty_despite_changes`）、读取空白符配置失败（`whitespace_config_failed`）。
 - **关于 `cleanup`**：
-  - 只有 `running` 轮次会连同 `--force` 与 `--purge` 一起硬拒绝。
+  - `running` 轮次即使加 `--force` 与 `--purge` 也会被拒绝。
   - `cleanup` 被拦住时返回 `error` 文本说明（不是 `apply_state_blocked` 原因码）。
   - 没开独立副本时无需 `apply`；`cleanup --purge` 仅在确认无卡死轮次时顺手删掉记录和锁。
 
@@ -673,27 +683,31 @@ flowchart TD
 
 | 场景 | `apply` 结论 | `cleanup` 结论 | 建议下一步命令 |
 | --- | --- | --- | --- |
-| 一切正常 | 可以直接合回 | 可以直接清理 | `dispatch apply ID --dry-run` → `dispatch cleanup ID` |
-| 改超了范围 | 先拦住，核对后可手动放行 | 可以直接清理 | `dispatch apply ID --dry-run --allow-out-of-scope` |
-| 之前有轮次没审全 | 先拦住，当下完整可放行 | 可以直接清理 | `dispatch apply ID --dry-run --allow-incomplete-audit` |
+| 一切正常 | 核对预演后实写 | 核对交付后清理 | `dispatch apply ID --dry-run` → `dispatch apply ID --expect SHA256` → `dispatch cleanup ID` |
+| 改超了范围 | 先拦住，核对后可手动放行 | 未交付改动不能直接清理 | `dispatch apply ID --dry-run --allow-out-of-scope` |
+| 之前有轮次没审全 | 先拦住，当下完整可放行 | 未交付改动不能直接清理 | `dispatch apply ID --dry-run --allow-incomplete-audit` |
 | 程序强杀卡死了 | 直接拦住，不能合回 | 死死拦住，强删也没用 | `dispatch reconcile ID`（先解冻） |
 | 上次合回半路失败 | 直接拦住，不能合回 | 默认拦住，保现场 | 先核对源仓和副本，勿重复贴补丁；确认不要后再 `dispatch cleanup ID --force` |
 | 副本还有未交改动 | 可以直接合回（视其他条件） | 默认拦住，列出清单 | `dispatch cleanup ID --dry-run` 查看清单；备份确认不要后再 `dispatch cleanup ID --force` |
 
 ---
 
-## 平时还会用到的 6 个小工具
+## 平时还会用到的 10 个小工具
 
-加上上面流程图里的 15 个子命令（`doctor`、`init`、`work`、`verify`、`review`、`rework`、`status`、`diff`、`report`、`finalize`、`apply`、`collect`、`cleanup`、`finish`、`reconcile`），共 **21 个子命令**。
+加上上面流程图里的 15 个子命令（`doctor`、`init`、`work`、`verify`、`review`、`rework`、`status`、`diff`、`report`、`finalize`、`apply`、`collect`、`cleanup`、`finish`、`reconcile`），共 **25 个子命令**。
 
 | 小工具 | 命令 | 作用 | 常用参数 |
 | --- | --- | --- | --- |
 | **看任务清单** | `dispatch list` | 一眼列出记过的任务和最新进度，也能只筛出还没删掉的副本。 | `[--active-worktrees] [--current-session \| --session SID] [--include-finished]` |
-| **看实时进度大盘** | `dispatch board` | 像看板一样盯住正在跑的任务，加 `--watch` 每 2 秒自动刷新。 | `[--current-session \| --session SID \| --all] [--include-finished] [--details] [--watch]` |
+| **看实时进度大盘** | `dispatch board` | 像看板一样盯住正在跑的任务，加 `--watch` 每 2 秒自动刷新。 | `[--current-session \| --session SID \| --all \| --terminal TTY PID] [--include-finished]`；文本用 `--details`、`--watch`，JSON 用 `--json [--log TASK_ID]`，按终端查询须用 JSON |
+| **更新计划** | `dispatch plan` | 替换任务的完整步骤，至少一步，参数可重复。 | `ID [--done STEP] [--doing STEP] [--next STEP] [--session SID]` |
+| **登记原生任务** | `dispatch native` | 供面板和 JSON 看板显示；首次须用 `running` 并给出标题。 | `ID --status STATUS [--title TEXT] [--agent NAME] [--cwd DIR] [--session SID]` |
+| **关联分屏** | `dispatch bind` | 将会话关联到当前或指定终端。 | `[--session SID] [--terminal TTY PID]` |
+| **接收宿主事件** | `dispatch panel-hook` | 自动关联会话或登记原生子任务。 | 从标准输入读取事件 JSON |
 | **看使用统计** | `dispatch stats` | 只读汇总近 N 个自然日（默认 7 天）创建的任务统计、完成率、完整流程双通过率及已回灌未清理工作树积压。 | `[--days N] [--current-session \| --session SID]` |
 | **接手旧任务** | `dispatch attach` | 把以前或别的窗口的任务挪到当前会话继续管；正在跑的时候不让挪。 | `ID [--session SID]` |
 | **不打扰地偷看进度** | `dispatch resume` | 只读查看交接摘要，不会扫描文件也不会开工；锁忙时也能看心跳。 | `ID` |
-| **定期大扫除** | `dispatch prune` | 清理当前会话 7 天前已结案的记录。无会话标识时只清理无归属记录。运行中的任务和活跃工作树会保留。 | `[--older-than-days N] [--dry-run] [--session SID]` |
+| **定期大扫除** | `dispatch prune` | 默认清理当前会话 7 天前已结案的记录；无标识时只清理无归属记录。`--all-sessions` 跨会话清理已结案任务，过期原生终态记录另计 `pruned_native_count`。保留运行中任务和活跃工作树。 | `[--older-than-days N] [--dry-run] [--session SID] [--all-sessions]` |
 
 ---
 
@@ -703,9 +717,9 @@ flowchart TD
 
 | Agent | Worker | Reviewer |
 | --- | --- | --- |
-| `claude` | 默认读取项目与用户配置；缺失或为 `default`、`manual`、`plan` 时用 `acceptEdits` | `plan` 并禁用常见编辑工具 |
-| `codex` | `workspace-write`，不请求审批 | `read-only`，不请求审批 |
-| `agy` | 默认 `auto` | `plan` 并启用 CLI 沙箱 |
+| `claude` | 默认读取项目与用户配置；缺失或为 `default`、`manual`、`plan` 时用 `acceptEdits` | `plan`，加 `--safe-mode` 和 `--tools Read,Glob,Grep`，并禁用常见编辑工具；CLI 尽力限制为只读，不是操作系统沙箱 |
+| `codex` | `--no-daemon`，`workspace-write`，不请求审批 | `--no-daemon`，`read-only`，不请求审批 |
+| `agy` | `--no-server`，默认 `auto` | `--no-server`，`plan` 并启用 CLI 沙箱 |
 | `pi` | 沿用 Pi 的工具和信任配置 | 仅开放 `read,grep,find,ls`，禁用扩展、MCP 和受信任设置控制的项目资源 |
 | `opencode`（OpenCode v2） | 沿用配置，交互审批请求自动拒绝 | 通过独立的 `agent-dispatch-review` 角色仅开放 `read,glob,grep` |
 

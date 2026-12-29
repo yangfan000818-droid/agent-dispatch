@@ -68,7 +68,8 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
     root, repo = Path(tree["path"]), Path(tree["repo_root"])
     if tree["apply_state"] in ("applying", "uncertain"):
         raise worktree.PatchRejected("apply_state_blocked", apply_state=tree["apply_state"])
-    if tree["cleaned"] or root.is_symlink() or root != store.task_dir_for(state["task_id"]) / "worktree":
+    if (tree["cleaned"] or root.is_symlink()
+            or not store.is_same_child_path(root, store.task_dir_for(state["task_id"]), "worktree")):
         raise SystemExit(f"Worktree cleaned or path unsafe: {root}")
     if any(record["status"] == "running" for record in state["rounds"]):
         raise worktree.PatchRejected("running_round_active")
@@ -185,6 +186,9 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
     check = apply("--check")
     if check.returncode:
         raise worktree.PatchRejected("patch_check_failed", stderr=check.stderr.strip())
+    recheck = workspace.observe_workspace(root)
+    if recheck["head"] != current["head"] or worktree.observation_digest(recheck) != obs_digest:
+        raise worktree.PatchRejected("worktree_changed_during_apply", live_observation_complete=False)
     digest = hashlib.sha256(patch.data).hexdigest()
     if args.dry_run or expected is not None:
         preview = _preview_digest(state["task_id"], repo, digest, source, source_status)
@@ -349,6 +353,14 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                         break
                 except (KeyError, TypeError, ValueError):
                     continue
+        seq_matches = (
+            len(running) == 1
+            and matched_record is running[0]
+            and type(matched_record.get("child_seq")) is int
+            and matched_record["child_seq"] >= 1
+            and matched_runtime is not None
+            and matched_runtime.get("child_seq") == matched_record["child_seq"]
+        )
         child_pgid = matched_runtime.get("child_pgid") if matched_runtime else None
         saved_lstart = matched_runtime.get("child_lstart") if matched_runtime else None
         terminated_pgid = None
@@ -382,6 +394,14 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                         "message": "Inspect process group before passing --terminate-child.",
                     })
                     sys.exit(1)
+                if not seq_matches:
+                    reporting.emit({
+                        "task_id": args.task_id,
+                        "reconciled": False,
+                        "reason": "child_seq_mismatch",
+                        "child_pgid": child_pgid,
+                    })
+                    sys.exit(1)
                 if not saved_lstart:
                     reporting.emit({
                         "task_id": args.task_id,
@@ -401,14 +421,7 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                     })
                     sys.exit(1)
                 terminated_pgid = child_pgid
-        auto_verified = (
-            len(running) == 1
-            and matched_record is running[0]
-            and child_pgid is not None
-            and matched_record.get("child_seq") is not None
-            and matched_runtime is not None
-            and matched_runtime.get("child_seq") == matched_record.get("child_seq")
-        )
+        auto_verified = seq_matches and child_pgid is not None
         if not auto_verified and not confirm_stopped:
             reporting.emit({
                 "task_id": args.task_id,

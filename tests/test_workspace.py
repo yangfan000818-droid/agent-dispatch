@@ -38,6 +38,8 @@ class TestScopeMatching(unittest.TestCase):
         self.assertTrue(matches_scope('foobar/a', ['foo*/']))
         self.assertFalse(matches_scope('nested/foobar/a', ['foo*/']))
         self.assertTrue(matches_scope('nested/foobar', ['nested/foo*/']))
+        self.assertFalse(matches_scope('README.md', ['*/']))
+        self.assertTrue(matches_scope('docs/a.md', ['*/']))
         self.assertTrue(matches_scope('docs/sub/a.md', ['docs/*/']))
         self.assertFalse(matches_scope('docs/a.md', ['docs/*/']))
         for pattern in ('docs/[z-a].md', '/app/*.py', 'app/../etc', '..\\etc'):
@@ -324,7 +326,63 @@ class TestWorkspace(DispatchTestBase):
         _git(self.root, 'add', 'README.md')
         self.assertEqual(compare_snapshots(before, observe_workspace(self.root))['deleted_files'], [])
 
+    def test_legacy_snapshot_identity_rejects_redirected_roots_and_prefixes(self):
+        root = self.root.resolve()
+        (root / 'app').mkdir()
+        redirected = self.tmp_path.resolve() / 'redirected'
+        redirected.symlink_to(root)
+        (root / 'outside').symlink_to(self.state_home)
+        current = dict(observe_workspace(root), cwd_prefix='app')
+        for change in (dict(root=str(redirected)), dict(is_git=True), dict(cwd_prefix='outside'),
+                       dict(cwd_prefix='../workspace/app'), dict(cwd_prefix=str(root / 'app'))):
+            with self.subTest(change=change):
+                old = dict(current, **change)
+                self.assertEqual(snapshot_freshness(old, current), 'unknown')
+                with self.assertRaisesRegex(SystemExit, 'Workspace identity changed'):
+                    compare_snapshots(old, current)
+
+    def test_non_utf8_diff_body_is_safe_for_review_and_paths_round_trip(self):
+        _init_git_repo(self.root)
+        before = observe_workspace(self.root)
+        (self.root / 'README.md').write_bytes(b'not utf8: \xff\n')
+        after = observe_workspace(self.root)
+        delta = compare_snapshots(before, after)
+        text, omitted = workspace.render_diff_for_review(before, after, delta)
+        self.assertFalse(omitted)
+        self.assertIn('+not utf8: \ufffd', text)
+        text.encode('utf-8')
+        # Simulate arbitrary Git path bytes even on filesystems that cannot create such names.
+        raw = b'file-\xff\0'
+        with mock.patch.object(subprocess, 'run', side_effect=lambda *a, **kw: subprocess.CompletedProcess(
+                a, 0, stdout=raw, stderr=b'')):
+            for option in ('--name-status', '--name-only'):
+                names = workspace._git_diff(self.root, [option, '-z', 'HEAD', '--'])
+                self.assertEqual(os.fsencode(names), raw)
+            for parents in (set(), {'--name-only'}):
+                patch = workspace._file_diff(self.root, 'HEAD', ['--name-only'], parents)
+                self.assertEqual(patch, 'file-\ufffd\0')
+
+    def test_review_budget_shifts_unused_bulk_allowance_to_code(self):
+        _init_git_repo(self.root)
+        for name in ('package-lock.json', 'app.js.map'):
+            (self.root / name).write_text('old\n')
+        _git(self.root, 'add', '-A')
+        _git(self.root, 'commit', '-m', 'track generated files')
+        before = observe_workspace(self.root)
+        for name, marker in (('app/main.py', 'C'), ('package-lock.json', 'L'), ('app.js.map', 'M')):
+            (self.root / name).write_text((marker * 80 + '\n') * 500)
+        after = observe_workspace(self.root)
+        text, omitted = workspace.render_diff_for_review(before, after, compare_snapshots(before, after),
+                                                         max_chars=32_000)
+        self.assertLessEqual(len(text), 32_000)
+        self.assertGreater(text.count('C'), 22_000)
+        for marker in ('L', 'M'):
+            self.assertGreater(text.count(marker), 3_500)
+            self.assertLessEqual(text.count(marker), 4_000)
+        self.assertEqual(len(omitted), 3)
+
     def test_literal_git_diff_and_config_controls(self):
+        self.assertIn(('-c', 'diff.submodule=short'), list(zip(workspace.DIFF_ARGS, workspace.DIFF_ARGS[1:])))
         _init_git_repo(self.root)
         for name in ('*.txt', 'other.txt'):
             (self.root / name).write_text('initial')

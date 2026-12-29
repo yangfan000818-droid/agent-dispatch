@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import stat
 import sys
-from typing import Any, Optional
+from typing import Any, ContextManager, Iterator, Optional
 
 from . import progress, reporting, state, terminal
 
@@ -26,6 +26,7 @@ _STATUS_TEXT = {
     "failed": "执行失败",
     "cancelled": "已取消",
 }
+TERMINAL_STATUS_TEXT = frozenset(_STATUS_TEXT[s] for s in TERMINAL)
 _GROUPS = {
     "running": "active",
     "completed": "passed",
@@ -100,7 +101,8 @@ def _read_record(task_id: str) -> Optional[dict]:
 def _row(record: dict, now: datetime) -> dict:
     from .board import _age
 
-    updated = max(0, int((now - _parse_time(record["updated_at"])).total_seconds()))
+    elapsed = (now - _parse_time(record["updated_at"])).total_seconds()
+    stale = record["status"] == "running" and elapsed > 24 * 3600
     project = Path(record["source_cwd"]).name or record["source_cwd"]
     return {
         "task_id": f"native:{record['task_id']}",
@@ -110,35 +112,45 @@ def _row(record: dict, now: datetime) -> dict:
         "round": record["round"],
         "title": record["title"],
         "project": project,
-        "group": _GROUPS[record["status"]],
-        "status": _STATUS_TEXT[record["status"]],
+        "group": "attention" if stale else _GROUPS[record["status"]],
+        "status": "久未更新" if stale else _STATUS_TEXT[record["status"]],
         "step": f"{record['agent'] or '-'} / 原生",
         "verify": "-",
         "review": "-",
         "finalization": "-",
-        "age": _age(updated),
+        "age": _age(max(0, int(elapsed))),
     }
 
 
-def rows(session_id: Optional[str], include_finished: bool = False) -> list[dict]:
+def _record_ids() -> Iterator[str]:
     root = state.get_state_root()
     folder = _native_dir()
     if root.is_symlink() or folder.is_symlink() or not folder.is_dir():
-        return []
+        return
     try:
         entries = list(folder.iterdir())
     except OSError:
-        return []
-    now = datetime.now(timezone.utc)
-    result: list[dict] = []
+        return
     for entry in entries:
         if entry.is_symlink() or not entry.name.endswith(".json"):
             continue
         task_id = entry.name[:-5]
+        if not state.TASK_ID_RE.fullmatch(task_id):
+            continue
         try:
             state.validate_task_id(task_id)
+        except SystemExit:
+            continue
+        yield task_id
+
+
+def rows(session_id: Optional[str], include_finished: bool = False) -> list[dict]:
+    now = datetime.now(timezone.utc)
+    result: list[dict] = []
+    for task_id in _record_ids():
+        try:
             record = _read_record(task_id)
-        except (OSError, ValueError, UnicodeError, RecursionError, SystemExit):
+        except (OSError, ValueError, UnicodeError, RecursionError):
             continue
         if record is None:
             continue
@@ -151,12 +163,40 @@ def rows(session_id: Optional[str], include_finished: bool = False) -> list[dict
     return result
 
 
-def _update(task_id: str, session_id: str, status: str, title: str, agent: str) -> dict:
+def _record_lock(task_id: str, wait_sec: float) -> ContextManager[None]:
+    lock_path = state.get_state_root() / ".locks" / f"native-{task_id}.lock"
+    return state.acquire_lock(lock_path, f"Native task {task_id}", wait_sec=wait_sec)
+
+
+def prune_records(older_than_days: int, session_id: Optional[str] = None, *,
+                  all_sessions: bool = False, dry_run: bool = False) -> int:
+    now = datetime.now(timezone.utc)
+    count = 0
+    for task_id in _record_ids():
+        try:
+            with _record_lock(task_id, wait_sec=0.0):
+                record = _read_record(task_id)
+                if record is None or record["status"] not in TERMINAL:
+                    continue
+                if not all_sessions and record["main_session_id"] != session_id:
+                    continue
+                age = (now - _parse_time(record["updated_at"])).total_seconds()
+                # A late SubagentStart still needs the Stop marker, even for a zero-day prune.
+                if age < older_than_days * 86400 or (record.get("hook_closed") and age < 60):
+                    continue
+                if not dry_run:
+                    _record_path(task_id).unlink()
+                count += 1
+        except (state.LockContentionError, OSError, ValueError, RecursionError):
+            continue
+    return count
+
+
+def _update(task_id: str, session_id: str, status: str, title: str, agent: str, *,
+            cwd: Optional[Path] = None, hook: bool = False) -> dict:
     state.validate_task_id(task_id)
-    root = state.get_state_root()
-    state.ensure_dir_private(root)
-    lock_path = root / ".locks" / f"native-{task_id}.lock"
-    with state.acquire_lock(lock_path, f"Native task {task_id}"):
+    state.ensure_dir_private(state.get_state_root())
+    with _record_lock(task_id, wait_sec=1.0 if hook else 0.0):
         folder = _native_dir()
         state.ensure_dir_private(folder)
         path = _record_path(task_id)
@@ -166,12 +206,12 @@ def _update(task_id: str, session_id: str, status: str, title: str, agent: str) 
             raise SystemExit(f"Cannot load native record {task_id}: {exc}") from exc
         now = state.utc_now()
         if record is None:
-            if status != "running":
+            if status != "running" and not hook:
                 raise SystemExit(f"New native task {task_id} must start with --status running.")
             if not title:
                 raise SystemExit(f"--title is required for new native task {task_id}.")
             try:
-                source_cwd = str(Path.cwd().resolve())
+                source_cwd = str(cwd or Path.cwd().resolve())
             except OSError as exc:
                 raise SystemExit(f"Cannot determine current directory: {exc}") from exc
             record = {
@@ -189,6 +229,15 @@ def _update(task_id: str, session_id: str, status: str, title: str, agent: str) 
         else:
             if record["main_session_id"] != session_id:
                 raise SystemExit(f"Native task {task_id} belongs to another main session.")
+            if hook and record.get("hook_closed") is True and record["status"] == "completed":
+                # Stop can arrive first. Only enrich a placeholder on a later Start.
+                if status != "running" or agent == "Agent" or record["agent"] not in ("", "Agent"):
+                    return record
+                status = "completed"
+                if record["title"] != f"Agent · {task_id[-8:]}":
+                    title = ""
+            elif hook and status == "completed":
+                title = agent = ""
             if status == "running" and record["status"] != "running":
                 record["round"] += 1
             record["status"] = status
@@ -197,6 +246,10 @@ def _update(task_id: str, session_id: str, status: str, title: str, agent: str) 
             if agent:
                 record["agent"] = agent
             record["updated_at"] = now
+        if hook and status == "completed":
+            record["hook_closed"] = True
+        elif status == "running":
+            record.pop("hook_closed", None)
         payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
         if len(payload) > MAX_RECORD_BYTES:
             raise SystemExit("Native record is too large.")
@@ -207,34 +260,50 @@ def _update(task_id: str, session_id: str, status: str, title: str, agent: str) 
 def cmd_native(args: argparse.Namespace) -> None:
     state.check_recursion_guard(getattr(args, "allow_nested", False))
     session = state.main_session_id(args.session, required=True)
-    record = _update(args.task_id, session, args.status, (args.title or "").strip(), (args.agent or "").strip())
+    cwd = None
+    if getattr(args, "cwd", None) is not None:
+        cwd = Path(args.cwd).resolve()
+        if not cwd.is_dir():
+            raise SystemExit(f"Working directory does not exist: {cwd}")
+    record = _update(args.task_id, session, args.status, (args.title or "").strip(), (args.agent or "").strip(),
+                     cwd=cwd)
     if args.status == "running":
         terminal.register(session)
     reporting.emit(_row(record, datetime.now(timezone.utc)))
 
 
 def cmd_hook(args: argparse.Namespace) -> None:
-    # Hooks run in child CLIs too. Their sessions must never replace the parent.
-    if os.getenv("AGENT_DISPATCH_DEPTH", "0") != "0":
+    try:
+        event = json.load(sys.stdin)
+    except (OSError, ValueError, RecursionError):
         return
-    event = json.load(sys.stdin)
+    if not isinstance(event, dict):
+        return
     name = event.get("hook_event_name")
-    sid = event.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return
-    session = state.main_session_id(os.getenv("AGENT_DISPATCH_SESSION_ID") or sid)
-    if name in ("SessionStart", "UserPromptSubmit"):
-        terminal.register(session, notify=False)
-    elif name in ("SubagentStart", "SubagentStop"):
-        agent_id = event.get("agent_id")
-        if not isinstance(agent_id, str) or not state.TASK_ID_RE.fullmatch(agent_id):
+    try:
+        # Hooks run in child CLIs too. Their sessions must never replace the parent.
+        if os.getenv("AGENT_DISPATCH_DEPTH", "0") != "0":
             return
-        if name == "SubagentStart":
-            agent = str(event.get("agent_type") or "Agent")[:80]
-            _update(agent_id, session, "running", f"{agent} · {agent_id[-8:]}", agent)
-        else:
-            if _record_path(agent_id).is_file():
-                _update(agent_id, session, "completed", "", "")
+        sid = event.get("session_id")
+        if not isinstance(sid, str) or not sid:
+            return
+        session = state.main_session_id(os.getenv("AGENT_DISPATCH_SESSION_ID") or sid, required=True)
+        if name in ("SessionStart", "UserPromptSubmit"):
+            terminal.register(session, notify=False)
+        elif name in ("SubagentStart", "SubagentStop"):
+            agent_id = event.get("agent_id")
+            if not isinstance(agent_id, str) or not state.TASK_ID_RE.fullmatch(agent_id):
+                return
+            state.validate_task_id(agent_id)
+            agent = event.get("agent_type")
+            agent = (agent.strip()[:80] if isinstance(agent, str) else "") or "Agent"
+            status = "running" if name == "SubagentStart" else "completed"
+            _update(agent_id, session, status, f"{agent} · {agent_id[-8:]}", agent, hook=True)
+    except (OSError, ValueError, RecursionError, SystemExit):
+        # Invalid IDs, stale ownership or a busy record must not block the host.
+        return
+    finally:
+        if name == "SubagentStop":
             reporting.emit({})
 
 
@@ -244,6 +313,7 @@ def add_parser(sub) -> argparse.ArgumentParser:
     parser.add_argument("--status", required=True, choices=STATUSES, help="Current native task status")
     parser.add_argument("--title", help="Short task title (required on first registration)")
     parser.add_argument("--agent", help="Native agent name")
+    parser.add_argument("--cwd", help="Project directory for a new native task (default: current directory)")
     parser.add_argument("--session", metavar="ID", help="Override the main session ID")
     parser.set_defaults(func=cmd_native)
     return parser

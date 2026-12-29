@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 
 from . import native, state, terminal
 from .acceptance import DECISIONS, cmd_finalize
@@ -99,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     work_extra_grp = sp_work.add_mutually_exclusive_group()
     work_extra_grp.add_argument("--extra", help="Additional inline context")
     work_extra_grp.add_argument("--extra-file", help="Additional context file (or '-')")
-    sp_work.add_argument("--timeout", type=int, default=900, help="Timeout in seconds (default: 900)")
+    sp_work.add_argument("--timeout", type=_positive_int, default=900, help="Timeout in seconds (default: 900)")
     sp_work.set_defaults(func=cmd_round)
 
     sp_rework = sub.add_parser("rework", help="Send curated review feedback to worker (resumes session)")
@@ -112,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rework.add_argument("--effort", help=effort_help)
     sp_rework.add_argument("--permission-mode", help="Optional permission mode (claude) or execution mode (agy) override")
     sp_rework.add_argument("--fresh", action="store_true", help="Do not resume previous session")
-    sp_rework.add_argument("--timeout", type=int, default=900, help="Timeout in seconds (default: 900)")
+    sp_rework.add_argument("--timeout", type=_positive_int, default=900, help="Timeout in seconds (default: 900)")
     sp_rework.set_defaults(func=cmd_round)
 
 
@@ -127,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Flag any workspace file changes during verification as unexpected_edits",
     )
-    sp_verify.add_argument("--timeout", type=int, default=300, help="Per-command timeout in seconds (default: 300)")
+    sp_verify.add_argument("--timeout", type=_positive_int, default=300, help="Per-command timeout in seconds (default: 300)")
     sp_verify.set_defaults(func=cmd_round)
 
     sp_rev = sub.add_parser("review", help="Dispatch read-only review (default for new tasks: opencode)")
@@ -137,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rev.add_argument("--effort", help=effort_help)
     sp_rev.add_argument("--resume", action="store_true", help="Resume the latest successful review session (faster re-review)")
     sp_rev.add_argument("--focus", default="", help="Extra review focus points from main agent")
-    sp_rev.add_argument("--timeout", type=int, default=600, help="Timeout in seconds (default: 600)")
+    sp_rev.add_argument("--timeout", type=_positive_int, default=600, help="Timeout in seconds (default: 600)")
     sp_rev.set_defaults(func=cmd_round)
 
     sp_diff = sub.add_parser("diff", help="Show scoped diff of files changed in this task")
@@ -226,6 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prune = sub.add_parser("prune", help="Prune old cached tasks, preserving active sessions and worktrees")
     sp_prune.add_argument("--older-than-days", type=int, default=7, help="Only prune tasks older than N days (default: 7)")
     sp_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting")
+    sp_prune.add_argument("--all-sessions", action="store_true", help="Prune finished tasks across main sessions")
     sp_prune.set_defaults(func=cmd_prune)
 
     for command in (sp_init, sp_attach, sp_finish, sp_plan, sp_work, sp_rework, sp_verify, sp_rev,
@@ -291,4 +294,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # Avoid a second failed flush at interpreter shutdown (exit status 120).
+        with open(os.devnull, "w") as devnull:
+            os.dup2(devnull.fileno(), 1)
+        raise SystemExit(141)
+    except KeyboardInterrupt:
+        raise SystemExit(130)

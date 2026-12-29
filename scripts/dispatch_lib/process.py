@@ -280,7 +280,8 @@ def run_subprocess_managed(
             code = proc.wait(timeout=1)
         except BaseException:
             _signal_group(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=2)
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
             raise
     duration = round(time.monotonic() - start, 2)
     code = 128 + received if received else 124 if timed_out else code

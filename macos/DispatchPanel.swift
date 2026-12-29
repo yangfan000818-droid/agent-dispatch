@@ -78,7 +78,7 @@ final class DispatchPanel: NSObject, NSWindowDelegate {
         let top = toolbar.frame.minY - 7
         let width = min(panel.frame.width, area.width)
         let height = min(panel.frame.height, max(panel.minSize.height, top - area.minY))
-        let x = max(area.minX, toolbar.frame.maxX - width)
+        let x = min(max(area.minX, toolbar.frame.maxX - width), area.maxX - width)
         let y = max(area.minY, top - height)
         let target = NSRect(x: x, y: y, width: width, height: height)
         if panel.frame != target { panel.setFrame(target, display: false) }

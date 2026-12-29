@@ -9,7 +9,10 @@ import subprocess
 import sys
 from unittest import mock
 
-from support import DispatchTestBase
+if __package__:
+    from .support import DispatchTestBase
+else:
+    from support import DispatchTestBase
 from dispatch_lib import cli, codex_terminal, native, terminal
 
 
@@ -59,6 +62,56 @@ class TestTerminal(DispatchTestBase):
         ):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def test_state_database_uses_highest_numeric_regular_file(self):
+        for filename in ("state_9.sqlite", "state_10.sqlite", "state_latest.sqlite"):
+            (self.tmp_path / filename).touch()
+        expected = self.tmp_path / "state_10.sqlite"
+        (self.tmp_path / "state_11.sqlite").symlink_to(expected)
+        (self.tmp_path / "state_12.sqlite").mkdir()
+        with mock.patch.dict(os.environ, CODEX_HOME=str(self.tmp_path)):
+            self.assertEqual(codex_terminal._state_database(), expected)
+
+    def test_thread_aliases_are_ambiguous_in_one_query(self):
+        self.detached_codex()
+        alias = self.project.with_name("REPO")
+        if not alias.exists():
+            alias.symlink_to(self.project, target_is_directory=True)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET name='甲', cwd=? WHERE id='two'", (str(alias),))
+        queries = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 1.0)
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with mock.patch.object(sqlite3, "connect", side_effect=trace):
+            self.assertIsNone(codex_terminal._thread("one"))
+        self.assertEqual(len(queries), 1)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE threads SET archived=1 WHERE id='two'")
+        self.panes[0]["workingDirectory"] = str(alias)
+        self.assertEqual(codex_terminal.lookup_pane("one"), ("found", codex_terminal.Pane("甲", self.a.tty, 630)))
+        for invalid in (None, 42, "", "bad\x00cwd"):
+            self.panes[0]["workingDirectory"] = invalid
+            self.assertEqual(codex_terminal.lookup_pane("one"), ("unmatched", None))
+        self.assertFalse(codex_terminal._same_dir(str(self.project), "bad\x00cwd"))
+
+    def test_offline_ghostty_is_quiet_only_outside_ghostty(self):
+        with mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout="null")):
+            self.assertIsNone(codex_terminal._panes())
+        self.detached_codex()
+        codex_terminal._panes.return_value = None
+        self.assertEqual(codex_terminal.lookup_pane("one"), ("offline", None))
+        self.assertIsNone(codex_terminal.find_pane("one"))
+        for program in ("", "Ghostty"):
+            with mock.patch.dict(os.environ, GHOSTTY_SURFACE_ID="", TERM_PROGRAM=program), \
+                    redirect_stderr(io.StringIO()) as errors:
+                terminal.register("one")
+            self.assertEqual("Ghostty" in errors.getvalue(), bool(program))
 
     def test_detached_codex_same_project_keeps_separate_plans_and_history(self):
         self.detached_codex()
@@ -127,6 +180,23 @@ class TestTerminal(DispatchTestBase):
         with redirect_stderr(io.StringIO()) as errors:
             terminal.register("one")
         self.assertIn("Ghostty", errors.getvalue())
+        self.assertEqual(self.snapshot(self.a)["session_id"], "manual")
+
+    def test_automatic_binding_repairs_corrupt_file_and_skips_redundant_writes(self):
+        self.detached_codex()
+        path = terminal._path(self.a.tty)
+        path.parent.mkdir()
+        for invalid in (b"{", b"\xff"):
+            path.write_bytes(invalid)
+            terminal.register("one")
+            self.assertEqual(self.snapshot(self.a)["session_id"], "one")
+        with mock.patch.object(terminal.state, "write_private_text") as write:
+            terminal.register("one")
+            write.assert_not_called()
+        self.command("bind", "--terminal", self.a.tty, "630", "--session", "manual")
+        with mock.patch.object(codex_terminal, "find_pane") as recheck:
+            terminal.register("one", notify=False)
+            recheck.assert_not_called()
         self.assertEqual(self.snapshot(self.a)["session_id"], "manual")
 
     def test_detached_codex_rejects_session_mismatch_and_pane_reuse(self):
@@ -258,6 +328,13 @@ class TestTerminal(DispatchTestBase):
         with mock.patch("dispatch_lib.board.json_board", side_effect=switch_session):
             self.assertEqual(self.snapshot(self.a), {"session_id": None, "tasks": []})
         self.assertEqual(self.snapshot(self.a)["session_id"], "two")
+
+    def test_pipeline_foreground_group_returns_to_shell(self):
+        shell = self.a._replace(foreground=750)
+        self.processes[shell.pid] = shell
+        with mock.patch.object(os, "getppid", return_value=shell.pid), \
+                mock.patch.object(os, "getpid", return_value=751), mock.patch.object(os, "getpgrp", return_value=750):
+            self.assertEqual(terminal._host(), shell)
 
     def test_outer_foreground_host_wins_over_subprocess_pty(self):
         self.processes[99] = terminal.Process(99, 630, "/dev/ttys004", 99, "inner")

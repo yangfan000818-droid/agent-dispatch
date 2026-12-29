@@ -14,10 +14,12 @@
       "enum": ["PASS", "REQUEST_CHANGES", "BLOCKED"]
     },
     "summary": {
-      "type": "string"
+      "type": "string",
+      "description": "Non-empty explanation of the verdict."
     },
     "dod_checks": {
       "type": "array",
+      "description": "Non-empty list with one check per acceptance criterion.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -28,7 +30,7 @@
             "type": "string",
             "enum": ["PASS", "FAIL", "UNVERIFIED"]
           },
-          "evidence": { "type": "string" }
+          "evidence": { "type": "string", "description": "Cite supporting evidence or explain what could not be verified." }
         }
       }
     },
@@ -43,8 +45,11 @@
             "type": "string",
             "enum": ["critical", "high", "medium", "low"]
           },
-          "file": { "type": "string" },
-          "line": { "type": "string" },
+          "file": { "type": "string", "description": "Path relative to the workspace root." },
+          "line": {
+            "type": "string",
+            "description": "Line number or range as a string, e.g. '42' or '42-45'. Use an empty string if unknown."
+          },
           "issue": { "type": "string" },
           "suggestion": { "type": "string" }
         }

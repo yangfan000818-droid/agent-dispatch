@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from typing import Any, Optional, Sequence, TypedDict
 
+from . import state
 from .state import (
     MAX_DIFF_CHARS_FOR_REVIEW,
     clean_git_env,
@@ -55,7 +56,7 @@ class WorkspaceSnapshot(TypedDict):
 
 def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: bool = False,
             timeout: int = 120, *, input_bytes: Optional[bytes] = None,
-            index: Optional[Path] = None,
+            index: Optional[Path] = None, text_errors: Optional[str] = None,
             extra_env: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess:
     command = ['git', '-c', 'core.quotepath=false']
     if literal_pathspecs:
@@ -68,7 +69,8 @@ def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: 
             env.update(extra_env)
         result = subprocess.run(command + args, cwd=str(cwd), env=env, timeout=timeout,
                                 capture_output=True, input=input_bytes, check=check)
-        result.stdout = os.fsdecode(result.stdout)
+        result.stdout = (os.fsdecode(result.stdout) if text_errors is None
+                         else result.stdout.decode('utf-8', text_errors))
         result.stderr = result.stderr.decode('utf-8', 'replace')
         return result
     except subprocess.TimeoutExpired as exc:
@@ -76,8 +78,8 @@ def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: 
 
 
 def _git_output(root: Path, args: list[str], operation: str, *, index: Optional[Path] = None,
-                literal_pathspecs: bool = True) -> str:
-    result = run_git(root, args, literal_pathspecs=literal_pathspecs, index=index)
+                literal_pathspecs: bool = True, text_errors: Optional[str] = None) -> str:
+    result = run_git(root, args, literal_pathspecs=literal_pathspecs, index=index, text_errors=text_errors)
     if result.returncode:
         raise SystemExit(f'git {operation} failed in {root}: {result.stderr.strip() or result.returncode}')
     return result.stdout
@@ -142,11 +144,14 @@ def parse_git_status_porcelain(cwd: Path) -> dict[str, str]:
 
 
 DIFF_ARGS = ['-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'color.diff=never',
-             'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/']
+             '-c', 'diff.submodule=short', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames',
+             '--src-prefix=a/', '--dst-prefix=b/']
 
 
 def _git_diff(root: Path, args: list[str]) -> str:
-    return _git_output(root, DIFF_ARGS + args, 'diff')
+    options = args[:args.index('--')] if '--' in args else args
+    names_only = '--name-only' in options or '--name-status' in options
+    return _git_output(root, DIFF_ARGS + args, 'diff', text_errors=None if names_only else 'replace')
 
 
 def net_changed_paths(root: Path, base: str, candidates: set[str]) -> list[str]:
@@ -168,8 +173,35 @@ def net_changed_paths(root: Path, base: str, candidates: set[str]) -> list[str]:
 def compute_cwd_prefix(cwd: Path, root: Optional[Path]) -> str:
     if root is None:
         return ''
-    relative = cwd.resolve().relative_to(root.resolve()).as_posix()
+    relative = state.canonical_path(cwd).relative_to(state.canonical_path(root)).as_posix()
     return '' if relative == '.' else relative
+
+
+def same_workspace_identity(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> bool:
+    if before.get('is_git') != after.get('is_git'):
+        return False
+    if before.get('root') == after.get('root') and before.get('cwd_prefix') == after.get('cwd_prefix'):
+        return True
+    # Old snapshots can retain the caller's APFS spelling, but not a redirected workspace.
+    try:
+        roots = [Path(item['root']) for item in (before, after)]
+        if any(not root.is_absolute() or root.resolve() != root for root in roots):
+            return False
+        root = state.canonical_path(roots[0])
+        if root != state.canonical_path(roots[1]) or not os.path.samefile(*roots):
+            return False
+        cwds = []
+        for base, item in zip(roots, (before, after)):
+            prefix = Path(item['cwd_prefix'])
+            if prefix.is_absolute() or '..' in prefix.parts:
+                return False
+            cwd = state.canonical_path(base / prefix)
+            if not cwd.is_relative_to(root):
+                return False
+            cwds.append(cwd)
+        return cwds[0] == cwds[1]
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _normalize_scope_pattern(pattern: str) -> str:
@@ -185,7 +217,7 @@ def _compile_scope_regex(raw: str) -> re.Pattern:
     prefix = '(?:.*/)?' if glob and '/' not in pattern and not raw.startswith('./') else ''
     suffix = ''
     if not glob or pattern.endswith('/'):
-        suffix = '/.*' if trimmed.endswith('/*') else '(?:/.*)?'
+        suffix = '/.*' if trimmed == '*' or trimmed.endswith('/*') else '(?:/.*)?'
     pieces = []
     for match in re.finditer(r'/\*\*$|\*\*/|\*\*|\*|\?|\[[!^]?\]?[^\]]+\]|.', trimmed, re.DOTALL):
         token = match.group()
@@ -452,7 +484,7 @@ def _index_changed(old: dict, new: dict) -> Optional[bool]:
 
 def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
                       scopes: Sequence[str] = ()) -> dict[str, Any]:
-    if any(before[key] != after[key] for key in ('is_git', 'root', 'cwd_prefix')):
+    if not same_workspace_identity(before, after):
         raise SystemExit('Workspace identity changed; cannot compare snapshots')
     git = before['is_git']
     previous, current = before['files'], after['files']
@@ -506,7 +538,7 @@ def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
 def snapshot_freshness(before: Optional[WorkspaceSnapshot], after: Optional[WorkspaceSnapshot]) -> str:
     if not before or not after:
         return 'unknown'
-    if any(before.get(key) != after.get(key) for key in ('root', 'is_git', 'cwd_prefix')):
+    if not same_workspace_identity(before, after):
         return 'unknown'
     if any(item.get('coverage') != 'full' or item.get('hash_skipped', True) for item in (before, after)):
         return 'unknown'
@@ -603,7 +635,7 @@ def _file_diff(root: Path, revision: str, paths: list[str], parents: set[str]) -
         if path in parents:
             # Even literal Git pathspecs include descendants. Keep skipped children out of both diffs.
             args = [*DIFF_ARGS, revision, '--', f':(literal){path}', f':(exclude,literal){path}/']
-            patches.append(_git_output(root, args, 'diff', literal_pathspecs=False))
+            patches.append(_git_output(root, args, 'diff', literal_pathspecs=False, text_errors='replace'))
         else:
             files.append(path)
     for offset in range(0, len(files), 100):
@@ -813,6 +845,7 @@ def render_diff_for_review(
     manifest: list[str] = []
     used = 0
     total = len(ordered)
+    bulky_count = sum(_is_bulky_diff_file(rel) for rel in ordered)
     for idx, rel in enumerate(ordered):
         remaining_files = total - idx
         remaining = max_chars - used - (1 if selected else 0)
@@ -832,8 +865,14 @@ def render_diff_for_review(
         chunk = '\n'.join(redact_secrets(line) for line in raw_chunk.splitlines())
         if not chunk:
             continue
-        per_file_cap = min(15_000, max(500, remaining // remaining_files))
-        cap = min(per_file_cap, remaining)
+        # Bulky files sort last; share their unused allowance among the earlier files.
+        available = remaining - (remaining_files - 1)
+        share = available // remaining_files
+        if remaining_files <= bulky_count:
+            share = min(4_000, share)
+        elif share > 4_000:
+            share = (available - 4_000 * bulky_count) // (remaining_files - bulky_count)
+        cap = min(remaining, max(500, share))
         if len(chunk) > cap:
             marker = '\n... [file diff truncated]'
             slice_len = max(0, cap - len(marker))

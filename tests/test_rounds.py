@@ -11,7 +11,7 @@ import sys
 from unittest import mock
 
 from support import DispatchTestBase, _git, _init_git_repo, _mock_process
-from dispatch_lib import agents, cli, lifecycle, process, progress, prompts, reporting, state, workspace
+from dispatch_lib import agents, cli, lifecycle, process, progress, prompts, reporting, rounds, state, workspace
 
 
 class TestRounds(DispatchTestBase):
@@ -162,6 +162,41 @@ class TestRounds(DispatchTestBase):
                 text = self.handoff()
                 self.assertIn(f"{label} R{record['round']} ineligible", text)
                 self.assertNotRegex(text, rf"{label} R\d+ eligible")
+
+    def test_invalid_session_ids_start_fresh_and_respect_agent_specific_rules(self):
+        self.command("work")
+        for sid in (123, ["session"], "--flag", "valid\n", "a" * 129):
+            with self.subTest(sid=sid):
+                task = state.load_state("t1")
+                task["rounds"][-1]["session_id"] = sid
+                state.save_state(task)
+                result = self.command("rework", "--feedback", "try again")
+                self.assertIsNone(result["resumed_from_round"])
+                self.assertIsNone(self.calls[-1]["resume_session"])
+                self.assertIn("rework_resume_fallback: invalid session_id; starting fresh", result["warnings"])
+        for agent, valid, invalid in (("opencode", "ses_1-2_3", "other"), ("pi", "v1-2.3", "a:b"),
+                                      ("codex", "a:b", "a/b"), ("agy", "a:b", "-option")):
+            with self.subTest(agent=agent):
+                previous = dict(task["rounds"][-1], agent=agent, session_id=valid)
+                self.assertIsNone(rounds.saved_resume_reason(task, previous))
+                previous["session_id"] = invalid
+                self.assertEqual(rounds.saved_resume_reason(task, previous), "invalid session_id")
+
+    def test_first_child_sequence_is_in_initial_running_save(self):
+        saves = []
+        save = state.save_state
+
+        def capture(task):
+            latest = task["rounds"][-1]
+            if latest["status"] == "running":
+                saves.append((latest["role"], latest.get("child_seq")))
+            save(task)
+
+        with mock.patch.object(state, "save_state", side_effect=capture):
+            self.command("work")
+            self.command("verify", "--cmd", "true", "--cmd", "true")
+            self.command("review")
+        self.assertEqual(saves, [("work", 1), ("verify", 1), ("verify", 2), ("review", 1)])
 
     def test_ordered_rounds_and_resumption(self):
         self.results = {"result_text": "initial work"}
@@ -542,6 +577,30 @@ class TestRounds(DispatchTestBase):
         self.assertTrue(result["applied"])
         self.assertEqual((self.repo / "README.md").read_text(), "updated\n")
 
+    def test_status_preserves_saved_warnings_before_prioritized_evidence(self):
+        self.command("verify", "--cmd", "echo 'Ran 0 tests'")
+        self.command("review")
+        task = state.load_state("t1")
+        task["baseline"]["warnings"] = ["baseline notice", "shared notice", "zero_tests: obsolete"]
+        task["rounds"][-1]["warnings"] = [
+            "shared notice", "verify R1 freshness: stale", "verdict_advisory: UNVERIFIED",
+            "review_evidence_missing: details", "latest notice", "verdict_inconsistency: PASS",
+        ]
+        state.save_state(task)
+        with mock.patch.object(workspace, "observe_workspace", side_effect=AssertionError):
+            warnings = self.command("status")["warnings"]
+        self.assertEqual(warnings, [
+            "baseline notice", "shared notice", "latest notice", "verdict_inconsistency: PASS",
+            "review_evidence_missing: details", "verdict_advisory: UNVERIFIED", "verify R1 freshness: stale",
+            "zero_tests: verify command 1 reported zero tests",
+        ])
+
+    def test_totals_ignore_negative_and_nonfinite_metrics_but_count_zero(self):
+        records = [dict(duration_sec=n, cost_usd=n) for n in (True, -1, float("nan"), float("inf"), 0, 1.25)]
+        totals = reporting._totals({"rounds": records})
+        self.assertEqual((totals["duration_sec"], totals["duration_rounds"]), (1.25, 2))
+        self.assertEqual((totals["cost_usd"], totals["cost_rounds"]), (1.25, 2))
+
     def test_replaced_checks_stop_warning_without_erasing_history(self):
         self.command("verify", "--cmd", "echo 'Ran 0 tests'")
         self.command("review")
@@ -736,6 +795,31 @@ class TestRounds(DispatchTestBase):
         self.assertIn("Evidence truncated; inspect these files directly", evidence_block)
         self.assertIn("package-lock.json", evidence_block)
         self.assertLess(evidence_block.index("src/app.py"), evidence_block.index("package-lock.json"))
+
+    def test_resumed_review_accepts_legacy_apfs_root_and_prefix_spelling(self):
+        alias = self.repo.resolve().with_name("PROJECT")
+        if sys.platform != "darwin" or not alias.is_dir():
+            self.skipTest("requires a case-insensitive Darwin volume")
+        _init_git_repo(self.repo)
+        self._run_init(self.repo / "app", task_id="legacy")
+        self.command("review", task_id="legacy")
+        task = state.load_state("legacy")
+        review = task["rounds"][0]
+        post = Path(review["observation"]["post_snapshot"])
+        old = dict(json.loads(post.read_text()), root=str(alias), cwd_prefix="APP")
+        post.write_text(json.dumps(old))
+        current = workspace.observe_workspace(self.repo / "app")
+        self.assertEqual(workspace.compute_cwd_prefix(alias / "APP", self.repo), "app")
+        self.assertEqual(workspace.snapshot_freshness(old, current), "fresh")
+        warnings = []
+        self.assertEqual(reporting._read_review(review, post.parent.with_name("LEGACY"), warnings), self.payload)
+        self.assertEqual(warnings, [])
+        (self.repo / "app" / "added.py").write_text("new evidence")
+        resumed = self.command("review", "--resume", task_id="legacy")
+        self.assertEqual(resumed["resumed_from_round"], 1)
+        delta = self.calls[-1]["prompt"].split("## Changes Since Resumed Review (R1)", 1)[1]
+        changes, _ = json.JSONDecoder().raw_decode(delta[delta.index("{"):])
+        self.assertEqual(changes["added_files"], ["app/added.py"])
 
     def test_review_resume_includes_delta_since_resumed_round(self):
         (self.repo / "first.txt").write_text("one")

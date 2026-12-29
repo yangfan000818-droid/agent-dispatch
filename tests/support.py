@@ -68,6 +68,8 @@ class DispatchTestBase(unittest.TestCase):
             CODEX_THREAD_ID="",
             CODEX_SESSION_ID="",
             OPENCODE_SESSION_ID="",
+            ANTIGRAVITY_ROOT_CONVERSATION_ID="",
+            ANTIGRAVITY_CONVERSATION_ID="",
             AGENT_DISPATCH_DEPTH="0",
         )
         session.start()
@@ -111,8 +113,15 @@ class DispatchTestBase(unittest.TestCase):
             base_ref="HEAD",
         )
         buf = io.StringIO()
-        with redirect_stdout(buf), mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="",
-                                                   CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
+        with redirect_stdout(buf), mock.patch.dict(
+            os.environ,
+            AGENT_DISPATCH_SESSION_ID="",
+            CODEX_THREAD_ID="",
+            CODEX_SESSION_ID="",
+            OPENCODE_SESSION_ID="",
+            ANTIGRAVITY_ROOT_CONVERSATION_ID="",
+            ANTIGRAVITY_CONVERSATION_ID="",
+        ):
             from dispatch_lib.lifecycle import cmd_init
             cmd_init(args)
         return json.loads(buf.getvalue())

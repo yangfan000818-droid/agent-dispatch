@@ -7,7 +7,10 @@ import os
 from pathlib import Path
 from unittest import mock
 
-from support import DispatchTestBase, _init_git_repo
+if __package__:
+    from .support import DispatchTestBase, _init_git_repo
+else:
+    from support import DispatchTestBase, _init_git_repo
 from dispatch_lib import board, cli, progress, rounds, state, workspace
 
 
@@ -69,6 +72,32 @@ class TestMainSession(DispatchTestBase):
             with mock.patch.dict(os.environ, OPENCODE_SESSION_ID="ses_second"):
                 self.assertEqual(self.ids("--current-session"), {"beta"})
 
+    def test_antigravity_host_session_grouping(self):
+        base = dict(
+            AGENT_DISPATCH_SESSION_ID="",
+            CODEX_THREAD_ID="",
+            CODEX_SESSION_ID="",
+            OPENCODE_SESSION_ID="",
+            ANTIGRAVITY_ROOT_CONVERSATION_ID="agy-root",
+            ANTIGRAVITY_CONVERSATION_ID="agy-conv",
+        )
+        with mock.patch.dict(os.environ, base):
+            self.assertEqual(state.detect_main_session(), ("agy-root", "ANTIGRAVITY_ROOT_CONVERSATION_ID"))
+            self.assertEqual(self.init("alpha")["main_session_id"], "agy-root")
+            self.init("beta", "--session", "agy-explicit")
+            self.assertEqual(self.ids("--current-session"), {"alpha"})
+            with mock.patch.dict(os.environ, OPENCODE_SESSION_ID="ses_prio"):
+                self.assertEqual(state.detect_main_session(), ("ses_prio", "OPENCODE_SESSION_ID"))
+            with mock.patch.dict(os.environ, CODEX_THREAD_ID="codex-prio"):
+                self.assertEqual(state.detect_main_session(), ("codex-prio", "CODEX_THREAD_ID"))
+            with mock.patch.dict(os.environ, AGENT_DISPATCH_SESSION_ID="manual-prio"):
+                self.assertEqual(state.detect_main_session(), ("manual-prio", "AGENT_DISPATCH_SESSION_ID"))
+            self.assertEqual(state.detect_main_session("arg-prio"), ("arg-prio", "--session"))
+        with mock.patch.dict(os.environ, {**base, "ANTIGRAVITY_ROOT_CONVERSATION_ID": ""}):
+            self.assertEqual(state.detect_main_session(), ("agy-conv", "ANTIGRAVITY_CONVERSATION_ID"))
+            self.assertEqual(self.init("gamma")["main_session_id"], "agy-conv")
+            self.assertEqual(self.ids("--current-session"), {"gamma"})
+
     def test_no_session_never_broadens_explicit_filter(self):
         with mock.patch.dict(os.environ, CODEX_THREAD_ID=""):
             self.assertEqual(self.init("fallback-task")["main_session_id"], "fallback")
@@ -120,6 +149,8 @@ class TestMainSession(DispatchTestBase):
         self.assertEqual(self.ids("--current-session"), set())
         self.assertNotIn("alpha", self.command("board"))
         self.assertIn("alpha", self.command("board", "--include-finished"))
+        row, = json.loads(self.command("list"))
+        self.assertEqual((row["main_session_id"], row["finished"]), ("thread-a", True))
         self.assertEqual(self.ids("--current-session", "--include-finished"), {"alpha"})
         self.assertEqual(self.ids(), {"alpha"})
         self.command("verify", "alpha", "--cmd", "true")
@@ -201,6 +232,36 @@ class TestMainSession(DispatchTestBase):
             self.assertEqual([item["task_id"] for item in result["pruned"]], ["finished"])
             self.assertEqual(state.task_dir_for("finished").exists(), bool(flags))
         self.assertEqual(self.ids(), {"active", "reopened", "other-finished"})
+
+    def test_prune_all_sessions_only_removes_eligible_history(self):
+        with mock.patch.object(state, "utc_now", return_value="2000-01-01T00:00:00Z"):
+            with mock.patch.dict(os.environ, CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
+                self.init("unassigned")
+            for name in ("active", "locked", "running", "tree", "old"):
+                self.init(name, "--session", "thread-b")
+                if name != "active":
+                    self.command("finish", name, "--session", "thread-b")
+            (state.task_dir_for("tree") / "worktree").mkdir()
+            running = state.load_state("running")
+            running["rounds"] = [dict(round=1, role="work", status="running", outcome=None, observation={})]
+            running["session_finished_round"] = 1
+            state.save_state(running)
+            self.command("native", "remote", "--status", "running", "--title", "remote", "--session", "thread-b")
+            self.command("native", "remote", "--status", "failed", "--session", "thread-b")
+        self.init("recent")
+        self.command("finish", "recent")
+        with state.task_lock("locked"):
+            self.assertEqual(json.loads(self.command("prune"))["pruned_native_count"], 0)
+            for flags in (("--dry-run",), ()):
+                report = json.loads(self.command("prune", "--all-sessions", *flags))
+                self.assertEqual([row["task_id"] for row in report["pruned"]], ["old"])
+                self.assertEqual(report["pruned_native_count"], 1)
+                self.assertEqual(report["skipped_active_sessions"], ["active", "unassigned"])
+                self.assertEqual(report["skipped_locked"], ["locked"])
+                self.assertEqual(report["skipped_active_worktrees"], ["tree"])
+                self.assertEqual(report["skipped_recent"], ["recent"])
+                self.assertEqual((self.state_home / ".native" / "remote.json").exists(), bool(flags))
+        self.assertEqual(self.ids(), {"active", "locked", "running", "tree", "recent", "unassigned"})
 
     def test_attach_reopens_finished_task_in_selected_session(self):
         self.init("alpha")

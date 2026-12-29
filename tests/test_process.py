@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 import os
 import signal
 import subprocess
@@ -10,9 +12,51 @@ import time
 from unittest import mock
 
 from support import DispatchTestBase, SCRIPTS_DIR
-from dispatch_lib import process
+from dispatch_lib import delivery, process, progress, state
+
 
 class TestProcessGroupTimeout(DispatchTestBase):
+    def test_reconcile_checks_child_seq_before_termination_or_auto_verification(self):
+        root = self.tmp_path / "project"
+        root.mkdir()
+        self._run_init(root)
+        task = state.load_state("t1")
+        record = dict(task_id="t1", round=1, role="work", agent="codex", status="running",
+                      outcome=None, started_at=state.utc_now(), observation={})
+        task["rounds"] = [record]
+        pgid = next(pid for pid in (1234, 1235, 1236) if pid not in (os.getpid(), os.getpgrp()))
+        progress.write(record, "agent_running", 30, child_pgid=pgid, child_seq=1, child_lstart="saved")
+        args = argparse.Namespace(task_id="t1", terminate_child=True, confirm_stopped=False)
+        for seq in (True, 1.0, 0, None, 2):
+            record["child_seq"] = seq
+            state.save_state(task)
+            for status, reason in (("alive", "child_seq_mismatch"), ("gone", "child_status_unknown")):
+                with self.subTest(seq=seq, status=status), redirect_stdout(io.StringIO()) as output, \
+                        mock.patch.object(delivery, "_pgid_status", return_value=status) as probe, \
+                        mock.patch.object(delivery, "_terminate_pgid") as terminate, \
+                        mock.patch.object(os, "killpg") as killpg:
+                    with self.assertRaises(SystemExit) as raised:
+                        delivery.cmd_reconcile(args)
+                    self.assertEqual(raised.exception.code, 1)
+                    self.assertEqual(json.loads(output.getvalue())["reason"], reason)
+                    probe.assert_called_once_with(pgid)
+                    terminate.assert_not_called()
+                    killpg.assert_not_called()
+                    self.assertEqual(state.load_state("t1")["rounds"][0]["status"], "running")
+
+    def test_cleanup_wait_timeout_preserves_original_exception(self):
+        proc = mock.Mock(stdin=None, stdout=None, stderr=None)
+        proc.poll.side_effect = KeyboardInterrupt
+        proc.wait.side_effect = subprocess.TimeoutExpired("child", 2)
+        with mock.patch.object(subprocess, "Popen", return_value=proc), \
+                mock.patch.object(process, "_signal_group") as send, self.assertRaises(KeyboardInterrupt):
+            process.run_subprocess_managed(
+                ["child"], cwd=self.tmp_path, env={}, timeout=3, input_text=None,
+                stdout_path=self.tmp_path / "stdout", stderr_path=self.tmp_path / "stderr", progress_label="test",
+            )
+        send.assert_called_once_with(proc.pid, signal.SIGKILL)
+        proc.wait.assert_called_once_with(timeout=2)
+
     def test_timeout_kills_grandchild_process(self) -> None:
         pid_file = self.tmp_path / "grandchild.pid"
         script = (

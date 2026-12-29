@@ -431,7 +431,7 @@ def json_board(session_id: Optional[str], include_finished: bool = False, log_id
     tasks = native.rows(session_id, include_finished)
     if session_id and include_finished:
         for row in tasks:
-            row["finished"] = row["group"] != "active"
+            row["finished"] = row["status"] in native.TERMINAL_STATUS_TEXT
     for entry, task, supported in _saved_entries(session_id, include_finished):
         row = _summary(entry.name, task, supported, now)
         records = task.get("rounds")

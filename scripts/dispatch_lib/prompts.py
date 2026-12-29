@@ -114,6 +114,10 @@ def build_review_prompt(context: ReviewContext) -> str:
             sections.append("Evidence truncated; inspect remaining files directly.")
     else:
         sections.append("No textual evidence available; inspect files directly.")
-    sections.extend(["## Required Output JSON Schema", "Return ONLY a single JSON object matching this schema:",
-                     markdown_fence(context.schema, "json")])
+    sections.extend([
+        "## Required Output JSON Schema",
+        "Return ONLY a single JSON object matching this schema. Do not include extra fields at any level. "
+        "Both summary and dod_checks must be non-empty.",
+        markdown_fence(context.schema, "json"),
+    ])
     return "\n\n".join(sections) + "\n"

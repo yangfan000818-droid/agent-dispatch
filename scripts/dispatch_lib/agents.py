@@ -13,6 +13,7 @@ from . import state, parsing, process
 MAX_FINAL_MESSAGE_BYTES = 2 * 1024 * 1024
 EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
 AGENT_NAMES = ("claude", "codex", "agy", "pi", "opencode")
+GENERIC_SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$")
 PI_REVIEW_TOOLS = "read,grep,find,ls"
 PI_SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 OPENCODE_REVIEW_TOOLS = ("read", "glob", "grep")
@@ -27,7 +28,17 @@ CLAUDE_PERMISSION_MODES = (
     "dontAsk",
     "plan",
 )
+CLAUDE_READONLY_TOOLS = "Read,Glob,Grep"
 CLAUDE_READONLY_DISALLOWED_TOOLS = ["Edit", "Write", "NotebookEdit", "MultiEdit"]
+
+
+def valid_session_id(agent: str, session_id: Any) -> bool:
+    pattern = GENERIC_SESSION_ID
+    if agent == "pi":
+        pattern = PI_SESSION_ID
+    elif agent == "opencode":
+        pattern = OPENCODE_SESSION_ID
+    return isinstance(session_id, str) and pattern.fullmatch(session_id) is not None
 
 
 def validate_effort(effort: Optional[str], agent: Optional[str] = None) -> Optional[str]:
@@ -74,6 +85,9 @@ def policy_settings(agent: str, cwd: Path, *, review: bool, mode: Optional[str])
                 mode = "acceptEdits"
             validate_permission_mode(agent, mode)
     policy = {"readonly": review, "permission_mode": mode, "sandbox": sandbox}
+    if agent == "claude" and review:
+        policy["tools"] = CLAUDE_READONLY_TOOLS
+        policy["safe_mode"] = True
     if agent == "pi" and review:
         policy["tools"] = PI_REVIEW_TOOLS
     if agent == "opencode" and review:
@@ -256,13 +270,32 @@ def _events(path: Path, key: str, errors: List[str]) -> Iterator[Dict[str, Any]]
         errors.append(f"protocol error: {exc}")
 
 
+class _SessionID:
+    def __init__(self, agent: str, errors: List[str]):
+        self.agent = agent
+        self.errors = errors
+        self.value: Optional[str] = None
+        self.invalid = False
+
+    def update(self, value: Any) -> None:
+        # A later event must not restore a session after a malformed ID.
+        if self.invalid or value is None or value == "":
+            return
+        if valid_session_id(self.agent, value):
+            self.value = value
+        else:
+            self.invalid = True
+            self.value = None
+            self.errors.append(f"{self.agent} protocol error: invalid session ID")
+
+
 def parse_claude_output(stdout_path: Path) -> Dict[str, Any]:
-    session_id = None
     result: Dict[str, Any] = {}
     partial = ""
     errors: List[str] = []
+    session = _SessionID("claude", errors)
     for event in _events(stdout_path, "type", errors):
-        session_id = _text(event.get("session_id")) or session_id
+        session.update(event.get("session_id"))
         if event["type"] == "assistant":
             for block in state.as_list(_object(event.get("message")).get("content")):
                 if _object(block).get("type") == "text":
@@ -273,10 +306,10 @@ def parse_claude_output(stdout_path: Path) -> Dict[str, Any]:
                 errors.append("Claude reported an error result")
     text = _text(result.get("result"))
     structured = result.get("structured_output")
-    if not result or not session_id or not _has_payload(text, structured):
+    if not result or (not session.value and not session.invalid) or not _has_payload(text, structured):
         errors.append("Claude protocol error: missing result, session_id or payload")
     return {
-        "session_id": session_id,
+        "session_id": session.value,
         "result_text": text if result else partial,
         "structured_output": structured,
         "parsed_is_error": bool(errors),
@@ -302,33 +335,41 @@ def _codex_final_message(path: Path, warnings: List[str]) -> str:
 
 
 def parse_codex_jsonl(stdout_path: Path, out_last_msg: Optional[Path] = None) -> Dict[str, Any]:
-    thread_id = detected_model = usage = None
+    detected_model = usage = None
+    turns = 0
     completed = False
     message = ""
     errors: List[str] = []
     warnings: List[str] = []
+    session = _SessionID("codex", errors)
     for event in _events(stdout_path, "type", errors):
         detected_model = _text(event.get("model")) or detected_model
         kind = event["type"]
         if kind == "thread.started":
-            thread_id = _text(event.get("thread_id")) or thread_id
+            session.update(event.get("thread_id"))
+        elif kind == "turn.started":
+            turns += 1
+            completed = False
+            message = ""
+            usage = None
         elif kind == "turn.completed":
             completed = True
             usage = event.get("usage")
         elif kind == "item.completed":
             item = _object(event.get("item"))
             if item.get("type") == "agent_message" and item.get("phase") != "commentary":
-                message = _text(item.get("text"))
+                message = _text(item.get("text")) or message
         elif kind == "turn.failed" and not errors:
             errors.append("Codex turn.failed")
         elif kind == "error" and not warnings:
             warnings.append("Codex emitted an intermediate error event")
-    if out_last_msg is not None:
+    # In a multi-turn run, -o may still contain the previous turn's message.
+    if out_last_msg is not None and (turns <= 1 or message):
         message = _codex_final_message(out_last_msg, warnings) or message
     if not completed or not message:
         errors.append("Codex protocol error: missing turn.completed or final agent message")
     return {
-        "session_id": thread_id,
+        "session_id": session.value,
         "detected_model": detected_model,
         "usage": usage,
         "result_text": message,
@@ -339,18 +380,19 @@ def parse_codex_jsonl(stdout_path: Path, out_last_msg: Optional[Path] = None) ->
 
 
 def parse_agy_stream_json(stdout_path: Path, *, expect_schema: bool = False) -> Dict[str, Any]:
-    session_id = detected_model = None
+    detected_model = None
     result: Dict[str, Any] = {}
     denials: List[Any] = []
     errors: List[str] = []
+    session = _SessionID("agy", errors)
     for event in _events(stdout_path, "event", errors):
-        session_id = _text(event.get("conversation_id")) or session_id
+        session.update(event.get("conversation_id"))
         kind = event["event"]
         if kind == "init":
             detected_model = _text(_object(event.get("init")).get("model")) or None
         elif kind == "step_update":
             step = _object(event.get("step_update"))
-            session_id = _text(step.get("conversation_id")) or session_id
+            session.update(step.get("conversation_id"))
             tool = _object(step.get("tool_info"))
             error = _object(tool.get("error"))
             message = _text(error.get("message"))
@@ -362,7 +404,7 @@ def parse_agy_stream_json(stdout_path: Path, *, expect_schema: bool = False) -> 
             errors.append("agy reported an error event")
         elif kind == "result":
             result = event["result"] if isinstance(event.get("result"), dict) else event
-            session_id = _text(result.get("conversation_id")) or session_id
+            session.update(result.get("conversation_id"))
             if not errors and any(
                 obj.get("error") or obj.get("is_error") or state.as_str(obj.get("status")).upper() not in ("", "SUCCESS")
                 for obj in (event, result)
@@ -378,7 +420,7 @@ def parse_agy_stream_json(stdout_path: Path, *, expect_schema: bool = False) -> 
     if not result or not _has_payload(text, structured):
         errors.append("agy protocol error: missing result or payload")
     return {
-        "session_id": session_id,
+        "session_id": session.value,
         "detected_model": detected_model,
         "usage": result.get("usage"),
         "structured_output": structured,
@@ -485,7 +527,8 @@ def parse_opencode_jsonl(stdout_path: Path, resume_session: Optional[str] = None
             continue
         if kind in ("step_start", "retry"):
             # A retried step may reuse its message ID without another step_start.
-            message_id = _text(part.get("messageID")) or _text(event.get("messageID"))
+            message_id = (_text(part.get("messageID")) or _text(event.get("messageID"))
+                          or (message_id if kind == "retry" else None))
             chunks.clear()
             reason = None
             continue
@@ -588,7 +631,11 @@ def invoke_claude(
     effort = validate_effort(effort, "claude")
     cmd = [bin_path, "-p", "--disable-slash-commands", "--output-format", "stream-json",
            "--verbose", "--permission-prompts", "none"]
-    if resume_session:
+    if is_review:
+        cmd += ["--safe-mode", "--tools", policy["tools"]]
+    if resume_session is not None:
+        if not valid_session_id("claude", resume_session):
+            raise SystemExit("Invalid Claude session ID.")
         cmd += ["--resume", resume_session]
     if model:
         cmd += ["--model", model]
@@ -641,8 +688,10 @@ def invoke_codex(
     if role == "reviewer":
         sandbox = policy_settings("codex", cwd, review=True, mode=None)["sandbox"]
     effort = validate_effort(effort, "codex")
-    cmd = [bin_path, "-s", sandbox, "-a", "never", "exec"]
-    if resume_session:
+    cmd = [bin_path, "--no-daemon", "-s", sandbox, "-a", "never", "exec"]
+    if resume_session is not None:
+        if not valid_session_id("codex", resume_session):
+            raise SystemExit("Invalid Codex session ID.")
         cmd.append("resume")
     if effort:
         cmd += ["-c", f'model_reasoning_effort="{effort}"']
@@ -696,11 +745,13 @@ def invoke_agy(
     mode = policy["permission_mode"]
     sandbox = bool(policy["sandbox"]) or bool(sandbox)
     effort = validate_effort(effort, "agy")
-    cmd = [bin_path, "--disable-slash-commands", "--input-format", "stream-json",
+    cmd = [bin_path, "--no-server", "--disable-slash-commands", "--input-format", "stream-json",
            "--output-format", "stream-json", "--mode", mode]
     if sandbox:
         cmd.append("--sandbox")
-    if resume_session:
+    if resume_session is not None:
+        if not valid_session_id("agy", resume_session):
+            raise SystemExit("Invalid agy session ID.")
         cmd += ["--conversation", resume_session]
     if model:
         cmd += ["--model", model]
@@ -767,7 +818,7 @@ def invoke_pi(
 def _opencode_session(bin_path: str, session_id: str, cwd: Path, env: dict) -> dict:
     result = subprocess.run(
         [bin_path, "api", "--standalone", "session.get", "--param", f"sessionID={session_id}"],
-        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True,
     )
     return _object(_object(json.loads(result.stdout)).get("data"))
 
@@ -801,7 +852,11 @@ def _opencode_review_config(raw: str) -> str:
     permissions.extend({"action": tool, "resource": "*", "effect": "allow"} for tool in OPENCODE_REVIEW_TOOLS)
     # Retain the built-in prompts for environment files. Non-interactive runs reject prompts.
     permissions.extend({"action": "read", "resource": pattern, "effect": "ask"} for pattern in ("*.env", "*.env.*"))
-    config.setdefault("agents", {})[OPENCODE_REVIEW_AGENT] = {"mode": "primary", "permissions": permissions}
+    if config.get("agents") is None:
+        config["agents"] = {}
+    elif not isinstance(config["agents"], dict):
+        raise SystemExit("Invalid OPENCODE_CONFIG_CONTENT: agents must be an object or null.")
+    config["agents"][OPENCODE_REVIEW_AGENT] = {"mode": "primary", "permissions": permissions}
     return json.dumps(config, ensure_ascii=False)
 
 

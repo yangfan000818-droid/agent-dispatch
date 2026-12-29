@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import os
 import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 from unittest import mock
 
-from support import DispatchTestBase, _git, _init_git_repo
-from dispatch_lib import lifecycle, state as store, workspace as git, process
+if __package__:
+    from .support import DispatchTestBase, _git, _init_git_repo
+else:
+    from support import DispatchTestBase, _git, _init_git_repo
+from dispatch_lib import cli, lifecycle, state as store, workspace as git, process
 
 
 class TestLifecycle(DispatchTestBase):
@@ -171,6 +175,25 @@ class TestLifecycle(DispatchTestBase):
         })
         self.assertTrue(any("state_root_overlaps_workspace" in w for w in report["warnings"]))
 
+    def test_alias_cache_overlap_and_worktree_subdirectory(self):
+        alias = self.repo.with_name("REPO")
+        if not alias.exists():
+            alias.symlink_to(self.repo, target_is_directory=True)
+        cache = alias / "new" / "cache"
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_HOME=str(cache)), \
+                mock.patch.object(store, "resolve_bin", return_value=None), redirect_stdout(io.StringIO()) as output:
+            lifecycle.cmd_doctor(argparse.Namespace(cwd=str(self.repo / "app")))
+            self.assertTrue(json.loads(output.getvalue())["state_root_overlaps_workspace"])
+            with self.assertRaisesRegex(SystemExit, "overlap"):
+                self._run_init(self.repo / "app", worktree=True)
+            self.assertFalse(cache.exists())
+        cache_alias = self.state_home.with_name("STATE_HOME")
+        if not cache_alias.exists():
+            cache_alias.symlink_to(self.state_home, target_is_directory=True)
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_HOME=str(cache_alias / "nested")):
+            result = self._run_init(alias / "app", worktree=True)
+        self.assertTrue(Path(result["cwd"]).samefile(Path(result["worktree"]["path"]) / "app"))
+
     def test_report_includes_evidence_warnings_and_totals(self) -> None:
         info = self._run_init(self.repo)
         task = store.load_state("t1")
@@ -322,3 +345,27 @@ class TestLifecycle(DispatchTestBase):
         report = json.loads(output.getvalue())
         self.assertFalse(report["state_root_overlaps_workspace"])
         self.assertTrue(any("git_repo_check_unavailable" in w for w in report["warnings"]))
+
+
+class TestCLI(DispatchTestBase):
+    def test_round_timeouts_must_be_positive(self):
+        parser = cli.build_parser()
+        for command in ("work", "review", "rework", "verify"):
+            args = [command, "task"] + (["--cmd", "true"] if command == "verify" else [])
+            for value in ("0", "-1"):
+                with self.subTest(command=command, value=value), redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    parser.parse_args([*args, "--timeout", value])
+            self.assertEqual(parser.parse_args([*args, "--timeout", "1"]).timeout, 1)
+
+    def test_closed_stdout_and_interrupt_exit_codes(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        with os.fdopen(write_fd, "wb") as writer:
+            result = subprocess.run([sys.executable, str(store.SKILL_DIR / "scripts" / "dispatch.py"), "list"],
+                                    stdout=writer, stderr=subprocess.PIPE)
+        self.assertEqual((result.returncode, result.stderr), (141, b""))
+        with mock.patch.object(sys, "argv", ["dispatch", "list"]), \
+                mock.patch.object(cli, "cmd_list", side_effect=KeyboardInterrupt), self.assertRaises(SystemExit) as exc:
+            cli.main()
+        self.assertEqual(exc.exception.code, 130)

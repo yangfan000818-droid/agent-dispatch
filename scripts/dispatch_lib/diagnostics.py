@@ -24,6 +24,7 @@ _STATUS_RE = re.compile(
 _API_ERROR = re.compile(
     r"(?im)^[ \t]*(?:\[[^\]\r\n]{1,80}\][ \t]*)?(?:Error:[ \t]*)?API[ \t]+Error:[ \t]*(.*)$")
 _STATUS_KEYS = ("error_status", "status", "status_code", "http_status", "http_status_code", "code",
+                "statusCode", "httpStatusCode",
                 "message", "error", "errors", "errorMessage", "error_message", "finalError", "final_error", "response")
 _CODEX_ACTIONS = ("command_execution", "file_change", "mcp_tool_call", "web_search",
                   "todo_list", "local_shell_call", "plan", "tool_call")
@@ -99,7 +100,11 @@ def _status_of(mapping: Any) -> Optional[str]:
     if not isinstance(mapping, dict):
         return None
     inner = mapping.get("error")
-    targets = (mapping, inner if isinstance(inner, dict) else {})
+    targets = [mapping]
+    if isinstance(inner, dict):
+        targets.append(inner)
+        if isinstance(inner.get("data"), dict):
+            targets.append(inner["data"])
     for index, target in enumerate(targets):
         for key in _STATUS_KEYS + (("msg", "detail", "details", "type", "reason") if index else ()):
             status = _value_status(target.get(key))
@@ -205,7 +210,7 @@ def _scan_event(agent: str, event: Dict[str, Any]) -> Optional[str]:
         return None
     if agent == "opencode":
         if kind in ("error", "retry"):
-            return _status_of(event)
+            return _status_of(event) or _status_of(event.get("part"))
         part = event.get("part")
         if not isinstance(part, dict):
             return None

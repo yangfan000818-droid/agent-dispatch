@@ -8,7 +8,10 @@ import json
 import os
 from unittest import mock
 
-from support import DispatchTestBase
+if __package__:
+    from .support import DispatchTestBase
+else:
+    from support import DispatchTestBase
 
 from dispatch_lib import acceptance, cli, lifecycle, progress, state, stats, workspace
 
@@ -281,6 +284,8 @@ class TestStats(DispatchTestBase):
             self.make_record(2, "verify", outcome="PASS"),
             self.make_record(3, "review", outcome="PASS", agent="codex", warnings=[
                 "verdict_advisory: verdict=PASS with 1 UNVERIFIED dod_checks item(s)",
+                "other: UNVERIFIED",
+                "verdict_advisory: unverified",
                 "unrelated warning",
             ]),
         ], created_at=stamp)
@@ -430,7 +435,9 @@ class TestStats(DispatchTestBase):
             self.assertEqual(everything["session_id"], None)
             self.assertEqual(everything["task_count"], 3)
 
-            filtered = self.run_cli("stats", "--session", "s1")
+            with mock.patch.object(lifecycle, "saved_tasks", wraps=lifecycle.saved_tasks) as saved:
+                filtered = self.run_cli("stats", "--session", "s1")
+            saved.assert_called_once_with("s1", include_finished=True)
             self.assertEqual(filtered["session_id"], "s1")
             self.assertEqual(filtered["task_count"], 2)
             self.assertEqual(filtered["executed_task_count"], 2)

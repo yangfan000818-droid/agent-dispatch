@@ -12,6 +12,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+if __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from fixtures_protocol import MESSAGE, MODEL, OPENCODE_USAGE, SAMPLES, SESSION_ID, UNICODE_MESSAGE, USAGE
 from support import DispatchTestBase, SKILL_DIR, _init_git_repo, _mock_process
 
@@ -64,22 +67,61 @@ class ProtocolTests(unittest.TestCase):
                 self.invoke(agent, SAMPLES[agent]["success"], options={"on_heartbeat": mock.Mock()})
 
     def test_review_flags_fresh_and_resumed(self):
+        policy = agents.policy_settings("claude", self.cwd, review=True, mode=None)
+        self.assertEqual(policy["tools"], "Read,Glob,Grep")
+        self.assertIs(policy["safe_mode"], True)
         for session in (None, SESSION_ID):
             options = {"resume_session": session, "sandbox": "workspace-write"}
             self.invoke("codex", SAMPLES["codex"]["success"], options=options)
-            self.assertEqual(self.command[1:6], ["-s", "read-only", "-a", "never", "exec"])
+            self.assertEqual(self.command[1:7], ["--no-daemon", "-s", "read-only", "-a", "never", "exec"])
             self.assertEqual("resume" in self.command, bool(session))
             self.assertIn("--json", self.command)
             self.invoke("codex", SAMPLES["codex"]["success"], role="worker", options=options)
-            self.assertEqual(self.command[1:3], ["-s", "workspace-write"])
+            self.assertEqual(self.command[1:4], ["--no-daemon", "-s", "workspace-write"])
             self.invoke("claude", SAMPLES["claude"]["success"], options={"resume_session": session})
+            self.assertEqual("--resume" in self.command, bool(session))
+            self.assertIn("--safe-mode", self.command)
+            self.assertEqual(self.command[self.command.index("--tools") + 1], "Read,Glob,Grep")
+            self.assertNotIn("--strict-mcp-config", self.command)
             self.assertEqual(self.command[self.command.index("--permission-mode") + 1], "plan")
+            self.assertEqual(self.command[self.command.index("--permission-prompts") + 1], "none")
             self.assertIn("--disallowed-tools=" + ",".join(agents.CLAUDE_READONLY_DISALLOWED_TOOLS), self.command)
             self.assertIn("--verbose", self.command)
             self.assertIn("stream-json", self.command)
+            self.invoke("claude", SAMPLES["claude"]["success"], role="worker", options={"resume_session": session})
+            self.assertNotIn("--safe-mode", self.command)
+            self.assertNotIn("--tools", self.command)
             self.invoke("agy", SAMPLES["agy"]["success"], options={"resume_session": session})
+            self.assertEqual("--conversation" in self.command, bool(session))
+            self.assertIn("--no-server", self.command)
             self.assertEqual(self.command[self.command.index("--mode") + 1], "plan")
             self.assertIn("--sandbox", self.command)
+            self.invoke("agy", SAMPLES["agy"]["success"], role="worker", options={"resume_session": session})
+            self.assertIn("--no-server", self.command)
+
+    def test_invalid_session_ids_in_output_and_resume(self):
+        for agent in ("claude", "codex", "agy"):
+            data = SAMPLES[agent]["success"]
+            self.assertTrue(agents.valid_session_id(agent, "0._:-" + "a" * 123))
+            for invalid in ("--help", "a" * 129, "a\n", 123, False, [], {}):
+                with self.subTest(agent=agent, invalid=invalid):
+                    self.assertFalse(agents.valid_session_id(agent, invalid))
+                    bad = data.replace(json.dumps(SESSION_ID).encode(), json.dumps(invalid).encode())
+                    result = self.invoke(agent, bad)
+                    self.assertTrue(result["is_error"])
+                    self.assertIsNone(result["session_id"])
+                    self.assertIn("protocol error", " ".join(result["errors"]))
+                    with self.assertRaises(SystemExit):
+                        self.invoke(agent, data, options={"resume_session": invalid})
+
+    def test_agy_rejects_invalid_nested_session_ids(self):
+        for kind in ("step_update", "result"):
+            event = {"event": kind, kind: {"conversation_id": 123, "response": MESSAGE}}
+            data = SAMPLES["agy"]["success"] + json.dumps(event).encode()
+            with self.subTest(kind=kind):
+                result = self.invoke("agy", data)
+                self.assertTrue(result["is_error"])
+                self.assertIsNone(result["session_id"])
 
     def test_fixtures(self):
         for agent, samples in SAMPLES.items():
@@ -148,6 +190,26 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(recovered["is_error"])
         self.assertTrue(recovered["warnings"])
 
+    def test_codex_empty_last_turn_never_reuses_previous_output(self):
+        start = b'{"type":"turn.started"}\n'
+        first = start + SAMPLES["codex"]["success"]
+        second = first + start
+        for final in (None, b"", b"stale"):
+            with self.subTest(final=final):
+                result = self.invoke("codex", second + b'{"type":"turn.completed"}', final=final)
+                self.assertTrue(result["is_error"])
+                self.assertEqual(result["result_text"], "")
+        message = b'{"type":"item.completed","item":{"type":"agent_message","text":"new"}}\n'
+        incomplete = self.invoke("codex", second + message)
+        self.assertTrue(incomplete["is_error"])
+        self.assertIsNone(incomplete["usage"])
+        complete = second + message + message.replace(b'"new"', b'" "') + b'{"type":"turn.completed"}'
+        self.assertEqual(self.invoke("codex", complete)["result_text"], "new")
+        self.assertEqual(self.invoke("codex", complete, final=b"file")["result_text"], "file")
+        single = self.invoke("codex", start + b'{"type":"turn.completed"}', final=b"file")
+        self.assertFalse(single["is_error"])
+        self.assertEqual(single["result_text"], "file")
+
     def test_codex_file_precedence_and_bounds(self):
         data = SAMPLES["codex"]["success"]
         self.last.write_bytes(b"stale")
@@ -184,6 +246,23 @@ class ProtocolTests(unittest.TestCase):
                 self.assertTrue(self.invoke("opencode", invalid)["is_error"])
         mismatch = self.invoke("opencode", success, options={"resume_session": "ses_other"})
         self.assertTrue(mismatch["is_error"])
+
+    def test_opencode_retry_without_message_id(self):
+        start, text, finish = SAMPLES["opencode"]["success"].splitlines()
+        retry = json.dumps({"type": "retry", "sessionID": SESSION_ID}).encode()
+        data = b"\n".join((start, text, retry, text, finish))
+        result = self.invoke("opencode", data)
+        self.assertFalse(result["is_error"])
+        self.assertEqual(result["result_text"], MESSAGE)
+        missing = retry.replace(b'"retry"', b'"step_start"')
+        self.assertTrue(self.invoke("opencode", data.replace(retry, missing))["is_error"])
+
+    def test_opencode_review_config_agents(self):
+        config = json.loads(agents._opencode_review_config('{"agents":null}'))
+        self.assertIn(agents.OPENCODE_REVIEW_AGENT, config["agents"])
+        for invalid in ([], "", False, 1):
+            with self.subTest(invalid=invalid), self.assertRaises(SystemExit):
+                agents._opencode_review_config(json.dumps({"agents": invalid}))
 
     def test_opencode_review_permissions_and_model(self):
         inline = '{"model":"local/group/model#low","agents":{"title":{"model":"local/other"}}}'
@@ -513,16 +592,17 @@ class TestLiveCliSmoke(unittest.TestCase):
             self.assertEqual(doc["configured_models"][agent], agents.detect_configured_model(agent))
             self.assertEqual(doc["tools"][agent]["path"], state.resolve_bin(agent))
         stream_flags = ("--output-format", "--json-schema", "--disable-slash-commands", "--effort", "--model", "stream-json")
-        codex_exec = ["-s", "read-only", "-a", "never", "exec"]
+        codex_exec = ["--no-daemon", "-s", "read-only", "-a", "never", "exec"]
         exec_flags = ("--json", "--output-last-message", "--model", "--config")
         schema_flags = (*exec_flags, "--output-schema", "--skip-git-repo-check")
         for cli_name, check_args, flags in (
-            ("claude", [], (*stream_flags, "--print", "--verbose", "--permission-prompts", "--permission-mode", "--disallowed-tools", "--resume")),
-            ("codex", [], ("--sandbox", "--ask-for-approval")),
+            ("claude", [], (*stream_flags, "--print", "--verbose", "--permission-prompts", "--permission-mode",
+                            "--disallowed-tools", "--resume", "--safe-mode", "--tools")),
+            ("codex", [], ("--no-daemon", "--sandbox", "--ask-for-approval")),
             ("codex", codex_exec, schema_flags),
             ("codex", [*codex_exec, "resume"], schema_flags),
             ("codex", [*codex_exec, "review"], (*exec_flags, "--uncommitted")),
-            ("agy", [], (*stream_flags, "--input-format", "--mode", "--sandbox", "--conversation")),
+            ("agy", [], (*stream_flags, "--no-server", "--input-format", "--mode", "--sandbox", "--conversation")),
             ("opencode", ["run"], ("--standalone", "--format", "--agent", "--session", "--model", "--archived", "--title")),
             ("opencode", ["api"], ("--standalone", "--param")),
             ("pi", ["--no-approve", "--no-extensions", "--no-mcp"],

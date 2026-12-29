@@ -140,15 +140,13 @@ def collect_stats(days: int = 7, session_id: Optional[str] = None,
     unverified = []
     applied_uncleaned = set()
 
-    for entry, task, supported in lifecycle.saved_tasks(None, include_finished=True):
+    for entry, task, supported in lifecycle.saved_tasks(session_id, include_finished=True):
         if not isinstance(task, dict):
             continue
         task_id = entry.name
         try:
             store.validate_task_id(task_id)
         except SystemExit:
-            continue
-        if session_id is not None and (not supported or task.get("main_session_id") != session_id):
             continue
 
         tree = task.get("worktree")
@@ -192,7 +190,7 @@ def collect_stats(days: int = 7, session_id: Optional[str] = None,
             warnings = warnings if isinstance(warnings, list) else []
             unverified.extend(
                 (task_id, review.get("round"), warning) for warning in warnings
-                if isinstance(warning, str) and "unverified" in warning.lower()
+                if isinstance(warning, str) and warning.startswith("verdict_advisory:") and "UNVERIFIED" in warning
             )
             for record in records:
                 if record["role"] not in AGENT_ROLES:
