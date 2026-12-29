@@ -30,6 +30,10 @@ def _timestamp(value: str) -> datetime:
     return datetime.strptime(value, TIME_FORMAT).replace(tzinfo=timezone.utc)
 
 
+def _valid_seconds(value: object) -> bool:
+    return type(value) in (int, float) and value >= 0 and (type(value) is int or math.isfinite(value))
+
+
 def _valid_common(data: dict, task_id: str) -> bool:
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != VERSION:
         return False
@@ -44,6 +48,13 @@ def _valid_common(data: dict, task_id: str) -> bool:
     interval = data.get("heartbeat_sec")
     if type(interval) not in (int, float) or not math.isfinite(interval) or interval < 0:
         return False
+    for key in ("elapsed_sec", "idle_sec"):
+        if data.get(key) is not None and not _valid_seconds(data[key]):
+            return False
+    for key in ("stdout_bytes", "stderr_bytes"):
+        value = data.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            return False
     child_pgid = data.get("child_pgid")
     if child_pgid is not None and (type(child_pgid) is not int or child_pgid <= 1 or child_pgid > MAX_PID):
         return False
@@ -80,6 +91,10 @@ def write(
     child_pgid: Optional[int] = None,
     child_seq: Optional[int] = None,
     child_lstart: Optional[str] = None,
+    elapsed_sec: Optional[float] = None,
+    stdout_bytes: Optional[int] = None,
+    stderr_bytes: Optional[int] = None,
+    idle_sec: Optional[float] = None,
 ) -> None:
     """Best-effort publication by the round owner while it holds both write locks."""
     try:
@@ -95,6 +110,10 @@ def write(
             data["child_seq"] = child_seq
         if child_lstart is not None:
             data["child_lstart"] = child_lstart
+        for key, value in (("elapsed_sec", elapsed_sec), ("stdout_bytes", stdout_bytes),
+                           ("stderr_bytes", stderr_bytes), ("idle_sec", idle_sec)):
+            if value is not None:
+                data[key] = value
         if _valid(data, record):
             state.write_private_text(path, json.dumps(data, allow_nan=False) + "\n")
     except (Exception, SystemExit):
@@ -153,13 +172,40 @@ def heartbeat(data: dict, now: datetime) -> tuple[int, bool]:
     return int(elapsed), stale
 
 
+def quiet_stall(data: dict) -> Optional[int]:
+    idle = data.get("idle_sec")
+    if data.get("stage") not in ("agent_running", "verifying") or not _valid_seconds(idle):
+        return None
+    stdout = data.get("stdout_bytes")
+    if idle >= 120 or (type(stdout) is int and stdout == 0 and idle >= 60):
+        return int(idle)
+    return None
+
+
+def _byte_size(size: int) -> str:
+    if size < 1024:
+        return f"{size}B"
+    unit, divisor = ("KB", 1024) if size < 1024 ** 2 else ("MB", 1024 ** 2)
+    whole, remainder = divmod(size * 10 + divisor // 2, divisor * 10)
+    return f"{whole}.{remainder // divisor}{unit}"
+
+
 def describe(data: Optional[dict], now: datetime) -> str:
     if data is None:
         return "unavailable"
     elapsed, stale = heartbeat(data, now)
     summary = f"{data['stage']} (updated {elapsed}s ago)"
     if data["heartbeat_sec"] == 0:
-        return summary + ", periodic heartbeat disabled"
-    if stale:
-        return summary + ", no recent heartbeat"
+        summary += ", periodic heartbeat disabled"
+    elif stale:
+        summary += ", no recent heartbeat"
+    if data["stage"] != "finished":
+        for name in ("elapsed", "idle"):
+            seconds = data.get(name + "_sec")
+            if seconds is not None:
+                summary += f", {name} {int(seconds)}s"
+        for name in ("stdout", "stderr"):
+            size = data.get(name + "_bytes")
+            if size is not None:
+                summary += f", {name} {_byte_size(size)}"
     return summary

@@ -160,7 +160,11 @@ class TestStateDirAndLocks(DispatchTestBase):
         with mock.patch.object(storage, "validate_state", wraps=storage.validate_state) as validate:
             self.assertIsNone(storage.workspace_conflict(target, "current", task_id="t1"))
             validate.assert_not_called()
-            self.assertIn("task t1", storage.workspace_conflict(target, "current"))
+            conflict = storage.workspace_conflict(target, "current")
+            self.assertIn("task t1", conflict)
+            self.assertIn("session=other", conflict)
+            self.assertIn(f"updated_at={task['updated_at']}", conflict)
+            self.assertIn("dispatch status t1", conflict)
             validate.assert_called_once_with(task, "t1")
 
     def test_atomic_failure_preserves_state_and_private_modes(self):

@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-from . import native, state, terminal
+from . import diagnostics, native, state, terminal
 from .acceptance import DECISIONS, cmd_finalize
 from .agents import AGENT_NAMES
 from .board import cmd_board
@@ -155,6 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_resume.add_argument("task_id")
     sp_resume.set_defaults(func=cmd_resume)
 
+    sp_logs = sub.add_parser("logs", help="Show bounded readable activity log for a round")
+    sp_logs.add_argument("task_id")
+    sp_logs.add_argument("--round", type=_positive_int, default=None, help="Round number (default: latest)")
+    sp_logs.add_argument("--tail", type=_positive_int, default=20, help="Number of trailing entries to show (default: 20)")
+    sp_logs.add_argument("--raw", action="store_true", help="Show raw trailing lines instead of parsed events")
+    sp_logs.set_defaults(func=diagnostics.cmd_logs)
+
     sp_status = sub.add_parser("status", help="Show task status JSON")
     sp_status.add_argument("task_id")
     sp_status.set_defaults(func=cmd_status)
@@ -201,7 +208,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_collect.set_defaults(func=cmd_collect)
 
     sp_clean = sub.add_parser("cleanup", help="Remove a task's detached worktree")
-    sp_clean.add_argument("task_id")
+    sp_clean.add_argument("task_id", nargs="?")
+    sp_clean.add_argument("--applied", action="store_true", help="Preview or safely clean delivered worktrees")
+    sp_clean.add_argument("--all-sessions", action="store_true",
+                          help="Include delivered worktrees across main sessions (requires --applied)")
     sp_clean.add_argument("--dry-run", action="store_true", help="Report what would be cleaned without deleting anything")
     sp_clean.add_argument("--force", action="store_true",
                           help="Discard uncommitted edits and ignored files. Running rounds still block cleanup.")
@@ -229,6 +239,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_prune.add_argument("--older-than-days", type=int, default=7, help="Only prune tasks older than N days (default: 7)")
     sp_prune.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting")
     sp_prune.add_argument("--all-sessions", action="store_true", help="Prune finished tasks across main sessions")
+    sp_prune.add_argument("--include-unassigned", action="store_true",
+                          help="Also prune old unassigned tasks (requires --all-sessions)")
     sp_prune.set_defaults(func=cmd_prune)
 
     for command in (sp_init, sp_attach, sp_finish, sp_plan, sp_work, sp_rework, sp_verify, sp_rev,
@@ -262,6 +274,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_stats = sub.add_parser("stats", help="Show read-only aggregate statistics for recent tasks")
     sp_stats.add_argument("--days", type=_positive_int, default=7,
                           help="Number of local calendar days including today (default: 7)")
+    sp_stats.add_argument("--cwd", metavar="DIR", help="Filter tasks by project directory")
+    sp_stats.add_argument("--text", action="store_true", help="Print a compact text summary instead of JSON")
     stats_scope = sp_stats.add_mutually_exclusive_group()
     stats_scope.add_argument("--current-session", action="store_true", help="Require the current main session")
     stats_scope.add_argument("--session", metavar="ID", help="Filter by main session ID")

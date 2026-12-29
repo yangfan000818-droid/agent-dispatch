@@ -11,7 +11,7 @@ if __package__:
     from .support import DispatchTestBase
 else:
     from support import DispatchTestBase
-from dispatch_lib import cli, progress, state
+from dispatch_lib import cli, process, progress, state
 
 
 class TestProgress(DispatchTestBase):
@@ -91,6 +91,53 @@ class TestProgress(DispatchTestBase):
                 self.path.write_text(json.dumps({**saved, key: value}))
                 self.assertIsNone(progress.read(self.task))
         self.assertEqual(state.load_state("t1"), self.task)
+
+    def test_numeric_telemetry_is_optional_and_only_described_while_running(self):
+        now = datetime(2026, 12, 14, 8, 0, 0, tzinfo=timezone.utc)
+        fields = dict(elapsed_sec=120.5, idle_sec=45, stdout_bytes=4301, stderr_bytes=0)
+        with mock.patch.object(state, "utc_now", return_value=self.record["started_at"]):
+            progress.write(self.record, "agent_running", 30)
+            legacy = progress.read(self.task)
+            self.assertTrue(fields.keys().isdisjoint(legacy))
+            self.assertEqual(progress.describe(legacy, now), "agent_running (updated 0s ago)")
+            progress.write(dict(self.record, prompt="private", result_preview="private"),
+                           "agent_running", 30, **fields)
+            data = progress.read(self.task)
+            self.assertEqual(data, {**legacy, **fields})
+            self.assertIn("elapsed 120s, idle 45s, stdout 4.2KB, stderr 0B", progress.describe(data, now))
+            progress.write(self.record, "finished", 30, **fields)
+            self.assertEqual(progress.describe(progress.read(self.task), now), "finished (updated 0s ago)")
+
+    def test_invalid_telemetry_is_neither_published_nor_accepted(self):
+        progress.write(self.record, "agent_running", 30, idle_sec=0)
+        saved = progress.read(self.task)
+        for key in ("elapsed_sec", "idle_sec", "stdout_bytes", "stderr_bytes"):
+            invalid = [True, -1, "private", float("nan"), float("inf")]
+            if key.endswith("_bytes"):
+                invalid.append(1.0)
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    progress.write(self.record, "agent_running", 30, **{key: value})
+                    self.assertEqual(progress.read(self.task), saved)
+                    self.path.write_text(json.dumps({**saved, key: value}))
+                    self.assertIsNone(progress.read(self.task))
+                    self.path.write_text(json.dumps(saved))
+            self.path.write_text(json.dumps({**saved, key: None}))
+            self.assertIsNotNone(progress.read(self.task))
+            self.path.write_text(json.dumps(saved))
+
+    def test_quiet_stall_thresholds_and_stage_guard(self):
+        for stage in ("agent_running", "verifying"):
+            for stdout, idle, expected in ((0, 59.99, None), (0, 60, 60), (1, 119.99, None), (1, 120, 120),
+                                           (None, 60, None), (None, 120.9, 120), (0, None, None),
+                                           (0, "120", None), (0, float("inf"), None)):
+                with self.subTest(stage=stage, stdout=stdout, idle=idle):
+                    data = dict(stage=stage, idle_sec=idle)
+                    if stdout is not None:
+                        data["stdout_bytes"] = stdout
+                    self.assertEqual(progress.quiet_stall(data), expected)
+        for stage in ("preparing", "capturing_snapshot", "finished"):
+            self.assertIsNone(progress.quiet_stall(dict(stage=stage, idle_sec=120, stdout_bytes=0)))
 
     def test_heartbeat_age_disabled_and_finished(self):
         now = datetime(2026, 12, 14, 8, 1, 1, tzinfo=timezone.utc)

@@ -131,7 +131,8 @@ dispatch board [--current-session | --session SID | --all | --terminal TTY PID] 
 dispatch native ID --status {running,completed,failed,cancelled} [--title TEXT] [--agent NAME] [--cwd DIR] [--session SID]
 dispatch bind [--session SID] [--terminal TTY PID]
 dispatch panel-hook
-dispatch stats [--days N] [--current-session | --session SID]
+dispatch logs ID [--round N] [--tail N] [--raw]
+dispatch stats [--days N] [--cwd DIR] [--text] [--current-session | --session SID]
 dispatch attach ID [--session SID]
 dispatch finalize ID --decision {accepted,changes_requested,blocked} --evidence TEXT [--evidence TEXT ...]
                      [--resolve N [--resolve N ...]] [--session SID]
@@ -143,9 +144,9 @@ dispatch diff ID [--stat]
 dispatch apply ID [--dry-run | --expect SHA256] [--session SID] [--allow-out-of-scope]
                   [--allow-incomplete-audit] [--allow-readonly-edits]
 dispatch collect ID [ID ...] --dest DIR (--dry-run | --expect SHA256) [--session SID]
-dispatch cleanup ID [--dry-run | [--force] [--purge]] [--session SID]
+dispatch cleanup [ID] [--applied [--all-sessions]] [--dry-run | [--force] [--purge]] [--session SID]
 dispatch reconcile ID [--terminate-child] [--confirm-stopped] [--session SID]
-dispatch prune [--older-than-days N] [--dry-run] [--session SID] [--all-sessions]
+dispatch prune [--older-than-days N] [--dry-run] [--all-sessions] [--include-unassigned] [--session SID]
 ```
 
 `doctor` 检查 CLI、模型、当前主会话标识、项目权限、状态目录是否与工作区重叠、复核 Schema 和存储积压。`init` 默认使用当前目录；`--worktree` 仅适用于 Git，基准 `--base-ref` 默认 `HEAD`，以 detached HEAD 检出，不创建任务分支。自定义 ID 须唯一，以字母或数字开头，限 64 个 ASCII 字母、数字、点、下划线或连字符，不含 `..`。
@@ -244,6 +245,9 @@ dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
 
 ## 查询与判读
 
+- `dispatch logs ID` 只读查看最新一轮的最后 20 条活动。用 `--round N` 选轮次，`--tail N` 改条数。只读该轮最近更新的非空 stdout 或 stderr 日志末尾最多 256 KiB。`--raw`、验证轮或未解析出活动时显示非空原始行；两种模式均尽力脱敏，每行最多 160 个字符。
+- `dispatch stats --cwd DIR --text` 按已有项目目录筛选，匹配规范化后的 `source_cwd` 或 `cwd`，可叠加会话筛选。`--text` 输出紧凑文本摘要，省略则输出 JSON。
+
 - `dispatch stats --days 7` 默认跨会话汇总；加 `--current-session` 只看当前主会话，或用 `--session SID` 指定会话。按本地自然日统计最近七天创建的任务，含今天、已结束任务及其全部脚本轮次。`by_day` 按立项日期归组，`by_agent` 按执行者汇总。完成率按执行状态计算，`full_flow` 按经历执行、验证和复核的任务统计最后一次实现后的验证与复核双通过率。耗时为各轮相加，含并行时间。分母为零时比率为 `null`。
 - `stats` 只读已存元数据。`finalization_decisions` 统计与当前轮次匹配的最新终审，`unverified_acceptance_warnings` 反映复核原始告警。`applied_uncleaned_worktrees` 跨全部日期列出已回灌且尚未清理的工作树，按 `task_ids` 逐个用 `dispatch cleanup ID --dry-run` 核实。
 - `list` 只列元数据；`--active-worktrees` 筛选未清理工作树。`status`（JSON）和 `report`（Markdown）默认只读 `state.json`，`last_observed_at` 为上次观察时间，已有证据的 `freshness` 为 `not_checked`。
@@ -256,6 +260,8 @@ dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
 - `status` 返回任务 `totals`（含 `rounds`、`duration_sec`、`cost_usd`、`models_used`），`report` 在顶部展示汇总。证据告警并入 `status` 的 `warnings`，在 `report` 顶部以 `WARNING` 列出，不单设 `evidence_warnings` 字段。`resume` 在任务锁忙时不读取 `state.json`，若 `progress.json` 有效则只读展示当前运行轮次阶段和心跳。
 
 ## 回灌与数据保留
+
+`cleanup` 必须在 `ID` 与 `--applied` 中二选一。`dispatch cleanup --applied --dry-run` 批量预演当前主会话已结案、已回灌的工作树；加 `--all-sessions` 可跨会话。预演按可安全清理（`safe_cleanable`）、缺少交付指纹的旧任务（`legacy_applied`）和需人工核对（`needs_manual_review`）分组。确认后去掉 `--dry-run`，只清理复检仍安全的工作树，跳过活跃或锁定的任务。批量模式不会隐式启用 `--force`，也不接受 `--force` 或 `--purge`。
 
 `cleanup ID --dry-run` 预演普通清理，输出 `cleanable`、`would_remove_worktree`、`status` 和 `reason`。检查拒绝原因和文件清单，尤其是缺少交付指纹的旧任务。预演与 `--force`、`--purge` 互斥，实际清理时重新核对现场。清理预演不修改任务状态、工作树、真实索引或仓库对象库；计算指纹时用临时索引和临时对象目录。`apply --dry-run` 不贴补丁，但 `build_worktree_patch` 只隔离索引，可能写入仓库对象库。
 
@@ -275,6 +281,6 @@ dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
 - 回灌后单独执行 `cleanup`。若已回灌脏工作树的 `HEAD`、原始磁盘观察指纹、工作树指纹和索引 tree 均与 `applied` 记录完全一致，且无忽略文件、无暂存与工作区不一致路径、无 submodule/嵌入仓库、无 `assume-unchanged`/`skip-worktree` 标志、无 Git clean filter，无需 `--force` 即可安全清理（内部禁用 hooks/fsmonitor，并在移除前紧邻复检忽略文件与原始磁盘指纹）。未交付脏改动、缺失历史指纹的旧脏任务、未交付 detached 提交、含忽略文件或交付后发生变化的工作树默认拒绝清理，并在输出中返回 `dirty_files` / `ignored_files` 明细（截断前 20 条）。先备份并确认可丢弃，才考虑 `--force`。`--purge` 还删除任务记录、日志和对应的 `.locks/task-<id>.lock`。
 - 只要有轮次仍标记为 `running`，即使任务锁已释放，`cleanup` 也会拒绝清理。`--force` 和 `--purge` 同样受此限制。若父进程被强杀导致僵死，先运行 `dispatch reconcile ID`：仅在单条 `running` 轮次、任务锁空闲、`state.json` 与 `progress.json` 的 `child_seq` 严格匹配且 `child_pgid` 已退出时自动补拍快照并标为 `interrupted`（`error_kind=reconciled`，`audit_complete=false`）；若 `child_pgid` 仍存活（包括多条 `running` 记录场景），须先排查后显式加 `--terminate-child`（发送信号和升级 `SIGKILL` 前都会校验 `child_lstart`）；若无法证明全部子进程已停，须确认工作区无残留写入进程后显式加 `--confirm-stopped`。
 - 状态、产物和工作树共用 `AGENT_DISPATCH_HOME`，默认 `~/.cache/agent-dispatch`。使用不与项目或仓库重叠的持久私有目录，避免直接清空缓存。先运行 `dispatch prune --older-than-days 7 --dry-run`，确认后去掉 `--dry-run`。默认 7 天，天数非负。活跃工作树、运行中、锁定或无法确认安全的任务都会保留。
-- `prune` 默认清理当前主会话已 `finish` 的过期任务；无会话标识时仅清理无归属的过期任务。`dispatch prune --all-sessions --dry-run` 可跨会话预演，确认后去掉 `--dry-run`。跨会话模式要求脚本任务显式结案（无归属任务也不例外）。过期的原生终态记录按同一会话范围清理，单独计入 `pruned_native_count`。`skipped_active_sessions` 列出仍在编排的任务，`skipped_other_sessions` 列出因归属不同而跳过的任务。
+- `prune` 默认清理当前主会话已 `finish` 的过期任务；无会话标识时仅清理无归属的过期任务。`dispatch prune --all-sessions --dry-run` 可跨会话预演，确认后去掉 `--dry-run`。跨会话模式默认要求脚本任务显式结案；加 `--include-unassigned` 可纳入未结案的过期无归属任务，其他保护不变。此选项必须与 `--all-sessions` 同用。过期的原生终态记录按同一会话范围清理，单独计入 `pruned_native_count`。`skipped_active_sessions` 列出仍在编排的任务，`skipped_other_sessions` 列出因归属不同而跳过的任务。
 
 进度写入 stderr，`AGENT_DISPATCH_PROGRESS=0` 关闭，`AGENT_DISPATCH_HEARTBEAT_SEC` 默认 30 秒，设 0 关闭心跳。单流日志上限 50 MiB；`output_complete=false` 时 Agent 轮失败，验证保留命令退出码并告警。预览只尽力脱敏，原始日志、提示和模型输出可能含明文秘密，不直接分享。

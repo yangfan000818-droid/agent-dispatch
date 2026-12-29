@@ -263,6 +263,41 @@ class TestMainSession(DispatchTestBase):
                 self.assertEqual((self.state_home / ".native" / "remote.json").exists(), bool(flags))
         self.assertEqual(self.ids(), {"active", "locked", "running", "tree", "recent", "unassigned"})
 
+    def test_prune_include_unassigned_only_relaxes_the_finish_requirement(self):
+        args = self.parser.parse_args(["prune"])
+        args.include_unassigned = True
+        with self.assertRaisesRegex(SystemExit, "--include-unassigned requires --all-sessions"):
+            args.func(args)
+
+        with mock.patch.dict(os.environ, CODEX_THREAD_ID="", CODEX_SESSION_ID=""):
+            with mock.patch.object(state, "utc_now", return_value="2000-01-01T00:00:00Z"):
+                for name in ("old", "locked", "running", "tree"):
+                    self.init(name)
+                (state.task_dir_for("tree") / "worktree").mkdir()
+                running = state.load_state("running")
+                running["rounds"] = [dict(round=1, role="work", status="running", outcome=None, observation={})]
+                state.save_state(running)
+                self.init("owned", "--session", "thread-b")
+            self.init("recent")
+
+        args.all_sessions = True
+        with state.task_lock("locked"):
+            default = json.loads(self.command("prune", "--all-sessions"))
+            self.assertEqual(default["pruned"], [])
+            self.assertEqual(default["skipped_active_sessions"], ["old", "owned"])
+            for dry_run in (True, False):
+                args.dry_run = dry_run
+                with redirect_stdout(io.StringIO()) as output:
+                    args.func(args)
+                report = json.loads(output.getvalue())
+                self.assertEqual([item["task_id"] for item in report["pruned"]], ["old"])
+                self.assertEqual(report["skipped_active_sessions"], ["owned"])
+                self.assertEqual(report["skipped_locked"], ["locked"])
+                self.assertEqual(report["skipped_active_worktrees"], ["tree"])
+                self.assertEqual(report["skipped_recent"], ["recent"])
+                self.assertEqual(state.task_dir_for("old").exists(), dry_run)
+        self.assertEqual(self.ids(), {"locked", "running", "tree", "owned", "recent"})
+
     def test_attach_reopens_finished_task_in_selected_session(self):
         self.init("alpha")
         for target in ("thread-a", "thread-b"):

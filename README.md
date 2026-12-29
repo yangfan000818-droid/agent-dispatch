@@ -16,7 +16,7 @@
 
 主会话负责[分组与补位](references/advanced.md#分组与补位)，每次 `dispatch work` 只运行一个 Worker。Git 项目[并行写入各用独立工作树](references/advanced.md#并行派发与集成)。普通目录也能[并行新建文档](references/advanced.md#非-git-文档并行交付)，各组在私有目录起草，独立只读复核后统一交付。
 
-[三个核心角色](#三个核心角色) · [运行方式](#三种运行方式怎么选) · [快速开始](#快速开始全程-cli-最小闭环) · [流程图](#从头到尾怎么跑) · [12 节点详解](#12-个流程节点大白话详解) · [后台 8 步](#每干一轮后台偷偷帮你做哪-8-件事) · [安全闸门](#安全闸门什么情况会拦住你) · [常用小工具](#平时还会用到的-10-个小工具) · [Agent 策略与项目结构](#支持的-agent-策略与项目结构)
+[三个核心角色](#三个核心角色) · [运行方式](#三种运行方式怎么选) · [快速开始](#快速开始全程-cli-最小闭环) · [流程图](#从头到尾怎么跑) · [12 节点详解](#12-个流程节点大白话详解) · [后台 8 步](#每干一轮后台偷偷帮你做哪-8-件事) · [安全闸门](#安全闸门什么情况会拦住你) · [常用小工具](#平时还会用到的-11-个小工具) · [Agent 策略与项目结构](#支持的-agent-策略与项目结构)
 
 ---
 
@@ -538,6 +538,7 @@ flowchart TD
   - 只要还有步骤卡在“进行中”，加 `--force` 甚至 `--purge` 都删不掉，要先去「卡死急救」。
 - **命令入口**：
   - 全托管（CLI）：`dispatch cleanup ID [--dry-run | [--force] [--purge]]`
+  - 批量清理：`dispatch cleanup --applied [--all-sessions] --dry-run` 先预演当前会话已结案、已合回的副本，加 `--all-sessions` 可跨会话。核对后去掉 `--dry-run`，只删除复检仍安全的副本，不会自动强删，也不能加 `--force` 或 `--purge`。
   - 半托管（混合）/ 轻装（全原生）：跳过（没开独立副本；想顺手删记录再加 `--purge`）。
 
 <details>
@@ -548,6 +549,7 @@ flowchart TD
 | 字段 | 说明 |
 | --- | --- |
 | `cleanable` / `would_remove_worktree` / `status` / `reason` | `--dry-run` 预演输出，用于判断能否普通清理及拒绝原因（与 `--force` / `--purge` 互斥） |
+| `safe_cleanable` / `legacy_applied` / `needs_manual_review` | `--applied --dry-run` 分列可安全清理、缺少交付指纹的旧任务和需人工核对的副本 |
 | `worktree.cleaned` | `state.json` 中的清理完成标记 |
 | `worktree_removed` / `artifacts_purged` | 命令返回的实际清理布尔值 |
 | `dirty_files` / `ignored_files` / `staged_divergent_files` | 相应检查返回的前 20 条明细；前两类另有 `dirty_file_count` / `ignored_file_count` |
@@ -676,7 +678,7 @@ flowchart TD
   - 补丁漏了净改动（`patch_missing_paths`）、出现未观测路径（`unobserved_patch_paths`）、有改动却打出空补丁（`patch_empty_despite_changes`）、读取空白符配置失败（`whitespace_config_failed`）。
 - **关于 `cleanup`**：
   - `running` 轮次即使加 `--force` 与 `--purge` 也会被拒绝。
-  - `cleanup` 被拦住时返回 `error` 文本说明（不是 `apply_state_blocked` 原因码）。
+  - `cleanup ID` 被拦住时返回 `error` 文本说明（不是 `apply_state_blocked` 原因码）。
   - 没开独立副本时无需 `apply`；`cleanup --purge` 仅在确认无卡死轮次时顺手删掉记录和锁。
 
 ### 常见卡住场景速查表
@@ -692,9 +694,9 @@ flowchart TD
 
 ---
 
-## 平时还会用到的 10 个小工具
+## 平时还会用到的 11 个小工具
 
-加上上面流程图里的 15 个子命令（`doctor`、`init`、`work`、`verify`、`review`、`rework`、`status`、`diff`、`report`、`finalize`、`apply`、`collect`、`cleanup`、`finish`、`reconcile`），共 **25 个子命令**。
+加上上面流程图里的 15 个子命令（`doctor`、`init`、`work`、`verify`、`review`、`rework`、`status`、`diff`、`report`、`finalize`、`apply`、`collect`、`cleanup`、`finish`、`reconcile`），共 **26 个子命令**。
 
 | 小工具 | 命令 | 作用 | 常用参数 |
 | --- | --- | --- | --- |
@@ -704,10 +706,11 @@ flowchart TD
 | **登记原生任务** | `dispatch native` | 供面板和 JSON 看板显示；首次须用 `running` 并给出标题。 | `ID --status STATUS [--title TEXT] [--agent NAME] [--cwd DIR] [--session SID]` |
 | **关联分屏** | `dispatch bind` | 将会话关联到当前或指定终端。 | `[--session SID] [--terminal TTY PID]` |
 | **接收宿主事件** | `dispatch panel-hook` | 自动关联会话或登记原生子任务。 | 从标准输入读取事件 JSON |
-| **看使用统计** | `dispatch stats` | 只读汇总近 N 个自然日（默认 7 天）创建的任务统计、完成率、完整流程双通过率及已回灌未清理工作树积压。 | `[--days N] [--current-session \| --session SID]` |
+| **看轮次日志** | `dispatch logs` | 只读查看日志末尾的活动，默认取最新一轮的最后 20 条。`--raw` 改看原始行，仍限长并尽力脱敏。 | `ID [--round N] [--tail N] [--raw]` |
+| **看使用统计** | `dispatch stats` | 汇总近 N 个自然日（默认 7 天）创建的任务、完成率、完整流程双通过率和跨日期的已合回未清理副本。`--cwd DIR` 按项目筛选，`--text` 将 JSON 换成紧凑文本。 | `[--days N] [--cwd DIR] [--text] [--current-session \| --session SID]` |
 | **接手旧任务** | `dispatch attach` | 把以前或别的窗口的任务挪到当前会话继续管；正在跑的时候不让挪。 | `ID [--session SID]` |
 | **不打扰地偷看进度** | `dispatch resume` | 只读查看交接摘要，不会扫描文件也不会开工；锁忙时也能看心跳。 | `ID` |
-| **定期大扫除** | `dispatch prune` | 默认清理当前会话 7 天前已结案的记录；无标识时只清理无归属记录。`--all-sessions` 跨会话清理已结案任务，过期原生终态记录另计 `pruned_native_count`。保留运行中任务和活跃工作树。 | `[--older-than-days N] [--dry-run] [--session SID] [--all-sessions]` |
+| **定期大扫除** | `dispatch prune` | 默认清理当前会话 7 天前已结案的记录；无标识时只清理无归属记录。`--all-sessions` 跨会话清理已结案任务，配合 `--include-unassigned` 可纳入未结案的过期无归属任务。过期原生终态记录另计 `pruned_native_count`。保留运行中任务和活跃工作树。 | `[--older-than-days N] [--dry-run] [--all-sessions [--include-unassigned]] [--session SID]` |
 
 ---
 

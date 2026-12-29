@@ -224,14 +224,120 @@ def _deliver(state: dict, args: argparse.Namespace, result: dict) -> None:
     result.update(applied=True, applied_patch_sha256=digest)
 
 
+def _cleanup_applied(session_id: Optional[str], *, all_sessions: bool, dry_run: bool) -> None:
+    safe: list[dict] = []
+    legacy: list[dict] = []
+    manual: list[dict] = []
+    skipped_active: list[str] = []
+    skipped_locked: list[str] = []
+    cleaned: list[dict] = []
+    failed: list[dict] = []
+
+    def eligible(tdir: Path, st: dict) -> bool:
+        # saved_tasks(None) also returns tasks belonging to other sessions.
+        if not all_sessions and st.get("main_session_id") != session_id:
+            return False
+        tree = st.get("worktree") or {}
+        return (st.get("use_worktree") and tree.get("cleaned") is not True
+                and (tree.get("applied") is True or tree.get("apply_state") == "applied")
+                and os.path.lexists(tdir / "worktree"))
+
+    def active(st: dict) -> bool:
+        return not store.session_finished(st) or any(r["status"] == "running" for r in st["rounds"])
+
+    def visit(tdir: Path, *, remove: bool) -> None:
+        tid = tdir.name
+        try:
+            with store.task_lock(tid), ExitStack() as stack:
+                st = store.load_state(tid)
+                if not eligible(tdir, st):
+                    return
+                if active(st):
+                    skipped_active.append(tid)
+                    return
+                tree = st["worktree"]
+                repo = Path(tree["repo_root"])
+                if repo.is_dir():
+                    stack.enter_context(store.worktree_meta_lock(repo, wait_sec=0.0))
+                item = dict(task_id=tid, main_session_id=st.get("main_session_id"), repo_root=str(repo))
+                # Recheck registration and all safety guards under the removal locks too.
+                res = worktree.remove_worktree_resources(st, force=False, dry_run=True)
+                if res.get("cleanable") is not True:
+                    reason = res.get("reason") or res.get("error") or "Cleanup refused"
+                    item.update(reason=reason, dirty_files=res.get("dirty_files", []))
+                    if "missing saved delivery fingerprints" in reason:
+                        try:
+                            fingerprint = worktree.readonly_tree_fingerprint(Path(tree["path"]), tdir, stage_all=True)
+                            matches = fingerprint == tree.get("applied_tree_fingerprint")
+                        except (Exception, SystemExit):
+                            matches = None
+                        item.update(tree_fingerprint_matches=matches, dirty_file_count=res.get("dirty_file_count", 0),
+                                    suggested_cmd=f"dispatch cleanup {tid} --dry-run")
+                        legacy.append(item)
+                    else:
+                        item["ignored_files"] = res.get("ignored_files", [])
+                        manual.append(item)
+                    return
+                if not remove:
+                    safe.append(item)
+                    return
+                res = worktree.remove_worktree_resources(st, force=False, dry_run=False)
+                if res.get("error") or not res.get("worktree_removed") or os.path.lexists(tdir / "worktree"):
+                    failed.append(dict(item, error=res.get("error") or "Worktree was not removed"))
+                else:
+                    cleaned.append(item)
+        except store.LockContentionError:
+            skipped_locked.append(tid)
+        except (OSError, ValueError, RuntimeError, SystemExit) as exc:
+            if dry_run:
+                manual.append(dict(task_id=tid, reason=str(exc), dirty_files=[], ignored_files=[]))
+            else:
+                failed.append(dict(task_id=tid, error=str(exc)))
+
+    for tdir, st, supported in store.saved_tasks(None if all_sessions else session_id, include_finished=True):
+        if not supported or not eligible(tdir, st):
+            continue
+        if active(st):
+            skipped_active.append(tdir.name)
+            continue
+        visit(tdir, remove=False)
+
+    report = dict(mode="batch_applied", dry_run=dry_run, all_sessions=all_sessions,
+                  skipped_active_sessions=skipped_active, skipped_locked=skipped_locked)
+    if dry_run:
+        report.update(safe_cleanable=safe, safe_cleanable_count=len(safe),
+                      legacy_applied=legacy, legacy_applied_count=len(legacy),
+                      needs_manual_review=manual, needs_manual_review_count=len(manual))
+    else:
+        for item in safe:
+            visit(store.task_dir_for(item["task_id"]), remove=True)
+        report.update(cleaned=cleaned, cleaned_count=len(cleaned),
+                      skipped_legacy_applied=[item["task_id"] for item in legacy],
+                      skipped_manual_review=[item["task_id"] for item in manual], failed=failed)
+    reporting.emit(report)
+    if failed:
+        sys.exit(1)
+
+
 def cmd_cleanup(args: argparse.Namespace) -> None:
     store.check_recursion_guard(getattr(args, "allow_nested", False))
     dry_run = bool(getattr(args, "dry_run", False))
     force = bool(getattr(args, "force", False))
     purge = bool(getattr(args, "purge", False))
+    applied = bool(getattr(args, "applied", False))
+    all_sessions = bool(getattr(args, "all_sessions", False))
+    if all_sessions and not applied:
+        raise SystemExit("--all-sessions requires --applied")
+    if (getattr(args, "task_id", None) is not None) == applied:
+        raise SystemExit("cleanup requires exactly one of task_id or --applied")
+    if applied and (force or purge):
+        raise SystemExit("Refusing cleanup: --applied cannot be combined with --force or --purge")
     if dry_run and (force or purge):
         raise SystemExit("Refusing cleanup: --dry-run cannot be combined with --force or --purge")
     session_id = store.main_session_id(getattr(args, "session", None))
+    if applied:
+        _cleanup_applied(session_id, all_sessions=all_sessions, dry_run=dry_run)
+        return
     try:
         with store.task_lock(args.task_id):
             state = store.load_state(args.task_id)

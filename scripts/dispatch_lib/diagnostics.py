@@ -1,13 +1,17 @@
 """Failure diagnostics for agent rounds from bounded structured log scans."""
 from __future__ import annotations
 
+import argparse
 import json
+from pathlib import Path
 import re
-from typing import Any, Dict, Iterator, Optional
+import stat
+from typing import Any, Dict, Iterable, Iterator, Optional
 
-from . import agents, parsing, process
+from . import agents, parsing, process, state
 
 
+SUMMARY_BYTES = 256 * 1024
 MAX_SCAN_BYTES = process.DIAGNOSTIC_LOG_BYTES
 MAX_LINE_BYTES = process.DIAGNOSTIC_LINE_BYTES
 
@@ -121,8 +125,8 @@ def _log_lines(path: Any, decode: bool = False) -> Iterator[Any]:
         return
 
 
-def _iter_events(path: Any) -> Iterator[Dict[str, Any]]:
-    for raw in _log_lines(path):
+def _iter_events(lines: Iterable[bytes]) -> Iterator[Dict[str, Any]]:
+    for raw in lines:
         try:
             event = json.loads(raw.decode("utf-8").strip(), parse_constant=parsing._invalid_constant)
         except (UnicodeError, ValueError, RecursionError):
@@ -244,7 +248,7 @@ def _scan_event(agent: str, event: Dict[str, Any]) -> Optional[str]:
 
 
 def _scan_stream(agent: str, path: Any, scan: _Scan) -> None:
-    for event in _iter_events(path):
+    for event in _iter_events(_log_lines(path)):
         scan.events += 1
         scan.seq += 1
         if agent == "claude" and event.get("type") == "result":
@@ -327,3 +331,176 @@ def diagnose_failure(record: dict, timeout: int) -> dict:
     key = f"{kind}_review" if role == "review" and f"{kind}_review" in _ADVICE else kind
     label = f" (currently {timeout}s)" if type(timeout) is int and timeout > 0 else ""
     return {"kind": kind, "advice": _ADVICE[key].format(label=label)}
+
+
+def latest_round_log(task_dir: Path, record: dict) -> Optional[Path]:
+    """Use the round's local log names, never artifact paths from saved state."""
+    role, number = record.get("role"), record.get("round")
+    if role not in ("work", "rework", "review", "verify") or type(number) is not int or number < 1:
+        return None
+    pattern = f"{role}-r{number}" + ("-c*.*" if role == "verify" else ".*")
+    latest = None
+    try:
+        if task_dir.is_symlink() or task_dir.parent.is_symlink():
+            return None
+        for path in task_dir.glob(pattern):
+            if path.suffix not in (".stdout", ".stderr"):
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                continue
+            candidate = (info.st_mtime_ns, path)
+            if latest is None or candidate > latest:
+                latest = candidate
+    except OSError:
+        return None
+    return latest[1] if latest else None
+
+
+def _field(obj: dict, *keys: str) -> str:
+    return next((obj[key] for key in keys if _text(obj.get(key))), "")
+
+
+def _error_detail(event: dict) -> str:
+    for obj in (event, agents._object(event.get("part"))):
+        error = agents._object(obj.get("error"))
+        for source in (obj, error, agents._object(error.get("data"))):
+            detail = _field(source, "message", "errorMessage", "finalError", "error", "result")
+            if detail:
+                return detail
+            for key in ("error_status", "status_code", "statusCode", "httpStatusCode", "status"):
+                value = source.get(key)
+                if type(value) is int or _text(value):
+                    return str(value)
+    return ""
+
+
+def _content_lines(content: Any) -> Iterator[str]:
+    if _text(content):
+        yield f"[text] {content}"
+    for block in state.as_list(content):
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") in ("tool_use", "toolCall", "tool_call"):
+            yield "[tool] " + (_field(block, "name", "tool") or "tool call")
+        elif block.get("type") in ("text", "text_delta") and _text(block.get("text")):
+            yield "[text] " + block["text"]
+
+
+def _activity_lines(agent: str, event: dict) -> Iterator[str]:
+    """Select visible activity, not whole messages, tool inputs or tool results."""
+    kind = event.get("type") or event.get("event")
+    if kind in ("error", "turn.failed") or (kind == "auto_retry_end" and event.get("success") is False):
+        yield "[error] " + (_error_detail(event) or "request failed")
+    elif kind in ("retry", "auto_retry_start") or (kind == "system" and event.get("subtype") == "api_retry"):
+        yield "[retry] " + (_error_detail(event) or "retrying request")
+    elif agent == "claude":
+        if kind == "assistant":
+            yield from _content_lines(agents._object(event.get("message")).get("content"))
+        elif kind == "stream_event":
+            stream = agents._object(event.get("event"))
+            yield from _content_lines([stream.get("content_block"), stream.get("delta")])
+        elif kind == "result":
+            if event.get("is_error") or _lower(event.get("subtype")).startswith("error"):
+                yield "[error] " + (_error_detail(event) or "request failed")
+            else:
+                yield "[done] " + (_field(event, "result", "subtype") or "completed")
+    elif agent == "codex":
+        if kind == "turn.completed":
+            yield "[done] turn completed"
+        elif kind in ("item.started", "item.updated", "item.completed"):
+            item = agents._object(event.get("item"))
+            action = item.get("type")
+            if action == "agent_message":
+                yield from _content_lines(item.get("text") or item.get("content"))
+            elif action in _CODEX_ACTIONS:
+                yield "[tool] " + (_field(item, "command", "tool", "name") or action)
+    elif agent == "agy":
+        if kind == "step_update":
+            step = agents._object(event.get("step_update"))
+            tool = _field(agents._object(step.get("tool_info")), "name") or _field(step, "tool_name")
+            if tool:
+                yield "[tool] " + tool
+            elif _scan_event(agent, event) == "progress":
+                yield from _content_lines(_field(step, "text_delta", "text", "response", "message", "delta"))
+        elif kind == "result":
+            result = agents._object(event.get("result")) or event
+            if _agy_failed(event) or _agy_failed(result):
+                yield "[error] " + (_error_detail(result) or _error_detail(event) or "request failed")
+            else:
+                yield "[done] " + (_field(result, "response", "result") or "completed")
+    elif agent == "opencode":
+        part = agents._object(event.get("part"))
+        if kind == "tool_use" and _text(part.get("tool")):
+            yield "[tool] " + part["tool"]
+        elif kind == "text":
+            yield from _content_lines(part.get("text"))
+        elif kind == "step_finish" and part.get("reason") == "stop":
+            yield "[done] step finished"
+    elif agent == "pi":
+        message = agents._object(event.get("message"))
+        if kind == "message_end" and message.get("role") == "assistant":
+            if message.get("stopReason") == "error":
+                yield "[error] " + (_error_detail(message) or "request failed")
+            else:
+                yield from _content_lines(message.get("content"))
+        elif kind == "message_update":
+            change = agents._object(event.get("assistantMessageEvent"))
+            if change.get("type") == "text_delta":
+                yield from _content_lines(change.get("delta"))
+            elif not change:
+                yield from _content_lines(event.get("delta"))
+        elif kind in ("tool_execution_start", "tool_execution_update", "tool_execution_end"):
+            yield "[tool] " + (_field(event, "toolName") or "tool execution")
+        elif kind == "agent_settled":
+            yield "[error] aborted" if event.get("aborted") else "[done] agent settled"
+
+
+def _summary_line(text: str, *, collapse: bool) -> str:
+    text = state.redact_secrets(text)
+    text = " ".join(text.split()) if collapse else text.strip()
+    return "".join(char if char.isprintable() else " " for char in text[:160])
+
+
+def summarize_round_log(task_dir: Path, record: dict, *, tail: int = 20, raw: bool = False) -> Dict[str, Any]:
+    path = latest_round_log(task_dir, record)
+    empty = {"path": None, "mode": "empty", "lines": []}
+    if path is None:
+        return empty
+    try:
+        lines = process.read_log_tail(path, SUMMARY_BYTES, whole_lines=True).splitlines()
+    except OSError:
+        return empty
+    agent = _lower(record.get("agent"))
+    if not raw and record.get("role") != "verify" and agent in agents.AGENT_NAMES:
+        events = [line for event in _iter_events(lines) for line in _activity_lines(agent, event)]
+        if events:
+            return {"path": str(path), "mode": "events",
+                    "lines": [_summary_line(line, collapse=True) for line in events[-tail:]] if tail > 0 else []}
+    text = [line.decode("utf-8", errors="replace") for line in lines if line.strip()]
+    return {"path": str(path), "mode": "raw",
+            "lines": [_summary_line(line, collapse=False) for line in text[-tail:]] if tail > 0 else []}
+
+
+def cmd_logs(args: argparse.Namespace) -> None:
+    task_id = state.validate_task_id(args.task_id)
+    records = state.load_state(task_id)["rounds"]
+    number = getattr(args, "round", None)
+    if number is not None and not 1 <= number <= len(records):
+        raise SystemExit(f"Round {number} not found for {task_id}.")
+    tail = getattr(args, "tail", 20)
+    if tail < 1:
+        raise SystemExit("--tail must be positive")
+    record = records[(number or len(records)) - 1] if records else {}
+    result = summarize_round_log(state.task_dir_for(task_id), record, tail=tail, raw=getattr(args, "raw", False))
+    source = state.redact_secrets(Path(result["path"]).name) if result["path"] else "-"
+    agent = record.get("agent") if record.get("agent") in agents.AGENT_NAMES else "-"
+    print(f"task_id={task_id} round={record.get('round', '-')} role={record.get('role', '-')} "
+          f"agent={agent} mode={result['mode']} source={source}")
+    if not result["lines"]:
+        print("No logs found.")
+    for line in result["lines"]:
+        print(line)

@@ -537,7 +537,13 @@ def workspace_conflict(target: Path, session_id: Optional[str], task_id: Optiona
             continue
         root = workspace_lock_target(task, Path(task["cwd"]))
         if _directory_key(root) in ancestors or any(_directory_key(p) == target_key for p in root.parents):
-            return (f"Workspace reserved by another main session (task {entry.name}). "
+            details = [f"task {entry.name}"]
+            if owner:
+                details.append(f"session={owner}")
+            if task.get("updated_at"):
+                details.append(f"updated_at={task['updated_at']}")
+            return (f"Workspace reserved by another main session ({', '.join(details)}). "
+                    f"Inspect with dispatch status {entry.name}. "
                     "Wait for its owner to finish, or use --worktree or a separate directory.")
     return None
 

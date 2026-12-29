@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import argparse
+from contextlib import redirect_stdout
+import io
 import json
+import os
 from unittest import mock
 
 if __package__:
-    from .fixtures_protocol import SAMPLES
+    from .fixtures_protocol import ERROR, MESSAGE, SAMPLES
     from .support import DispatchTestBase
 else:
-    from fixtures_protocol import SAMPLES
+    from fixtures_protocol import ERROR, MESSAGE, SAMPLES
     from support import DispatchTestBase
-from dispatch_lib import agents, diagnostics, process
+from dispatch_lib import agents, diagnostics, process, state
 
 
 def _line(event) -> bytes:
@@ -301,3 +305,128 @@ class TestDiagnostics(DispatchTestBase):
         bounded = list(process.iter_log_lines(log, max_bytes=16, max_line_bytes=64))
         self.assertIn(b"head", bounded)
         self.assertIn(b"tail", bounded)
+
+
+class TestRoundLogs(DispatchTestBase):
+    def test_activity_and_errors_across_agent_protocols(self):
+        log = self.tmp_path / "work-r1.stdout"
+        for agent, samples in SAMPLES.items():
+            with self.subTest(agent=agent):
+                record = dict(round=1, role="work", agent=agent)
+                log.write_bytes(samples["success"] + b"{incomplete")
+                result = diagnostics.summarize_round_log(self.tmp_path, record, tail=2)
+                self.assertEqual(result["mode"], "events")
+                text, done = result["lines"]
+                self.assertEqual(text, f"[text] {MESSAGE}")
+                self.assertTrue(done.startswith("[done] "), done)
+                log.write_bytes(samples["error"])
+                result = diagnostics.summarize_round_log(self.tmp_path, record)
+                self.assertEqual(result["lines"], [f"[error] {ERROR}"])
+
+    def test_activity_tail_filters_noise_and_redacts_before_truncation(self):
+        record = dict(round=2, role="review", agent="claude")
+        events = [
+            {"type": "system", "subtype": "api_retry", "error_status": 429},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Read", "input": {"path": "private"}},
+                {"type": "text", "text": "checking\n  files\t token=" + "x" * 200},
+                {"type": "text", "text": "y" * 200},
+            ]}},
+            {"type": "user", "message": {"content": "private"}},
+        ]
+        (self.tmp_path / "review-r2.stdout").write_bytes(b"".join(map(_line, events)))
+        result = diagnostics.summarize_round_log(self.tmp_path, record)
+        self.assertEqual(result["lines"], ["[retry] 429", "[tool] Read", "[text] checking files token=[REDACTED]",
+                                           "[text] " + "y" * 153])
+        self.assertEqual(diagnostics.summarize_round_log(self.tmp_path, record, tail=2)["lines"],
+                         result["lines"][-2:])
+
+    def test_raw_verify_and_unrecognized_activity_use_nonempty_text_tail(self):
+        event = _line({"type": "error", "message": "failure"}).decode().strip()
+        for role, name, raw, last in (
+            ("verify", "verify-r1-c2.stderr", False, event),
+            ("work", "work-r1.stdout", True, event),
+            ("rework", "rework-r1.stderr", False, "not json"),
+            ("review", "review-r1.stdout", False, '{"type":"heartbeat"}'),
+        ):
+            with self.subTest(role=role):
+                record = dict(role=role, round=1, agent="claude")
+                log = self.tmp_path / name
+                log.write_text("ignored\n" + "x" * 200 + "\n\ntoken=private\n  \n" + last + "\n\n")
+                result = diagnostics.summarize_round_log(self.tmp_path, record, tail=3, raw=raw)
+                self.assertEqual(result, dict(path=str(log), mode="raw",
+                                              lines=["x" * 160, "token=[REDACTED]", last]))
+
+    def test_latest_verify_log_skips_links_and_unrelated_files(self):
+        record = dict(round=1, role="verify")
+        target = self.tmp_path / "verify-r10-c1.stdout"
+        target.write_text("unrelated round")
+        (self.tmp_path / "verify-r1-c3.stdout").symlink_to(target)
+        (self.tmp_path / "verify-r1-c3.stderr").mkdir()
+        with mock.patch.object(process, "read_log_tail", side_effect=AssertionError):
+            self.assertEqual(diagnostics.summarize_round_log(self.tmp_path, record),
+                             dict(path=None, mode="empty", lines=[]))
+        old = self.tmp_path / "verify-r1-c1.stdout"
+        old.write_text("old")
+        os.utime(old, (1, 1))
+        latest = self.tmp_path / "verify-r1-c2.stderr"
+        latest.write_text("recent")
+        self.assertEqual(diagnostics.summarize_round_log(self.tmp_path, record),
+                         dict(path=str(latest), mode="raw", lines=["recent"]))
+
+    def test_large_log_reads_only_a_bounded_suffix(self):
+        log = self.tmp_path / "work-r1.stdout"
+        with log.open("wb") as stream:
+            stream.write(_line({"type": "error", "message": "old"}))
+            stream.seek(50 * 1024 * 1024)
+            stream.write(b"\n" + _line({"type": "error", "message": "recent"}))
+        with mock.patch.object(os, "pread", wraps=os.pread) as read:
+            result = diagnostics.summarize_round_log(self.tmp_path, dict(round=1, role="work", agent="codex"))
+        self.assertEqual(result["lines"], ["[error] recent"])
+        self.assertTrue(read.called)
+        self.assertLessEqual(sum(call.args[1] for call in read.call_args_list), 256 * 1024)
+        for call in read.call_args_list:
+            self.assertGreaterEqual(call.args[2], log.stat().st_size - 256 * 1024)
+
+    def test_cmd_logs_selects_round_and_never_locks_or_writes(self):
+        repo = self.tmp_path / "project"
+        repo.mkdir()
+        self._run_init(repo)
+        task = state.load_state("t1")
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="verify", status="completed", outcome="PASS", observation={}),
+            dict(round=3, role="review", agent="codex", status="running", outcome=None, observation={}),
+        ]
+        state.save_state(task)
+        folder = state.task_dir_for("t1")
+        (folder / "work-r1.stdout").write_bytes(SAMPLES["claude"]["success"])
+        (folder / "review-r3.stdout").write_bytes(SAMPLES["codex"]["error"])
+
+        def snapshot():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in folder.iterdir() if p.is_file()}
+
+        def query(**options):
+            with redirect_stdout(io.StringIO()) as output:
+                diagnostics.cmd_logs(argparse.Namespace(task_id="t1", **options))
+            return output.getvalue().splitlines()
+
+        before = snapshot()
+        with mock.patch.object(state, "acquire_lock", side_effect=AssertionError), \
+                mock.patch.object(state, "save_state", side_effect=AssertionError):
+            header, line = query()
+            for field in ("task_id=t1", "round=3", "role=review", "agent=codex", "mode=events",
+                          "source=review-r3.stdout"):
+                self.assertIn(field, header)
+            self.assertEqual(line, f"[error] {ERROR}")
+            header, line = query(round=1, tail=1, raw=True)
+            self.assertIn("mode=raw", header)
+            self.assertIn('"type": "result"', line)
+            self.assertEqual(query(round=2)[-1], "No logs found.")
+            with self.assertRaisesRegex(SystemExit, "Round 4"):
+                query(round=4)
+            with self.assertRaisesRegex(SystemExit, "--tail"):
+                query(tail=0)
+            with self.assertRaisesRegex(SystemExit, "Invalid task_id"):
+                diagnostics.cmd_logs(argparse.Namespace(task_id="../t1"))
+        self.assertEqual(snapshot(), before)

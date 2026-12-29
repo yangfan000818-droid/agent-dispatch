@@ -23,7 +23,7 @@ class TestCommandReference(unittest.TestCase):
         parser = cli.build_parser()
         commands = next(action.choices for action in parser._actions
                         if isinstance(action, argparse._SubParsersAction))
-        self.assertEqual(len(commands), 25)
+        self.assertEqual(len(commands), 26)
         reference = (SKILL_DIR / "references/advanced.md").read_text(encoding="utf-8")
         section = reference.split("## 命令与参数\n", 1)[1].split("\n## ", 1)[0]
         usage = section.split("```text\n", 1)[1].split("```", 1)[0]
@@ -67,6 +67,68 @@ class IsolatedProcessTest(unittest.TestCase):
 
 
 class TestCLIEntrypoint(IsolatedProcessTest):
+    def test_logs_activity_and_raw_tail_are_read_only(self):
+        self.init_task("activity")
+        task = self.home / "activity"
+        path = task / "state.json"
+        record = json.loads(path.read_bytes())
+        record["rounds"] = [dict(round=1, role="work", agent="claude", status="completed",
+                                 outcome=None, observation={})]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        events = [
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"checking files"}]}}',
+            '{"type":"result","result":"checks passed"}',
+        ]
+        (task / "work-r1.stdout").write_text("\n".join(events) + "\n", encoding="utf-8")
+
+        def snapshot():
+            return {p.relative_to(task): p.read_bytes() for p in task.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        lines = self.dispatch("logs", "activity").stdout.decode().splitlines()
+        self.assertEqual(lines[0], "task_id=activity round=1 role=work agent=claude mode=events source=work-r1.stdout")
+        self.assertEqual(lines[1:], ["[text] checking files", "[done] checks passed"])
+        self.assertEqual(snapshot(), before)
+        raw = self.dispatch("logs", "activity", "--round", "1", "--tail", "1", "--raw").stdout.decode().splitlines()
+        self.assertIn("mode=raw", raw[0])
+        self.assertEqual(raw[1:], events[-1:])
+        self.assertEqual(snapshot(), before)
+
+    def test_stats_text_filters_by_project(self):
+        self.init_task("here")
+        other = self.root / "other"
+        other.mkdir()
+        self.dispatch("init", "--cwd", other, "--task-id", "there", "--title", "Other", "--spec", "Test")
+        text = self.dispatch("stats", "--text", "--cwd", self.project).stdout.decode()
+        self.assertTrue(text.startswith("Window: "))
+        self.assertIn(f"cwd: {self.project}", text)
+        self.assertIn("Tasks: 1 | Rounds: 0 | Agent completion:", text)
+        self.assertNotIn("{", text)
+
+    def test_cleanup_applied_preview(self):
+        for flags in ([], ["--all-sessions"]):
+            with self.subTest(flags=flags):
+                report = json.loads(self.dispatch("cleanup", "--applied", "--dry-run", *flags).stdout)
+                self.assertEqual(report["mode"], "batch_applied")
+                self.assertTrue(report["dry_run"])
+                self.assertEqual(report["all_sessions"], bool(flags))
+                for group in ("safe_cleanable", "legacy_applied", "needs_manual_review"):
+                    self.assertEqual(report[group], [])
+
+    def test_prune_preview_includes_unassigned_only_with_all_sessions(self):
+        self.init_task("old")
+        path = self.home / "old/state.json"
+        record = json.loads(path.read_bytes())
+        del record["main_session_id"]
+        record["created_at"] = record["updated_at"] = "2000-01-01T00:00:00Z"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        result = self.dispatch("prune", "--include-unassigned", "--dry-run", expected=1)
+        self.assertIn(b"--include-unassigned requires --all-sessions", result.stderr)
+        report = json.loads(self.dispatch("prune", "--all-sessions", "--include-unassigned", "--dry-run").stdout)
+        self.assertTrue(report["dry_run"])
+        self.assertEqual([item["task_id"] for item in report["pruned"]], ["old"])
+        self.assertTrue(path.is_file())
+
     def test_prune_all_sessions_stays_inside_home(self):
         for session in ("first", "second", "active"):
             self.init_task(session, session)

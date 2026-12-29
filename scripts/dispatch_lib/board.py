@@ -10,7 +10,7 @@ import time
 from typing import Optional
 import unicodedata
 
-from . import acceptance, lifecycle, process, progress, reporting, rounds, state, workspace
+from . import acceptance, diagnostics, lifecycle, process, progress, reporting, rounds, state, workspace
 from . import native, terminal as ghostty
 
 
@@ -195,7 +195,7 @@ _COLORS = {"active": "1;36", "attention": "1;33", "idle": "0", "passed": "32"}
 
 
 def _status(task: dict, verify: dict, review: dict, stale: bool,
-            finalization: Optional[dict] = None) -> tuple[str, str]:
+            finalization: Optional[dict] = None, *, quiet: Optional[int] = None) -> tuple[str, str]:
     if _unresolved_apply(task):
         return "attention", "回灌待查"
     records = task["rounds"]
@@ -207,6 +207,8 @@ def _status(task: dict, verify: dict, review: dict, stale: bool,
     if latest["status"] == "running":
         if stale:
             return "attention", "久无心跳"
+        if quiet is not None:
+            return "attention", "较久无输出"
         return "active", _ROLES[latest["role"]] + "中"
     errors = {"interrupted": "已中断", "timeout": "已超时", "failed": "执行失败"}
     if latest["status"] in errors:
@@ -245,7 +247,8 @@ def _error_reason(record: dict, fallback: str) -> str:
     return fallback
 
 
-def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, finalization: Optional[dict]) -> str:
+def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, finalization: Optional[dict],
+                      *, quiet: Optional[int] = None) -> str:
     # Keep the reason in the same priority order as the status badge.
     phase = _unresolved_apply(task)
     if phase:
@@ -257,7 +260,9 @@ def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, final
     if any(record["status"] == "running" for record in records[:-1]):
         return "stale_running_round"
     if latest["status"] == "running":
-        return "heartbeat_stale" if stale else ""
+        if stale:
+            return "heartbeat_stale"
+        return f"idle_{quiet}s" if quiet is not None else ""
     if latest["status"] in ("interrupted", "timeout", "failed"):
         return _error_reason(latest, latest["status"])
     if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
@@ -306,10 +311,13 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, includ
         agent = "本机" if latest["role"] == "verify" else _AGENTS.get(str(latest.get("agent")), "-")
         row["step"] = f"{agent} / {_ROLES[latest['role']]}"
     stale = False
+    quiet = None
     if latest.get("status") == "running":
         runtime = progress.read(task)
         if runtime:
             elapsed, stale = progress.heartbeat(runtime, now)
+            if not stale:
+                quiet = progress.quiet_stall(runtime)
             row["age"] = _age(elapsed) if runtime["heartbeat_sec"] else "心跳关闭"
         else:
             row["age"] = "暂无进度"
@@ -319,9 +327,9 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, includ
             row["age"] = _age(max(0, int((now - updated).total_seconds())))
         except ValueError:
             pass
-    row["group"], row["status"] = _status(task, verify, review, stale, finalization)
+    row["group"], row["status"] = _status(task, verify, review, stale, finalization, quiet=quiet)
     if include_reason and row["group"] == "attention":
-        reason = _attention_reason(task, verify, review, stale, finalization)
+        reason = _attention_reason(task, verify, review, stale, finalization, quiet=quiet)
         if reason:
             row["attention_reason"] = reason
     # Main-session work can continue between CLI rounds, including before the first one.
@@ -342,7 +350,7 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, includ
     return row
 
 
-def _columns(width: int) -> list[tuple[str, str, int]]:
+def _columns(width: int, status_width: int = 8) -> list[tuple[str, str, int]]:
     if width < 16:
         return [("status", "状态", width)]
     extra = []
@@ -356,8 +364,8 @@ def _columns(width: int) -> list[tuple[str, str, int]]:
         extra.extend([("verify", "验证", 4), ("review", "复核", 6)])
     if width >= 34:
         extra.append(("age", "最近更新", 10))
-    title_width = min(68, width - 10 - sum(size + 2 for _, _, size in extra))
-    return [("status", "状态", 8), ("title", "任务", title_width)] + extra
+    title_width = min(68, width - status_width - 2 - sum(size + 2 for _, _, size in extra))
+    return [("status", "状态", status_width), ("title", "任务", title_width)] + extra
 
 
 def _overview(rows: list[dict], width: int, height: Optional[int], color: bool, watch: bool, title: str) -> str:
@@ -369,7 +377,7 @@ def _overview(rows: list[dict], width: int, height: Optional[int], color: bool, 
         heading = title + "    " + heading
     if watch and width >= 78:
         heading += "     每 2 秒刷新    Ctrl+C 退出"
-    columns = _columns(width)
+    columns = _columns(width, 10 if any(row["status"] == "较久无输出" for row in rows) else 8)
     lines = [_fit(heading, width).rstrip(), "  ".join(_fit(label, size) for _, label, size in columns).rstrip()]
     if color:
         lines[0] = f"\x1b[1m{lines[0]}\x1b[0m"
@@ -431,20 +439,18 @@ def _render(width: int, height: Optional[int] = None, *, details=False, color=Fa
 
 
 def _log_preview(folder: Path, record: dict) -> str:
-    role = record.get("role")
-    if role not in _ROLES or type(record.get("round")) is not int:
-        return ""
-    prefix = f"{role}-r{record['round']}"
-    pattern = prefix + ("-c*.*" if role == "verify" else ".*")
-    try:
-        candidates = [path for path in folder.glob(pattern)
-                      if path.suffix in (".stdout", ".stderr") and not path.is_symlink()
-                      and path.is_file() and path.stat().st_size]
-        if candidates:
-            latest = max(candidates, key=lambda path: path.stat().st_mtime_ns)
+    if record.get("role") != "verify":
+        result = diagnostics.summarize_round_log(folder, record, tail=8, raw=False)
+        if result["mode"] == "events" and result["lines"]:
+            return "\n".join(result["lines"])[:1024]
+        latest = Path(result["path"]) if result["path"] else None
+    else:
+        latest = diagnostics.latest_round_log(folder, record)
+    if latest is not None:
+        try:
             return process.read_tail_preview(latest, 1024)
-    except OSError:
-        pass
+        except OSError:
+            pass
     return ""
 
 

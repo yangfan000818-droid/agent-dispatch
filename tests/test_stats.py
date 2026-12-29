@@ -105,6 +105,14 @@ class TestStats(DispatchTestBase):
         })
         self.assertEqual(result["by_day"], {})
         self.assertEqual(result["by_agent"], {})
+        self.assertIsNone(result["cwd"])
+        self.assertEqual(result["by_agent_role"], {})
+        self.assertEqual(result["failures_by_diagnosis"], {})
+        self.assertEqual(result["failures_by_error_kind"], {})
+        self.assertEqual(result["cost"], {"total_usd": None, "cost_rounds": 0, "models_used": []})
+        self.assertEqual(result["unresolved_unverified_warnings"], {"task_count": 0, "task_ids": []})
+        self.assertIn("Agent completion: - | Dual pass: -", stats.format_stats_text(result))
+        self.assertIn("Cost: - (0/0 agent rounds)", stats.format_stats_text(result))
         self.assertEqual(result["applied_uncleaned_worktrees"], {"count": 0, "task_ids": []})
         self.assertEqual(result["finalization_decisions"],
                          {"accepted": 0, "changes_requested": 0, "blocked": 0})
@@ -259,6 +267,68 @@ class TestStats(DispatchTestBase):
             },
         })
 
+    def test_failures_group_only_non_completed_agent_rounds_by_nonempty_kind(self):
+        def failure(number, role, status, diagnosis, error):
+            return dict(self.make_record(number, role, status=status),
+                        diagnosis={"kind": diagnosis}, error_kind=error)
+
+        self.add_task("failures", [
+            failure(1, "work", "timeout", "slow", "timeout"),
+            failure(2, "review", "failed", "auth", "api"),
+            failure(3, "rework", "interrupted", "slow", "timeout"),
+            failure(4, "verify", "timeout", "slow", "timeout"),
+            failure(5, "review", "completed", "auth", "api"),
+            failure(6, "work", "failed", " ", ""),
+            failure(7, "review", "failed", 1, ["api"]),
+            dict(self.make_record(8, "work", status="failed"), diagnosis="bad", error_kind="api"),
+        ], created_at=self.local_stamp_today())
+
+        result = stats.collect_stats()
+        self.assertEqual(list(result["failures_by_diagnosis"].items()), [("auth", 1), ("slow", 2)])
+        self.assertEqual(list(result["failures_by_error_kind"].items()), [("api", 2), ("timeout", 2)])
+        text = stats.format_stats_text(result)
+        self.assertIn("Top diagnoses: slow=2, auth=1", text)
+        self.assertIn("Top error_kind: api=2, timeout=2", text)
+
+    def test_role_health_cost_and_models_exclude_verify_and_invalid_metrics(self):
+        self.add_task("roles", [
+            dict(self.make_record(1, "work", agent="pi", duration=1.111),
+                 cost_usd=0.123456, models_used=["z", "a", "z", "", None]),
+            dict(self.make_record(2, "rework", agent="pi", status="timeout", duration=2.222),
+                 cost_usd=0, models_used=["a"]),
+            dict(self.make_record(3, "verify", outcome="PASS", duration=9),
+                 cost_usd=12, models_used=["ignored"]),
+            dict(self.make_record(4, "review", agent="pi", outcome="PASS"),
+                 cost_usd=0.0, models_used=["b"]),
+            dict(self.make_record(5, "review", agent="pi", outcome="REQUEST_CHANGES"), cost_usd=-1),
+            dict(self.make_record(6, "review", agent="pi", outcome="BLOCKED", duration=-1), cost_usd=True),
+            dict(self.make_record(7, "review", agent="pi", status="failed", outcome="ERROR", duration=False),
+                 cost_usd=float("inf"), models_used="bad"),
+            dict(self.make_record(8, "work", agent="pi", status="running"), cost_usd=float("nan")),
+            dict(self.make_record(9, "review", agent="codex", status="interrupted", outcome="ERROR"),
+                 cost_usd="1", models_used=["c"]),
+        ], created_at=self.local_stamp_today())
+
+        result = stats.collect_stats()
+        self.assertEqual(result["cost"], {
+            "total_usd": 0.1235, "cost_rounds": 3, "models_used": ["a", "b", "c", "z"],
+        })
+        roles = result["by_agent_role"]
+        self.assertEqual(roles["pi"]["worker"], {
+            "rounds": 3, "completed": 1, "failed": 0, "timeout": 1, "interrupted": 0, "running": 1,
+            "completion_rate": 0.5, "duration_sec": 3.33, "duration_rounds": 2, "avg_duration_sec": 1.67,
+            "cost_usd": 0.1235, "cost_rounds": 2, "models_used": ["a", "z"],
+        })
+        self.assertEqual(roles["pi"]["review"], {
+            "rounds": 4, "completed": 3, "failed": 1, "timeout": 0, "interrupted": 0, "running": 0,
+            "completion_rate": 0.75, "duration_sec": 0.0, "duration_rounds": 0, "avg_duration_sec": None,
+            "cost_usd": 0.0, "cost_rounds": 1, "models_used": ["b"],
+            "PASS": 1, "REQUEST_CHANGES": 1, "BLOCKED": 1, "ERROR": 1,
+        })
+        self.assertEqual(roles["codex"]["review"]["interrupted"], 1)
+        self.assertIsNone(roles["codex"]["review"]["cost_usd"])
+        self.assertEqual(roles["codex"]["review"]["cost_rounds"], 0)
+
     def test_current_checks_full_flow_dual_pass_and_unverified_warnings(self):
         stamp = self.local_stamp_today()
         self.add_task("full-pass", [
@@ -307,6 +377,39 @@ class TestStats(DispatchTestBase):
         warning = result["unverified_acceptance_warnings"]["warnings"][0]
         self.assertIn("unverified-pass", warning)
         self.assertIn("UNVERIFIED", warning)
+        self.assertEqual(result["unresolved_unverified_warnings"], {
+            "task_count": 1, "task_ids": ["unverified-pass"],
+        })
+
+    def test_unresolved_warnings_require_full_current_finalize_resolution(self):
+        warning = "verdict_advisory: verdict=PASS with 2 UNVERIFIED dod_checks item(s)"
+        review = self.make_record(1, "review", agent="codex", outcome="PASS", warnings=[warning])
+        task = self.add_task("resolve", [review], created_at=self.local_stamp_today())
+        artifact = state.task_dir_for("resolve") / "review.json"
+        state.write_private_text(artifact, json.dumps({
+            "verdict": "PASS", "dod_checks": [
+                {"criterion": name, "status": "UNVERIFIED", "evidence": "not run"} for name in ("A", "B")
+            ],
+        }))
+        review.update(schema_valid=True, artifacts={"review": str(artifact)})
+        state.save_state(task)
+        raw = stats.collect_stats()["unverified_acceptance_warnings"]
+        self.assertEqual(raw["task_ids"], ["resolve"])
+        pending = {"task_count": 1, "task_ids": ["resolve"]}
+        for index in (1, 2):
+            self.run_cli("finalize", "resolve", "--decision", "accepted", "--resolve", str(index),
+                         "--evidence", f"checked {index}")
+            with mock.patch.object(workspace, "observe_workspace", side_effect=AssertionError), \
+                    mock.patch.object(acceptance.reporting, "_read_review", side_effect=AssertionError):
+                result = stats.collect_stats()
+            self.assertEqual(result["unverified_acceptance_warnings"], raw)
+            self.assertEqual(result["unresolved_unverified_warnings"],
+                             pending if index == 1 else {"task_count": 0, "task_ids": []})
+
+        task = state.load_state("resolve")
+        task["rounds"].append(self.make_record(2, "verify", outcome="PASS"))
+        state.save_state(task)
+        self.assertEqual(stats.collect_stats()["unresolved_unverified_warnings"], pending)
 
     def test_applied_uncleaned_worktree_backlog_is_global_and_independent_of_days(self):
         today = self.local_today()
@@ -358,6 +461,9 @@ class TestStats(DispatchTestBase):
         narrow_global = stats.collect_stats(days=1, session_id=None, now=self.local_now())
         self.assertEqual(narrow_global["applied_uncleaned_worktrees"], global_backlog)
         self.assertEqual(narrow_global["task_count"], 0)
+        self.assertEqual(stats.collect_stats(days=1, cwd=self.repo)["applied_uncleaned_worktrees"], global_backlog)
+        self.assertEqual(stats.collect_stats(days=1, cwd=self.tmp_path)["applied_uncleaned_worktrees"],
+                         {"count": 0, "task_ids": []})
 
     def test_finalization_decisions_only_count_last_entry_for_current_round(self):
         stamp = self.local_stamp_today()
@@ -415,6 +521,68 @@ class TestStats(DispatchTestBase):
         self.assertEqual(result["finalization_decisions"], expected)
         self.assertEqual(result["by_day"][self.local_today().isoformat()]["finalization_decisions"],
                          expected)
+
+    def test_cwd_filter_matches_canonical_source_or_cwd_exactly(self):
+        stamp = self.local_stamp_today()
+        repo = self.repo.resolve()
+        other = repo / "nested"
+        for name, source, cwd in (
+            ("source", repo.with_name("PROJECT"), other),
+            ("working", other, repo),
+            ("nested", other, other),
+        ):
+            task = self.add_task(name, [self.make_record(1, "work", agent=name)], created_at=stamp)
+            task.update(source_cwd=str(source), cwd=str(cwd))
+            state.save_state(task)
+
+        # Mimic APFS returning the on-disk spelling for both input and saved paths.
+        canonical = repo.with_name("Project")
+
+        def canonical_path(path):
+            return canonical if path.name.lower() == "project" else path
+
+        output = io.StringIO()
+        with mock.patch.object(state, "canonical_path", side_effect=canonical_path), redirect_stdout(output):
+            stats.cmd_stats(argparse.Namespace(cwd=str(repo)))
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["cwd"], str(canonical))
+        self.assertEqual(result["task_count"], 2)
+        self.assertEqual(list(result["by_agent"]), ["source", "working"])
+        self.assertEqual(stats.collect_stats()["task_count"], 3)
+
+    def test_cmd_stats_rejects_missing_cwd_and_files(self):
+        file = self.repo / "file"
+        file.touch()
+        for cwd in (self.repo / "missing", file):
+            with self.subTest(cwd=cwd), self.assertRaisesRegex(SystemExit, "--cwd"):
+                stats.cmd_stats(argparse.Namespace(cwd=str(cwd)))
+
+    def test_format_stats_text_and_command(self):
+        self.add_task("example", [
+            dict(self.make_record(1, "work", agent="pi", status="timeout", duration=3),
+                 diagnosis={"kind": "timeout"}, error_kind="slow"),
+            dict(self.make_record(2, "rework", agent="pi", duration=1), cost_usd=0.25),
+            self.make_record(3, "verify", outcome="PASS"),
+            self.make_record(4, "review", agent="pi", outcome="PASS",
+                             warnings=["verdict_advisory: UNVERIFIED"]),
+        ], created_at=self.local_stamp_today())
+        result = stats.collect_stats(cwd=self.repo)
+        text = stats.format_stats_text(result)
+        self.assertIn(result["window"]["start"], text)
+        self.assertIn(result["window"]["end"], text)
+        self.assertIn(f"cwd: {result['cwd']}", text)
+        self.assertIn("Tasks: 1 | Rounds: 4 | Agent completion: 66.7% | Dual pass: 100.0%", text)
+        self.assertRegex(text, r"pi +worker +2 +50.0% +2.00")
+        self.assertRegex(text, r"pi +review +1 +100.0%")
+        self.assertIn("Top diagnoses: timeout=1", text)
+        self.assertIn("Top error_kind: slow=1", text)
+        self.assertIn("Cost: $0.2500 (1/3 agent rounds)", text)
+        self.assertIn("Unresolved UNVERIFIED: 1", text)
+        self.assertIn("worktrees awaiting cleanup (all dates): 0", text)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            stats.cmd_stats(argparse.Namespace(cwd=str(self.repo), text=True))
+        self.assertEqual(output.getvalue(), text + "\n")
 
     def test_cli_stats_sessions_finished_tasks_validation_and_read_only(self):
         stamp = self.local_stamp_today()

@@ -429,6 +429,9 @@ def cmd_prune(args: argparse.Namespace) -> None:
         raise SystemExit("--older-than-days must be non-negative")
     dry_run = bool(args.dry_run)
     all_sessions = bool(getattr(args, "all_sessions", False))
+    include_unassigned = bool(getattr(args, "include_unassigned", False))
+    if include_unassigned and not all_sessions:
+        raise SystemExit("--include-unassigned requires --all-sessions")
 
     pruned: List[Dict[str, Any]] = []
     skipped_active: List[str] = []
@@ -473,8 +476,8 @@ def cmd_prune(args: argparse.Namespace) -> None:
                     if _has_uncleaned_worktree(entry, st):
                         skipped_active.append(tid)
                         continue
-                    # Cross-session cleanup requires an explicit finish, including for unassigned tasks.
-                    if (all_sessions or st.get("main_session_id")) and not session_finished(st):
+                    requires_finish = bool(st.get("main_session_id")) or (all_sessions and not include_unassigned)
+                    if requires_finish and not session_finished(st):
                         skipped_sessions.append(tid)
                         continue
                     if not all_sessions and st.get("main_session_id") != session_id:

@@ -260,10 +260,11 @@ class RoundRunner:
             self.record["head"] = hashlib.sha256(files).hexdigest()
         return snapshot
 
-    def _publish(self, stage: str) -> None:
+    def _publish(self, stage: str, *, telemetry: Optional[tuple] = None) -> None:
         if stage in ("preparing", "capturing_snapshot", "finished"):
             self.child_pgid = None
             self.child_lstart = None
+        elapsed, stdout, stderr, idle = telemetry or (None, None, None, None)
         progress.write(
             self.record,
             stage,
@@ -271,6 +272,10 @@ class RoundRunner:
             child_pgid=self.child_pgid,
             child_seq=self.child_seq or None,
             child_lstart=self.child_lstart,
+            elapsed_sec=elapsed,
+            stdout_bytes=stdout,
+            stderr_bytes=stderr,
+            idle_sec=idle,
         )
 
     def _next_child_seq(self) -> None:
@@ -362,7 +367,7 @@ class RoundRunner:
                 timeout=self.args.timeout, stdout_path=Path(f"{self.prefix}-c{index}.stdout"),
                 stderr_path=Path(f"{self.prefix}-c{index}.stderr"),
                 progress_label=f"verify R{self.number} [{index}/{len(self.args.cmd)}]",
-                on_heartbeat=lambda: self._publish("verifying"),
+                on_telemetry=lambda *values: self._publish("verifying", telemetry=values),
                 on_start=self._on_child_start,
             )
             result = _verify_command(command, run)
@@ -448,7 +453,7 @@ class RoundRunner:
             model=self.args.model, effort=self.args.effort, timeout=self.args.timeout,
             stdout_path=Path(self.artifacts["stdout"]), stderr_path=Path(self.artifacts["stderr"]),
             progress_label=f"{self.role} R{self.number} ({self.agent})",
-            on_heartbeat=lambda: self._publish("agent_running"),
+            on_heartbeat=process.TelemetryHeartbeat(lambda values: self._publish("agent_running", telemetry=values)),
             on_start=self._on_child_start,
         )
         if self.git_isolated_root is not None:

@@ -49,6 +49,23 @@ class TestCleanupPreview(DispatchTestBase):
                 delivery.cmd_cleanup(args)
         return json.loads(out.getvalue())
 
+    def _finished_delivery(self, task_id: str, *, session: str = "thread-a", legacy: bool = False) -> Path:
+        root, _ = self._init_wt(task_id)
+        (root / f"{task_id}.txt").write_text("delivered\n")
+        self.assertTrue(self._apply(task_id)["applied"])
+        task = store.load_state(task_id)
+        task.update(main_session_id=session, session_finished_round=0)
+        if legacy:
+            task["worktree"].pop("applied_index_tree")
+        store.save_state(task)
+        return root
+
+    def _batch(self, *, dry_run: bool, **options) -> dict:
+        args = argparse.Namespace(task_id=None, applied=True, allow_nested=True, dry_run=dry_run, **options)
+        with redirect_stdout(io.StringIO()) as out:
+            delivery.cmd_cleanup(args)
+        return json.loads(out.getvalue())
+
     def _state_bytes(self, task_id: str) -> bytes:
         return (store.task_dir_for(task_id) / "state.json").read_bytes()
 
@@ -68,6 +85,135 @@ class TestCleanupPreview(DispatchTestBase):
             return real(repo, args, **kwargs)
 
         return mock.patch.object(workspace, "run_git", side_effect=wrapper), calls
+
+    def test_batch_rejects_invalid_combinations_before_scanning(self):
+        for options, message in (
+            ({}, "exactly one"),
+            (dict(task_id="t1", applied=True), "exactly one"),
+            (dict(task_id="t1", all_sessions=True), "--all-sessions requires --applied"),
+            (dict(applied=True, force=True), "--applied.*--force"),
+            (dict(applied=True, purge=True), "--applied.*--purge"),
+        ):
+            with self.subTest(options=options), mock.patch.object(store, "saved_tasks") as scan:
+                with self.assertRaisesRegex(SystemExit, message):
+                    delivery.cmd_cleanup(argparse.Namespace(allow_nested=True, **options))
+                scan.assert_not_called()
+
+    def test_batch_preview_and_cleanup_only_remove_safe_deliveries(self):
+        safe = self._finished_delivery("safe")
+        legacy = self._finished_delivery("legacy", session="thread-b", legacy=True)
+        manual = self._finished_delivery("manual")
+        (manual / "manual.txt").write_text("edited after delivery\n")
+        for name in ("active", "running", "locked", "pending"):
+            self._init_wt(name)
+            task = store.load_state(name)
+            task["main_session_id"] = "thread-b"
+            if name != "pending":
+                task["worktree"]["apply_state"] = "applied"
+            if name == "running":
+                task["rounds"].append(dict(round=1, role="work", status="running", outcome=None, observation={}))
+            if name != "active":
+                task["session_finished_round"] = len(task["rounds"])
+            store.save_state(task)
+
+        before = {name: self._state_bytes(name) for name in
+                  ("safe", "legacy", "manual", "active", "running", "locked", "pending")}
+        index = worktree._git_path(legacy, "index")
+        index_before = index.read_bytes()
+        objects_before = self._object_files()
+        patched, _ = self._forbid_remove_git()
+        with store.task_lock("locked"), patched:
+            preview = self._batch(dry_run=True, all_sessions=True)
+        self.assertEqual(preview["mode"], "batch_applied")
+        self.assertTrue(preview["dry_run"])
+        self.assertTrue(preview["all_sessions"])
+        for group in ("safe_cleanable", "legacy_applied", "needs_manual_review"):
+            self.assertEqual(preview[group + "_count"], 1)
+        self.assertEqual(preview["safe_cleanable"], [dict(task_id="safe", main_session_id="thread-a",
+                                                         repo_root=str(self.repo.resolve()))])
+        old, = preview["legacy_applied"]
+        self.assertEqual(old["task_id"], "legacy")
+        self.assertIn("missing saved delivery fingerprints", old["reason"])
+        self.assertIs(old["tree_fingerprint_matches"], True)
+        self.assertEqual(old["dirty_file_count"], 1)
+        self.assertEqual(old["dirty_files"], ["legacy.txt"])
+        self.assertEqual(old["suggested_cmd"], "dispatch cleanup legacy --dry-run")
+        changed, = preview["needs_manual_review"]
+        self.assertEqual(changed["task_id"], "manual")
+        self.assertIn("changed after delivery", changed["reason"])
+        self.assertEqual(changed["dirty_files"], ["manual.txt"])
+        self.assertEqual(changed["ignored_files"], [])
+        self.assertEqual(index.read_bytes(), index_before)
+        self.assertEqual(self._object_files(), objects_before)
+        for name, original in before.items():
+            self.assertEqual(self._state_bytes(name), original)
+
+        with store.task_lock("locked"), mock.patch.object(worktree, "remove_worktree_resources",
+                                                          wraps=worktree.remove_worktree_resources) as remove:
+            result = self._batch(dry_run=False, all_sessions=True)
+        for report in (preview, result):
+            self.assertCountEqual(report["skipped_active_sessions"], ["active", "running"])
+            self.assertEqual(report["skipped_locked"], ["locked"])
+        self.assertEqual(result["mode"], "batch_applied")
+        self.assertFalse(result["dry_run"])
+        self.assertTrue(result["all_sessions"])
+        self.assertEqual(result["cleaned"], preview["safe_cleanable"])
+        self.assertEqual(result["cleaned_count"], 1)
+        self.assertEqual(result["skipped_legacy_applied"], ["legacy"])
+        self.assertEqual(result["skipped_manual_review"], ["manual"])
+        self.assertEqual(result["failed"], [])
+        self.assertEqual([(call.args[0]["task_id"], call.kwargs["force"]) for call in remove.call_args_list
+                          if not call.kwargs["dry_run"]], [("safe", False)])
+        self.assertFalse(safe.exists())
+        self.assertTrue(store.load_state("safe")["worktree"]["cleaned"])
+        self.assertEqual((legacy / "legacy.txt").read_text(), "delivered\n")
+        self.assertEqual((manual / "manual.txt").read_text(), "edited after delivery\n")
+        for name, original in before.items():
+            if name != "safe":
+                self.assertEqual(self._state_bytes(name), original)
+                self.assertTrue((store.task_dir_for(name) / "worktree").exists())
+
+    def test_batch_rechecks_safety_and_reports_removal_failure_before_exit(self):
+        root = self._finished_delivery("fail")
+        before = self._state_bytes("fail")
+        args = argparse.Namespace(task_id=None, applied=True, session="thread-a", dry_run=False)
+        results = [dict(cleanable=True), dict(cleanable=True), dict(error="removal failed")]
+        with mock.patch.object(worktree, "remove_worktree_resources", side_effect=results) as remove, \
+                redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as raised:
+            delivery.cmd_cleanup(args)
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual([call.kwargs for call in remove.call_args_list], [
+            dict(force=False, dry_run=True), dict(force=False, dry_run=True), dict(force=False, dry_run=False),
+        ])
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["cleaned_count"], 0)
+        failure, = result["failed"]
+        self.assertEqual((failure["task_id"], failure["error"]), ("fail", "removal failed"))
+        self.assertTrue(root.exists())
+        self.assertEqual(self._state_bytes("fail"), before)
+
+    def test_batch_without_session_does_not_expand_to_other_owners(self):
+        root = self._finished_delivery("owned")
+        before = self._state_bytes("owned")
+        self.assertEqual(self._batch(dry_run=True)["safe_cleanable"], [])
+        self.assertEqual(self._batch(dry_run=False)["cleaned"], [])
+        self.assertTrue(root.exists())
+        self.assertEqual(self._state_bytes("owned"), before)
+        with store.worktree_meta_lock(self.repo):
+            self.assertEqual(self._batch(dry_run=True, session="thread-a")["skipped_locked"], ["owned"])
+        preview = self._batch(dry_run=True, session="thread-a")
+        self.assertFalse(preview["all_sessions"])
+        self.assertEqual([row["task_id"] for row in preview["safe_cleanable"]], ["owned"])
+
+    def test_batch_legacy_fingerprint_mismatch_and_error_are_not_cleanable(self):
+        root = self._finished_delivery("legacy", legacy=True)
+        (root / "legacy.txt").write_text("changed\n")
+        preview = self._batch(dry_run=True, session="thread-a")
+        self.assertIs(preview["legacy_applied"][0]["tree_fingerprint_matches"], False)
+        with mock.patch.object(worktree, "readonly_tree_fingerprint", side_effect=SystemExit("unavailable")):
+            preview = self._batch(dry_run=True, session="thread-a")
+        self.assertIsNone(preview["legacy_applied"][0]["tree_fingerprint_matches"])
+        self.assertEqual(preview["safe_cleanable"], [])
 
     def test_preview_cleanable_reuses_checks_without_mutations(self):
         root, tdir = self._init_wt()

@@ -328,6 +328,28 @@ class TestStreamingAndProgress(DispatchTestBase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn(f"LEN={len(payload)}", result.stdout_path.read_text())
 
+    def test_telemetry_is_independent_of_zero_argument_heartbeat(self):
+        heartbeat = mock.Mock(side_effect=OSError("unavailable"))
+        telemetry = mock.Mock(side_effect=SystemExit(2))
+        with mock.patch.dict(os.environ, AGENT_DISPATCH_PROGRESS="0"):
+            run = process.run_subprocess_managed(
+                ["/bin/sh", "-c", "printf abc; printf error >&2; sleep 0.25"], input_text=None,
+                cwd=self.tmp_path, env=os.environ.copy(), timeout=5, progress_label="telemetry",
+                stdout_path=self.tmp_path / "out", stderr_path=self.tmp_path / "err",
+                heartbeat_sec=0.05, on_heartbeat=heartbeat, on_telemetry=telemetry,
+            )
+        self.assertEqual(run.exit_code, 0)
+        self.assertGreater(telemetry.call_count, 0)
+        self.assertEqual(heartbeat.call_args_list, [mock.call()] * telemetry.call_count)
+        elapsed, stdout, stderr, idle = telemetry.call_args.args
+        self.assertIsInstance(elapsed, float)
+        self.assertIsInstance(idle, float)
+        self.assertGreaterEqual(elapsed, 0.05)
+        self.assertLessEqual(elapsed, run.duration_sec + 0.01)
+        self.assertGreater(idle, 0)
+        self.assertLessEqual(idle, elapsed)
+        self.assertEqual((stdout, stderr), (3, 5))
+
     def test_heartbeat_and_progress_disable_env(self) -> None:
         out_buf = io.StringIO()
         err_buf = io.StringIO()

@@ -51,13 +51,27 @@ def _open_private_log_file(path: Path) -> BinaryIO:
         raise
 
 
+def read_log_tail(path: Path, max_bytes: int, *, whole_lines: bool = False) -> bytes:
+    """Read a bounded suffix without following a replaced log or blocking on a pipe."""
+    if max_bytes <= 0:
+        return b""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(f"Not a private regular log: {path}")
+        offset = max(0, info.st_size - max_bytes)
+        data = os.pread(descriptor, max_bytes, offset)
+        # A cut line may start in the middle of a secret or JSON object.
+        return data.partition(b"\n")[2] if whole_lines and offset else data
+    finally:
+        os.close(descriptor)
+
+
 def read_tail_preview(path: Path, max_bytes: int = VERIFY_PREVIEW_BYTES) -> str:
     if max_bytes <= 0:
         return ""
-    with path.open("rb") as stream:
-        window = max_bytes + VERIFY_PREVIEW_BYTES
-        stream.seek(max(0, stream.seek(0, os.SEEK_END) - window))
-        data = stream.read(window)
+    data = read_log_tail(path, max_bytes + VERIFY_PREVIEW_BYTES)
     clean = state.redact_secrets(data.decode("utf-8", errors="replace")).strip()
     return clean.encode("utf-8")[-max_bytes:].decode("utf-8", errors="ignore")
 
@@ -161,12 +175,24 @@ def heartbeat_interval() -> float:
     return max(0, interval) if math.isfinite(interval) else 0
 
 
+@dataclass
+class TelemetryHeartbeat:
+    """Carry a single publisher through agent adapters that only forward on_heartbeat."""
+    publish: Callable[[Optional[tuple]], None]
+
+    def __call__(self, *values) -> None:
+        self.publish(values or None)
+
+
 def run_subprocess_managed(
     cmd: List[str], *, input_text: Optional[str], cwd: Path, env: Dict[str, str], timeout: float,
     stdout_path: Path, stderr_path: Path, progress_label: str, heartbeat_sec: Optional[float] = None,
     on_heartbeat: Optional[Callable[[], None]] = None,
     on_start: Optional[Callable[[int], None]] = None,
+    on_telemetry: Optional[Callable[[float, int, int, float], None]] = None,
 ) -> ProcessResult:
+    if on_telemetry is None and isinstance(on_heartbeat, TelemetryHeartbeat):
+        on_telemetry, on_heartbeat = on_heartbeat, None
     enabled = os.getenv("AGENT_DISPATCH_PROGRESS", "1").strip().lower() not in ("0", "off", "no", "false")
     if heartbeat_sec is None:
         heartbeat_sec = heartbeat_interval()
@@ -247,6 +273,9 @@ def run_subprocess_managed(
                     if on_heartbeat is not None:
                         with suppress(Exception, SystemExit):
                             on_heartbeat()
+                    if on_telemetry is not None:
+                        with suppress(Exception, SystemExit):
+                            on_telemetry(now - start, sizes["stdout"], sizes["stderr"], now - last_activity)
                     progress("heartbeat", f"elapsed_sec={now-start:.1f} stdout={sizes['stdout']}B "
                              f"stderr={sizes['stderr']}B idle_sec={now-last_activity:.1f} {paths}")
                     next_tick = now + heartbeat_sec

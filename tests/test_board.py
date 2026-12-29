@@ -440,6 +440,49 @@ class TestBoard(DispatchTestBase):
                 with self.assertRaisesRegex(SystemExit, "mutually exclusive"):
                     self.query("board", *argv)
 
+    def test_quiet_stall_requires_fresh_telemetry_and_preserves_legacy_status(self):
+        record = self.running_task()["rounds"][-1]
+        progress.write(record, "agent_running", 30)
+        row, = self.json_query()["tasks"]
+        self.assertEqual((row["group"], row["status"]), ("active", "返工中"))
+        self.assertNotIn("attention_reason", row)
+        self.assertNotEqual(row["age"], "暂无进度")
+
+        progress.write(record, "agent_running", 30, stdout_bytes=0, idle_sec=60.9)
+        row, = self.json_query()["tasks"]
+        self.assertEqual((row["group"], row["status"], row["attention_reason"]),
+                         ("attention", "较久无输出", "idle_60s"))
+        self.assertIn("较久无输出", self.query("board"))
+
+        with mock.patch.object(state, "utc_now", return_value=record["started_at"]):
+            progress.write(record, "agent_running", 30, stdout_bytes=0, idle_sec=125)
+        row, = self.json_query()["tasks"]
+        self.assertEqual((row["group"], row["status"], row["attention_reason"]),
+                         ("attention", "久无心跳", "heartbeat_stale"))
+
+    def test_json_log_previews_recent_agent_activity_without_raw_events(self):
+        self.running_task()
+        log = self.state_home / "t1" / "rework-r3.stdout"
+        events = [{"event": "step_update", "step_update": {"step_type": "agent_response",
+                                                          "text_delta": f"step {i}"}} for i in range(9)]
+        events.append({"event": "step_update", "step_update": {"tool_info": {"name": "Read"}}})
+        log.write_text("\n".join(map(json.dumps, events)))
+        with mock.patch.object(board.process, "read_tail_preview", side_effect=AssertionError):
+            row, = self.json_query("--log", "t1")["tasks"]
+        self.assertEqual(row["log"].splitlines(), [f"[text] step {i}" for i in range(2, 9)] + ["[tool] Read"])
+
+    def test_log_preview_uses_original_tail_for_verify_and_plain_agent_logs(self):
+        for role, name, text in (("verify", "verify-r1-c1.stdout", '{"type": "error", "message": "test failed"}'),
+                                 ("work", "work-r1.stdout", "plain text\n\n" + "x" * 200)):
+            with self.subTest(role=role):
+                log = self.tmp_path / name
+                log.write_text(text)
+                with mock.patch.object(board.process, "read_tail_preview",
+                                       wraps=board.process.read_tail_preview) as preview:
+                    record = dict(round=1, role=role, agent=None if role == "verify" else "claude")
+                    self.assertEqual(board._log_preview(self.tmp_path, record), state.redact_secrets(text))
+                preview.assert_called_once_with(log, 1024)
+
     def test_json_log_requires_visible_task_and_skips_links(self):
         task = self.running_task()
         task["main_session_id"] = "one"
