@@ -126,7 +126,8 @@ private extension BoardTask {
     var isInReworkCycle: Bool {
         !isFinished && (
             isReworkRunning || isReworkStalled || isReworkAwaitingCheck
-                || isReworkRequested || rework?.phase == .failed
+                || rework?.phase == .failed
+                || (isReworkRequested && reworkCount > 0)
         )
     }
 
@@ -219,6 +220,7 @@ private extension BoardTask {
 struct PanelView: View {
     @ObservedObject var store: PanelStore
     let close: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var tasks: [BoardTask] {
         guard !store.search.isEmpty else { return store.board.tasks }
@@ -315,16 +317,21 @@ struct PanelView: View {
     }
 
     private var taskList: some View {
+        let now = Date()
         let visible = tasks
         let open = visible.filter { !$0.isFinished }
-        let running = open.filter { $0.group == "active" }
-        let reworkActive = open.filter(\.isInReworkCycle)
-        let current = open.enumerated().sorted { lhs, rhs in
+        let stale = open.filter { $0.isStaleOpen(now: now) }
+        let freshOpen = open.filter { !$0.isStaleOpen(now: now) }
+        let running = freshOpen.filter { $0.group == "active" }
+        let reworkActive = freshOpen.filter(\.isInReworkCycle)
+        let current = freshOpen.enumerated().sorted { lhs, rhs in
             let leftRank = lhs.element.priorityRank
             let rightRank = rhs.element.priorityRank
             return leftRank == rightRank ? lhs.offset < rhs.offset : leftRank < rightRank
         }.map(\.element)
         let history = visible.filter(\.isFinished)
+        let batchArchivable = store.scope == .all ? [] : stale.filter(\.isSafeBatchFinish)
+        let confirmingStaleArchive = store.confirmingFinishTarget == "__stale__"
         return VStack(spacing: 0) {
             HStack(spacing: reworkActive.isEmpty ? 14 : 10) {
                 counter("进行中", count: running.count, color: .teal)
@@ -351,7 +358,81 @@ struct PanelView: View {
             ScrollView {
                 LazyVStack(spacing: 9) {
                     ForEach(current) { task in
-                        card(task, showPlan: true)
+                        card(task, showPlan: true, isStale: false)
+                    }
+                    if !stale.isEmpty {
+                        HStack(spacing: 8) {
+                            Button {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                    store.toggleStaleSection()
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: store.staleExpanded ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .frame(width: 10)
+                                        .accessibilityHidden(true)
+                                    Text("较早未处理 · \(stale.count)").fixedSize()
+                                    Rectangle().fill(.quaternary).frame(height: 1)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("超过 3 天未更新的非运行任务")
+                            .accessibilityValue(store.staleExpanded ? "已展开" : "已收起")
+                            if !batchArchivable.isEmpty, store.board.sessionId != nil {
+                                Button("归档全部") {
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                        store.confirmingFinishTarget = confirmingStaleArchive ? nil : "__stale__"
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                                .disabled(store.finishing)
+                            }
+                        }
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .padding(.horizontal, 4).padding(.vertical, 5)
+                        if confirmingStaleArchive && !batchArchivable.isEmpty, let sid = store.board.sessionId {
+                            HStack(spacing: 8) {
+                                Text("结束 \(batchArchivable.count) 项较早任务？")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                if store.finishing {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Button("取消") {
+                                    store.confirmingFinishTarget = nil
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                Button("确认归档") {
+                                    store.finish(taskIds: batchArchivable.map(\.id), sessionId: sid, target: "__stale__")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(store.finishing)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08)))
+                        }
+                        if store.finishErrorTarget == "__stale__", let err = store.finishError {
+                            Text(err.rawValue)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                        }
+                        if store.staleExpanded {
+                            ForEach(stale) { task in
+                                card(task, showPlan: false, isStale: true)
+                            }
+                        }
                     }
                     if !history.isEmpty {
                         HStack {
@@ -361,7 +442,7 @@ struct PanelView: View {
                         .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.horizontal, 4).padding(.vertical, 5)
                         ForEach(history) { task in
-                            card(task, showPlan: current.isEmpty && task.id == history.first?.id)
+                            card(task, showPlan: current.isEmpty && task.id == history.first?.id, isStale: false)
                         }
                     }
                 }
@@ -369,13 +450,25 @@ struct PanelView: View {
                 .padding(.bottom, 12)
             }
         }
+        .onChange(of: store.board.sessionId) { _ in
+            if store.confirmingFinishTarget != nil { store.confirmingFinishTarget = nil }
+        }
+        .onChange(of: batchArchivable.count) { count in
+            if count == 0 && store.confirmingFinishTarget == "__stale__" {
+                store.confirmingFinishTarget = nil
+            }
+        }
     }
 
-    private func card(_ task: BoardTask, showPlan: Bool) -> some View {
+    private func card(_ task: BoardTask, showPlan: Bool, isStale: Bool) -> some View {
         let expandedByDefault = store.scope != .all && showPlan && task.plan?.isEmpty == false
         let expanded = store.expansion[task.id] ?? expandedByDefault
         return TaskCard(task: task, store: store, expandedByDefault: expandedByDefault,
                         expanded: expanded, historyExpanded: store.expandedHistory.contains(task.id),
+                        isStale: isStale,
+                        confirmingFinish: store.confirmingFinishTarget == task.id,
+                        finishing: store.finishing,
+                        finishError: store.finishErrorTarget == task.id ? store.finishError : nil,
                         session: store.scope == .all ? task.mainSessionId : nil,
                         binding: expanded && store.loading, bindingError: expanded ? store.bindingError : nil)
             .equatable()
@@ -762,10 +855,11 @@ private struct TaskFlow: View, Equatable {
 private extension PlanStep {
     func resolvedSymbol(isReworkHighlight: Bool, isPlanReworkRequested: Bool) -> String {
         if isReworkHighlight { return "arrow.counterclockwise.circle.fill" }
+        if status == .inProgress { return "record.circle" }
         if superseded == true {
             return outcome == "REQUEST_CHANGES" ? "arrow.uturn.backward.circle" : "xmark.circle"
         }
-        if issue != nil && roundStatus != "interrupted" {
+        if issue == "unexpected_edits" {
             return "exclamationmark.triangle.fill"
         }
         if status == .attention {
@@ -814,6 +908,7 @@ private extension PlanStep {
     func resolvedLabel(isNext: Bool, isReworkHighlight: Bool,
                        isPlanReworkRequested: Bool, finished: Bool) -> String {
         if isReworkHighlight { return "返工中" }
+        if status == .inProgress { return "进行中" }
         if superseded == true {
             switch roundStatus {
             case "timeout": return "曾超时"
@@ -828,8 +923,8 @@ private extension PlanStep {
             default: return "曾出错"
             }
         }
-        if let issue, roundStatus != "interrupted" {
-            return formattedIssue(issue)
+        if issue == "unexpected_edits" {
+            return formattedIssue("unexpected_edits")
         }
         if status == .attention {
             if isPlanReworkRequested { return "待返工" }
@@ -846,6 +941,7 @@ private extension PlanStep {
             }
             if outcome == "BLOCKED" { return "受阻" }
             if outcome == "ERROR" { return "出错" }
+            if let issue { return formattedIssue(issue) }
             return "待处理"
         }
         switch status {
@@ -866,6 +962,10 @@ private struct TaskCard: View, Equatable {
     let expandedByDefault: Bool
     let expanded: Bool
     let historyExpanded: Bool
+    let isStale: Bool
+    let confirmingFinish: Bool
+    let finishing: Bool
+    let finishError: PanelError?
     let session: String?
     let binding: Bool
     let bindingError: PanelError?
@@ -874,6 +974,8 @@ private struct TaskCard: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.task == rhs.task && lhs.store === rhs.store && lhs.expandedByDefault == rhs.expandedByDefault
             && lhs.expanded == rhs.expanded && lhs.historyExpanded == rhs.historyExpanded
+            && lhs.isStale == rhs.isStale && lhs.confirmingFinish == rhs.confirmingFinish
+            && lhs.finishing == rhs.finishing && lhs.finishError == rhs.finishError
             && lhs.session == rhs.session && lhs.binding == rhs.binding && lhs.bindingError == rhs.bindingError
     }
 
@@ -942,7 +1044,9 @@ private struct TaskCard: View, Equatable {
         .fixedSize()
     }
 
-    private var canExpand: Bool { task.plan?.isEmpty == false || session != nil }
+    private var canExpand: Bool {
+        task.plan?.isEmpty == false || session != nil || (isStale && task.canFinishFromPanel)
+    }
 
     private var reworkCountColor: Color {
         if task.isFinished || task.group == "passed" { return .secondary }
@@ -1057,6 +1161,58 @@ private struct TaskCard: View, Equatable {
                          banner: task.flowBannerContent, finished: task.isFinished,
                          historyExpanded: historyExpanded)
                     .equatable()
+            }
+            if expanded && task.canFinishFromPanel, let sid = task.mainSessionId {
+                if task.plan?.isEmpty != false && session == nil {
+                    Divider()
+                }
+                if confirmingFinish {
+                    HStack(spacing: 8) {
+                        Text(task.worktreeActive == true ? "仅结束编排，保留未清理工作树？" : "结束编排并移入已结束？")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        if finishing {
+                            ProgressView().controlSize(.small)
+                        }
+                        Button("取消") {
+                            store.confirmingFinishTarget = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        Button("确认结束") {
+                            store.finish(taskIds: [task.id], sessionId: sid, target: task.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(finishing)
+                    }
+                    .padding(.top, 2)
+                } else {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                store.confirmingFinishTarget = task.id
+                            }
+                        } label: {
+                            Label("结束编排", systemImage: "archivebox")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(finishing)
+                    }
+                    .padding(.top, 2)
+                }
+                if let finishError {
+                    Text(finishError.rawValue)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .padding(14)

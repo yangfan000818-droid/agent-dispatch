@@ -532,15 +532,119 @@ def cmd_plan(args: argparse.Namespace) -> None:
     reporting.emit({"task_id": args.task_id, "main_session_id": session_id, "plan": steps})
 
 
+def _has_stale_finish_blocker(task: dict) -> bool:
+    if (task.get("worktree") or {}).get("apply_state") in ("applying", "uncertain"):
+        return True
+    return any((record.get("observation") or {}).get("unexpected_edits") for record in task["rounds"])
+
+
+def _finish_task_locked(tid: str, task: dict, *, dry_run: bool) -> dict:
+    already_finished = session_finished(task)
+    worktree_active = _has_uncleaned_worktree(store.task_dir_for(tid), task)
+    releases_workspace = (
+        not already_finished and not task.get("use_worktree") and not task.get("workspace_pending")
+    )
+    workspace_path = str(store.workspace_lock_target(task, Path(task["cwd"]))) if releases_workspace else None
+    if not already_finished and not dry_run:
+        task["session_finished_round"] = len(task["rounds"])
+        # Reopening a task must not revive a previous session's pending steps.
+        task.pop("session_finished_plan", None)
+        if "plan" in task:
+            task["session_finished_plan"] = task.pop("plan")
+        store.save_state(task, touch_updated_at=False)
+    return {
+        "task_id": tid,
+        "already_finished": already_finished,
+        "worktree_active": worktree_active,
+        "releases_workspace": releases_workspace,
+        "workspace": workspace_path,
+    }
+
+
+def _cmd_finish_stale(session_id: str, raw_days: Optional[int], dry_run: bool) -> None:
+    older_than_days = 3 if raw_days is None else int(raw_days)
+    if older_than_days < 0:
+        raise SystemExit("--older-than-days must be non-negative")
+    state_root = store.get_state_root()
+    finished: List[Dict[str, Any]] = []
+    skipped_running: List[str] = []
+    skipped_active_worktrees: List[str] = []
+    skipped_delivery_blockers: List[str] = []
+    skipped_recent: List[str] = []
+    skipped_locked: List[str] = []
+    if state_root.is_dir():
+        now = datetime.now(timezone.utc)
+        for entry in sorted(state_root.iterdir(), key=lambda item: item.name):
+            if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+                continue
+            state_path = entry / "state.json"
+            if not state_path.is_file():
+                continue
+            tid = entry.name
+            try:
+                store.validate_task_id(tid)
+            except SystemExit:
+                continue
+            try:
+                with store.task_lock(tid):
+                    if entry.is_symlink() or state_path.is_symlink() or not state_path.is_file():
+                        continue
+                    try:
+                        st = json.loads(state_path.read_text(encoding="utf-8"))
+                        store.validate_state(st, tid)
+                    except (OSError, ValueError, RecursionError):
+                        continue
+                    if st.get("main_session_id") != session_id or session_finished(st):
+                        continue
+                    if any(record["status"] == "running" for record in st["rounds"]):
+                        skipped_running.append(tid)
+                        continue
+                    updated_dt = _parse_iso_utc(str(st.get("updated_at", "")))
+                    if updated_dt is None:
+                        skipped_recent.append(tid)
+                        continue
+                    age_days = (now - updated_dt).total_seconds() / 86400.0
+                    if age_days < older_than_days:
+                        skipped_recent.append(tid)
+                        continue
+                    if _has_uncleaned_worktree(entry, st):
+                        skipped_active_worktrees.append(tid)
+                        continue
+                    if _has_stale_finish_blocker(st):
+                        skipped_delivery_blockers.append(tid)
+                        continue
+                    info = _finish_task_locked(tid, st, dry_run=dry_run)
+                    finished.append({
+                        "task_id": tid,
+                        "age_days": round(age_days, 2),
+                        "releases_workspace": info["releases_workspace"],
+                        "workspace": info["workspace"],
+                    })
+            except store.LockContentionError:
+                skipped_locked.append(tid)
+    reporting.emit({
+        "main_session_id": session_id,
+        "dry_run": dry_run,
+        "older_than_days": older_than_days,
+        "finished": finished,
+        "finished_count": len(finished),
+        "skipped_running": skipped_running,
+        "skipped_active_worktrees": skipped_active_worktrees,
+        "skipped_delivery_blockers": skipped_delivery_blockers,
+        "skipped_recent": skipped_recent,
+        "skipped_locked": skipped_locked,
+    })
+
+
 def cmd_session(args: argparse.Namespace) -> None:
     store.check_recursion_guard(args.allow_nested)
     session_id = store.main_session_id(args.session, required=True)
-    with store.task_lock(args.task_id):
-        task = store.load_state(args.task_id)
-        if any(record["status"] == "running" for record in task["rounds"]):
-            raise SystemExit("Task has an unfinished running round. Inspect it before changing sessions.")
-        owner = task.get("main_session_id")
-        if args.command == "attach":
+    if args.command == "attach":
+        with store.task_lock(args.task_id):
+            task = store.load_state(args.task_id)
+            if any(record["status"] == "running" for record in task["rounds"]):
+                raise SystemExit("Task has an unfinished running round. Inspect it before changing sessions.")
+            owner = task.get("main_session_id")
             if owner != session_id or "session_finished_round" in task:
                 task["main_session_id"] = session_id
                 task.pop("session_finished_round", None)
@@ -550,18 +654,77 @@ def cmd_session(args: argparse.Namespace) -> None:
                 else:
                     with store._workspace_write_guards(task, Path(task["cwd"])):
                         store.save_state(task)
-        else:
-            store.require_task_owner(task, session_id)
-            if not session_finished(task):
-                task["session_finished_round"] = len(task["rounds"])
-                # Reopening a task must not revive a previous session's pending steps.
-                task.pop("session_finished_plan", None)
-                if "plan" in task:
-                    task["session_finished_plan"] = task.pop("plan")
-                store.save_state(task)
-    if args.command == "attach":
         terminal.register(session_id)
-    reporting.emit({"task_id": args.task_id, "main_session_id": session_id, "finished": args.command == "finish"})
+        reporting.emit({"task_id": args.task_id, "main_session_id": session_id, "finished": False})
+        return
+
+    raw_ids = list(getattr(args, "task_ids", None) or [])
+    stale = bool(getattr(args, "stale", False))
+    raw_days = getattr(args, "older_than_days", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    if stale and raw_ids:
+        raise SystemExit("Cannot combine task IDs with --stale.")
+    if not stale and not raw_ids:
+        raise SystemExit("Specify one or more task IDs or --stale.")
+    if raw_days is not None and not stale:
+        raise SystemExit("--older-than-days requires --stale.")
+    if stale:
+        _cmd_finish_stale(session_id, raw_days, dry_run)
+        return
+
+    task_ids = list(dict.fromkeys(raw_ids))
+    if len(task_ids) == 1 and not dry_run:
+        tid = task_ids[0]
+        with store.task_lock(tid):
+            task = store.load_state(tid)
+            if any(record["status"] == "running" for record in task["rounds"]):
+                raise SystemExit("Task has an unfinished running round. Inspect it before changing sessions.")
+            store.require_task_owner(task, session_id)
+            _finish_task_locked(tid, task, dry_run=False)
+        reporting.emit({"task_id": tid, "main_session_id": session_id, "finished": True})
+        return
+
+    for tid in task_ids:
+        store.validate_task_id(tid)
+    finished: List[str] = []
+    already_finished: List[str] = []
+    released_workspaces: List[Dict[str, Any]] = []
+    worktree_active: List[str] = []
+    skipped_locked: List[str] = []
+    failed: List[Dict[str, str]] = []
+    for tid in task_ids:
+        try:
+            with store.task_lock(tid):
+                task = store.load_state(tid)
+                if any(record["status"] == "running" for record in task["rounds"]):
+                    raise SystemExit("Task has an unfinished running round. Inspect it before changing sessions.")
+                store.require_task_owner(task, session_id)
+                info = _finish_task_locked(tid, task, dry_run=dry_run)
+                if info["already_finished"]:
+                    already_finished.append(tid)
+                else:
+                    finished.append(tid)
+                    if info["releases_workspace"]:
+                        released_workspaces.append({"task_id": tid, "workspace": info["workspace"]})
+                if info["worktree_active"]:
+                    worktree_active.append(tid)
+        except store.LockContentionError:
+            skipped_locked.append(tid)
+        except SystemExit as exc:
+            failed.append({"task_id": tid, "error": str(exc)})
+    reporting.emit({
+        "main_session_id": session_id,
+        "dry_run": dry_run,
+        "finished": finished,
+        "finished_count": len(finished),
+        "already_finished": already_finished,
+        "released_workspaces": released_workspaces,
+        "worktree_active": worktree_active,
+        "skipped_locked": skipped_locked,
+        "failed": failed,
+    })
+    if failed or skipped_locked:
+        sys.exit(1)
 
 
 def query_session(args: argparse.Namespace) -> Optional[str]:

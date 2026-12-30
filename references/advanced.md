@@ -136,7 +136,7 @@ dispatch stats [--days N] [--cwd DIR] [--text] [--current-session | --session SI
 dispatch attach ID [--session SID]
 dispatch finalize ID --decision {accepted,changes_requested,blocked} --evidence TEXT [--evidence TEXT ...]
                      [--resolve N [--resolve N ...]] [--session SID]
-dispatch finish ID [--session SID]
+dispatch finish (ID [ID ...] | --stale [--older-than-days N]) [--dry-run] [--session SID]
 dispatch resume ID
 dispatch status ID [--refresh]
 dispatch report ID [--refresh]

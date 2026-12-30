@@ -650,3 +650,172 @@ class TestMainSession(DispatchTestBase):
                      if r["task_id"] == "parallel"]
         self.assertEqual(par_item["group"], "attention")
         self.assertEqual([s["status"] for s in par_item["plan"]], ["in_progress", "in_progress"])
+
+    def test_idle_placeholder_removed_running_skips_audit_issue_and_rejected_keeps_both(self):
+        self.init("queued")
+        queued, = [r for r in board.json_board("thread-a", include_finished=True)["tasks"]
+                   if r["task_id"] == "queued"]
+        self.assertEqual(queued["group"], "idle")
+        self.assertEqual(queued["plan"], [])
+
+        task = state.load_state("queued")
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="running", outcome=None,
+                 observation={"audit_complete": False, "coverage": "unknown"}),
+        ]
+        state.save_state(task)
+        running, = [r for r in board.json_board("thread-a", include_finished=True)["tasks"]
+                    if r["task_id"] == "queued"]
+        self.assertEqual(running["plan"][0]["status"], "in_progress")
+        self.assertNotIn("issue", running["plan"][0])
+
+        task["rounds"] = [
+            dict(round=1, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={"audit_complete": False, "coverage": "partial"}),
+        ]
+        state.save_state(task)
+        rejected, = [r for r in board.json_board("thread-a", include_finished=True)["tasks"]
+                     if r["task_id"] == "queued"]
+        self.assertEqual(rejected["plan"][0]["status"], "attention")
+        self.assertEqual(rejected["plan"][0]["outcome"], "REQUEST_CHANGES")
+        self.assertEqual(rejected["plan"][0]["issue"], "audit_incomplete")
+
+    def test_finish_preserves_updated_at_and_supports_batch_mode(self):
+        with mock.patch.object(state, "utc_now", return_value="2026-01-01T00:00:00Z"):
+            self.init("single")
+        result = json.loads(self.command("finish", "single"))
+        self.assertEqual(result, {"task_id": "single", "main_session_id": "thread-a", "finished": True})
+        self.assertEqual(state.load_state("single")["updated_at"], "2026-01-01T00:00:00Z")
+        self.assertTrue(state.session_finished(state.load_state("single")))
+
+        with mock.patch.object(state, "utc_now", return_value="2026-01-02T00:00:00Z"):
+            self.init("open-a")
+            self.init("open-b")
+            self.init("wt-task")
+            wt_task = state.load_state("wt-task")
+            wt_task["use_worktree"] = True
+            wt_task["worktree"] = dict(
+                path="/tmp/wt", base_ref="HEAD", base_commit="a" * 40, repo_root=str(self.repo),
+                apply_state="pending", cleaned=False, applied=False,
+            )
+            state.save_state(wt_task)
+            self.init("running-t")
+            rt = state.load_state("running-t")
+            rt["rounds"] = [dict(round=1, role="work", agent="claude", status="running",
+                                 outcome=None, observation={})]
+            state.save_state(rt)
+            self.init("other-t", "--session", "thread-b")
+            self.init("locked-t")
+
+        preview = json.loads(self.command("finish", "open-a", "open-a", "single", "wt-task", "--dry-run"))
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["finished"], ["open-a", "wt-task"])
+        self.assertEqual(preview["finished_count"], 2)
+        self.assertEqual(preview["already_finished"], ["single"])
+        self.assertEqual(preview["worktree_active"], ["wt-task"])
+        self.assertEqual([item["task_id"] for item in preview["released_workspaces"]], ["open-a"])
+        self.assertFalse(state.session_finished(state.load_state("open-a")))
+        self.assertFalse(state.session_finished(state.load_state("wt-task")))
+
+        with state.task_lock("locked-t"):
+            args = self.parser.parse_args(
+                ["finish", "open-a", "open-b", "single", "wt-task", "running-t", "other-t", "locked-t"]
+            )
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+            self.assertEqual(ctx.exception.code, 1)
+        report = json.loads(out.getvalue())
+        self.assertFalse(report["dry_run"])
+        self.assertEqual(report["finished"], ["open-a", "open-b", "wt-task"])
+        self.assertEqual(report["already_finished"], ["single"])
+        self.assertEqual(report["worktree_active"], ["wt-task"])
+        self.assertEqual(report["skipped_locked"], ["locked-t"])
+        self.assertEqual([item["task_id"] for item in report["failed"]], ["running-t", "other-t"])
+        self.assertTrue(state.session_finished(state.load_state("open-a")))
+        self.assertTrue(state.session_finished(state.load_state("wt-task")))
+        self.assertFalse(state.session_finished(state.load_state("running-t")))
+        self.assertEqual(state.load_state("open-a")["updated_at"], "2026-01-02T00:00:00Z")
+
+    def test_finish_stale_filters_safely_and_validates_flags(self):
+        for bad in (
+            ("finish",),
+            ("finish", "--stale", "alpha"),
+            ("finish", "alpha", "--older-than-days", "3"),
+            ("finish", "--stale", "--older-than-days", "-1"),
+        ):
+            with self.subTest(argv=bad), self.assertRaises(SystemExit):
+                self.command(*bad)
+
+        old_stamp = "2000-01-01T00:00:00Z"
+        with mock.patch.object(state, "utc_now", return_value=old_stamp):
+            self.init("old-audit-partial")
+            partial = state.load_state("old-audit-partial")
+            partial["rounds"] = [
+                dict(round=1, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                     observation={"audit_complete": False, "coverage": "partial"}),
+            ]
+            state.save_state(partial)
+
+            self.init("old-done")
+            self.command("finish", "old-done")
+
+            self.init("old-other", "--session", "thread-b")
+
+            self.init("old-running")
+            rr = state.load_state("old-running")
+            rr["rounds"] = [dict(round=1, role="work", agent="claude", status="running",
+                                 outcome=None, observation={})]
+            state.save_state(rr)
+
+            self.init("old-wt")
+            wt = state.load_state("old-wt")
+            wt["use_worktree"] = True
+            wt["worktree"] = dict(
+                path="/tmp/wt2", base_ref="HEAD", base_commit="b" * 40, repo_root=str(self.repo),
+                apply_state="pending", cleaned=False, applied=False,
+            )
+            state.save_state(wt)
+
+            self.init("old-uncertain")
+            unc = state.load_state("old-uncertain")
+            unc["use_worktree"] = True
+            unc["worktree"] = dict(
+                path="/tmp/wt3", base_ref="HEAD", base_commit="c" * 40, repo_root=str(self.repo),
+                apply_state="uncertain", cleaned=True, applied=False,
+            )
+            state.save_state(unc)
+
+            self.init("old-unexpected")
+            unexp = state.load_state("old-unexpected")
+            unexp["rounds"] = [
+                dict(round=1, role="review", agent="opencode", status="completed", outcome="PASS",
+                     observation={"audit_complete": True, "unexpected_edits": ["bad.py"]}),
+            ]
+            state.save_state(unexp)
+
+            self.init("old-locked")
+
+        self.init("recent")
+
+        with state.task_lock("old-locked"):
+            dry = json.loads(self.command("finish", "--stale", "--dry-run"))
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["older_than_days"], 3)
+            self.assertEqual([item["task_id"] for item in dry["finished"]], ["old-audit-partial"])
+            self.assertTrue(dry["finished"][0]["releases_workspace"])
+            self.assertEqual(dry["skipped_running"], ["old-running"])
+            self.assertEqual(dry["skipped_active_worktrees"], ["old-wt"])
+            self.assertEqual(sorted(dry["skipped_delivery_blockers"]), ["old-uncertain", "old-unexpected"])
+            self.assertEqual(dry["skipped_recent"], ["recent"])
+            self.assertEqual(dry["skipped_locked"], ["old-locked"])
+            self.assertFalse(state.session_finished(state.load_state("old-audit-partial")))
+
+        real = json.loads(self.command("finish", "--stale"))
+        self.assertFalse(real["dry_run"])
+        self.assertEqual([item["task_id"] for item in real["finished"]], ["old-audit-partial", "old-locked"])
+        self.assertTrue(state.session_finished(state.load_state("old-audit-partial")))
+        self.assertTrue(state.session_finished(state.load_state("old-locked")))
+        self.assertEqual(state.load_state("old-audit-partial")["updated_at"], old_stamp)
+        for kept in ("old-other", "old-running", "old-wt", "old-uncertain", "old-unexpected", "recent"):
+            self.assertFalse(state.session_finished(state.load_state(kept)))

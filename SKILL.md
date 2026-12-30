@@ -46,7 +46,7 @@ description: >-
 - 用户询问进度或主动汇报时，默认直接在对话中只列本次会话仍在编排的任务，简述当前步骤、执行者、阻塞点和下一步。验证、复核和等待处理的任务也算在内。没有进行中的任务时直接说明。
 - 脚本任务先用 `dispatch list --current-session` 获取任务 ID，按需用 `dispatch board --current-session` 看进度或用 `dispatch status TASK_ID` 核对轮次。原生轮次按本次会话的宿主记录补充。仅在用户明确要求时扩大到已结束任务、历史记录或全局看板。
 - [Ghostty 分屏关联与原生任务登记](references/advanced.md#ghostty-面板与原生任务)：`bind`、`native`、`panel-hook`。
-- 终审交付或明确结束编排时执行 `dispatch finish TASK_ID`。仍待复核、返工或用户处理时保留在本次会话中。[会话筛选和接手规则](references/advanced.md#主会话归组)见进阶参考。
+- 终审交付或明确结束编排时执行 `dispatch finish TASK_ID`。纯只读审查或分析任务交付结论后无需返工，或跨天切换话题留下过期未结案任务时，及时用 `dispatch finish ID [ID ...]` 收尾，也可先用 `dispatch finish --stale --older-than-days 3 --dry-run` 预演。仍待复核、返工或用户处理时保留在本次会话中。[会话筛选和接手规则](references/advanced.md#主会话归组)见进阶参考。
 - [`stats` 使用统计与工作树积压](references/advanced.md#查询与判读)。
 
 ## 派发前选择执行方式

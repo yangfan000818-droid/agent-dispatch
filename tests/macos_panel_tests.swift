@@ -375,6 +375,113 @@ private func testDecode(_ data: Data, _ reworkData: Data) throws {
               && future?.plan?.first?.commandsPassed == 2
               && future?.plan?.first?.stalled == true,
               "lost new optional step metadata")
+
+    // Stale open & finish eligibility rules.
+    let now = Date(timeIntervalSince1970: 1_767_100_000)
+    let iso = ISO8601DateFormatter()
+    let oldStamp = iso.string(from: now.addingTimeInterval(-4 * 86400))
+    let freshStamp = iso.string(from: now.addingTimeInterval(-2 * 86400))
+    let decoded = try Query.session("s1").decode(Data("""
+    {"session_id": "s1", "tasks": [
+        {"task_id": "stale-rej", "main_session_id": "s1", "title": "Old", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "需修改", "step": "OpenCode / 复核", "age": "4天前",
+         "updated_at": "\(oldStamp)", "finished": false, "attention_reason": "review_changes_requested"},
+        {"task_id": "fresh-rej", "main_session_id": "s1", "title": "New", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "需修改", "step": "OpenCode / 复核", "age": "2天前",
+         "updated_at": "\(freshStamp)", "finished": false, "attention_reason": "review_changes_requested"},
+        {"task_id": "old-wt", "main_session_id": "s1", "title": "WT", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "需修改", "step": "OpenCode / 复核", "age": "4天前",
+         "updated_at": "\(oldStamp)", "worktree_active": true, "finished": false,
+         "attention_reason": "review_changes_requested"},
+        {"task_id": "old-apply", "main_session_id": "s1", "title": "Apply", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "回灌待查", "step": "-", "age": "4天前",
+         "updated_at": "\(oldStamp)", "finished": false, "attention_reason": "apply_state=uncertain"},
+        {"task_id": "old-unexp", "main_session_id": "s1", "title": "RO", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "只读改动", "step": "-", "age": "4天前",
+         "updated_at": "\(oldStamp)", "finished": false, "attention_reason": "R1 review unexpected_edits"},
+        {"task_id": "old-stale-run", "main_session_id": "s1", "title": "Hung", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "久无心跳", "step": "-", "age": "4天前",
+         "updated_at": "\(oldStamp)", "finished": false, "attention_reason": "heartbeat_stale"},
+        {"task_id": "old-active", "main_session_id": "s1", "title": "Run", "project": "p", "source_cwd": "/p",
+         "group": "active", "status": "执行中", "step": "-", "age": "4天前",
+         "updated_at": "\(oldStamp)", "finished": false},
+        {"task_id": "native:old", "main_session_id": "s1", "title": "Nat", "project": "p", "source_cwd": "/p",
+         "group": "attention", "status": "久未更新", "step": "原生", "age": "4天前",
+         "updated_at": "\(oldStamp)", "finished": false}
+    ]}
+    """.utf8))
+    let byId = Dictionary(uniqueKeysWithValues: decoded.tasks.map { ($0.id, $0) })
+    try check(byId["stale-rej"]?.isStaleOpen(now: now) == true, "4d rejected task should be stale")
+    try check(byId["stale-rej"]?.canFinishFromPanel == true, "stale rejected task should be finishable")
+    try check(byId["stale-rej"]?.isSafeBatchFinish == true, "stale rejected task should be batch-finishable")
+    try check(byId["fresh-rej"]?.isStaleOpen(now: now) == false, "2d task should not be stale")
+    try check(byId["old-wt"]?.isStaleOpen(now: now) == true, "old worktree task should be stale")
+    try check(byId["old-wt"]?.canFinishFromPanel == true, "old worktree task should allow single finish")
+    try check(byId["old-wt"]?.isSafeBatchFinish == false, "old worktree task must be excluded from batch finish")
+    try check(byId["old-apply"]?.isStaleOpen(now: now) == false, "apply_state=uncertain must not fold")
+    try check(byId["old-apply"]?.isSafeBatchFinish == false, "apply_state=uncertain must not batch finish")
+    try check(byId["old-unexp"]?.isStaleOpen(now: now) == false, "unexpected_edits must not fold")
+    try check(byId["old-stale-run"]?.isStaleOpen(now: now) == false, "heartbeat_stale must not fold")
+    try check(byId["old-stale-run"]?.canFinishFromPanel == false, "heartbeat_stale must not finish")
+    try check(byId["old-active"]?.isStaleOpen(now: now) == false, "active task must not fold")
+    try check(byId["old-active"]?.canFinishFromPanel == false, "active task must not finish")
+    try check(byId["native:old"]?.canFinishFromPanel == false, "native task must not finish")
+}
+
+private actor FinishRecorder {
+    private(set) var calls: [[String]] = []
+    private var shouldFail = false
+    func setFail(_ value: Bool) { shouldFail = value }
+    func run(_ args: [String]) throws -> Data {
+        calls.append(args)
+        if shouldFail { throw PanelError.board }
+        return Data()
+    }
+}
+
+@MainActor
+private func testFinishAndStaleSection(_ data: Data) async throws {
+    let focus = Focus()
+    await focus.set(pane)
+    let recorder = FinishRecorder()
+    let ghostty = GhosttySession(paneProvider: { try await focus.read() }, cliRunner: { _ in throw PanelError.binding })
+    let store = PanelStore(ghostty: ghostty,
+                           cliRunner: { _ in data },
+                           writeRunner: { args in try await recorder.run(args) })
+    defer { store.stop() }
+    store.start()
+    try await eventually("initial board did not load") { store.board.sessionId == "panel-tests" }
+
+    // staleExpanded persists across stop/start within same session and resets on stop/session switch.
+    try check(!store.staleExpanded, "staleExpanded should start collapsed")
+    store.toggleStaleSection()
+    try check(store.staleExpanded, "toggleStaleSection did not expand")
+    store.stop()
+    try check(!store.staleExpanded, "stop() did not reset live staleExpanded")
+    store.start()
+    try await eventually("reopen did not restore staleExpanded") { store.staleExpanded }
+
+    // finish sends exact CLI args and clears finishing state on completion.
+    store.finish(taskIds: ["t1", "t2"], sessionId: "panel-tests", target: "__stale__")
+    try await eventually("finish did not complete") {
+        let count = await recorder.calls.count
+        return !store.finishing && count == 1
+    }
+    try check(await recorder.calls == [["finish", "--session", "panel-tests", "t1", "t2"]],
+              "unexpected finish CLI args")
+    try check(store.finishError == nil && store.finishErrorTarget == nil, "unexpected finish error")
+
+    // Failure surfaces finishError + finishErrorTarget.
+    await recorder.setFail(true)
+    store.finish(taskIds: ["t3"], sessionId: "panel-tests", target: "t3")
+    try await eventually("failed finish did not surface error") {
+        !store.finishing && store.finishError == .finishing && store.finishErrorTarget == "t3"
+    }
+
+    // Session switch clears staleExpanded and finishError.
+    store.select(.all)
+    try check(!store.staleExpanded && store.finishError == nil && store.finishErrorTarget == nil,
+              "select(.all) retained staleExpanded or finishError")
 }
 
 @main
@@ -388,6 +495,7 @@ private enum PanelTests {
             try await testBindings(data)
             try await testStore(data)
             try await testHistoryExpansion(data, reworkData)
+            try await testFinishAndStaleSection(data)
         } catch {
             FileHandle.standardError.write(Data("Panel test failed: \(error)\n".utf8))
             exit(1)

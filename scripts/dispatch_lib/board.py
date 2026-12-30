@@ -329,6 +329,8 @@ def _attention_round(task: dict, verify: dict, review: dict, stale: bool,
 
 def _round_issue(task: dict, record: dict, verify: dict, review: dict,
                  finalization: Optional[dict]) -> Optional[str]:
+    if record["status"] == "running":
+        return None
     audit = record.get("observation") or {}
     if audit.get("unexpected_edits"):
         return "unexpected_edits"
@@ -564,6 +566,8 @@ def _log_preview(folder: Path, record: dict) -> str:
 
 
 def _has_delivery_blocker(task: dict, record: dict) -> bool:
+    if record["status"] == "running":
+        return False
     audit = record.get("observation") or {}
     if audit.get("unexpected_edits"):
         return True
@@ -760,8 +764,6 @@ def _plan(task: dict, row: dict, finished: bool, now: Optional[datetime] = None,
                 item["commands_total"] = len(cmds)
                 item["commands_passed"] = sum(1 for cmd in cmds if cmd.get("outcome") == "PASS")
         result.append(item)
-    if not result and not finished and row["group"] != "attention":
-        result.append({"title": "开始执行", "status": "pending"})
     return result
 
 
@@ -781,6 +783,8 @@ def json_board(session_id: Optional[str], include_finished: bool = False, log_id
             finalization = meta["finalization"]
             runtime = meta["runtime"]
             is_stalled = bool(meta["stale"] or meta["quiet"] is not None)
+            if lifecycle._has_uncleaned_worktree(entry, task):
+                row["worktree_active"] = True
             if row["group"] == "attention":
                 att_round = _attention_round(
                     task, meta["verify"], meta["review"], meta["stale"], finalization, quiet=meta["quiet"],

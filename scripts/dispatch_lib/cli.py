@@ -79,10 +79,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_init.set_defaults(func=cmd_init)
 
     sp_attach = sub.add_parser("attach", help="Move a task to this main session and mark it active")
+    sp_attach.add_argument("task_id")
+    sp_attach.set_defaults(func=cmd_session)
     sp_finish = sub.add_parser("finish", help="End orchestration in this session, keeping task history")
-    for command in (sp_attach, sp_finish):
-        command.add_argument("task_id")
-        command.set_defaults(func=cmd_session)
+    sp_finish.add_argument("task_ids", nargs="*", metavar="TASK_ID",
+                           help="One or more task IDs to finish")
+    sp_finish.add_argument("--stale", action="store_true",
+                           help="Finish stale open tasks in this session without running rounds or active worktrees")
+    sp_finish.add_argument("--older-than-days", type=int, default=None,
+                           help="With --stale, only finish tasks untouched for at least N days (default: 3)")
+    sp_finish.add_argument("--dry-run", action="store_true",
+                           help="Preview what would be finished without changing task state")
+    sp_finish.set_defaults(func=cmd_session)
     sp_plan = sub.add_parser("plan", help="Replace the ordered steps of an active session task")
     sp_plan.add_argument("task_id")
     sp_plan.add_argument("--done", action="append", default=[], metavar="STEP", help="Completed step (repeatable)")

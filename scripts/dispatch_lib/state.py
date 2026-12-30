@@ -718,13 +718,14 @@ def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = Fa
         yield entry, state, supported
 
 
-def save_state(state: Dict[str, Any]) -> None:
+def save_state(state: Dict[str, Any], *, touch_updated_at: bool = True) -> None:
     validate_state(state, state["task_id"])
     root = get_state_root()
     ensure_dir_private(root)
     tdir = task_dir_for(state["task_id"])
     ensure_dir_private(tdir)
-    state["updated_at"] = utc_now()
+    if touch_updated_at or not state.get("updated_at"):
+        state["updated_at"] = utc_now()
     payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
     write_private_text(tdir / "state.json", payload)
 

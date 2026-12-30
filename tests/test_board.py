@@ -705,14 +705,20 @@ class TestBoard(DispatchTestBase):
         self.assertEqual((row["attention_round"], row["attention_reason"]), (4, "review_changes_requested"))
         self.assertEqual(row["rework"]["phase"], "history")
 
-        # Running round surfaces running_sec, running_stage, and per-step stalled flag
+        # Running round surfaces running_sec, running_stage, and per-step stalled flag without audit_incomplete
         self._run_init(self.repo, task_id="live")
         lv = state.load_state("live")
         lv["main_session_id"] = "session-a"
         running = dict(task_id="live", round=1, role="rework", agent="claude",
-                       started_at="2000-01-01T00:00:00Z", status="running", outcome=None, observation={})
+                       started_at="2000-01-01T00:00:00Z", status="running", outcome=None,
+                       observation={"audit_complete": False})
         lv["rounds"] = [running]
         state.save_state(lv)
+        progress.write(running, "agent_running", 30, stdout_bytes=0)
+        healthy, = [r for r in self.json_query("--session", "session-a", "--include-finished")["tasks"]
+                    if r["task_id"] == "live"]
+        self.assertEqual(healthy["plan"][0]["status"], "in_progress")
+        self.assertNotIn("issue", healthy["plan"][0])
         progress.write(running, "agent_running", 30, stdout_bytes=0, idle_sec=70)
         row, = [r for r in self.json_query("--session", "session-a", "--include-finished")["tasks"]
                 if r["task_id"] == "live"]
@@ -720,3 +726,22 @@ class TestBoard(DispatchTestBase):
         self.assertEqual(row["running_stage"], "agent_running")
         self.assertEqual(row["plan"][0]["stage"], "agent_running")
         self.assertTrue(row["plan"][0]["stalled"])
+        self.assertNotIn("issue", row["plan"][0])
+
+    def test_json_board_surfaces_worktree_active_only_when_uncleaned(self):
+        self._run_init(self.repo, task_id="wt-open")
+        wt = state.load_state("wt-open")
+        wt["main_session_id"] = "session-a"
+        wt["use_worktree"] = True
+        wt["worktree"] = dict(
+            path="/worktree", base_ref="HEAD", base_commit="a" * 40, repo_root=str(self.repo),
+            apply_state="pending", cleaned=False, applied=False,
+        )
+        state.save_state(wt)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertIs(row["worktree_active"], True)
+
+        wt["worktree"]["cleaned"] = True
+        state.save_state(wt)
+        cleaned, = self.json_query("--session", "session-a")["tasks"]
+        self.assertNotIn("worktree_active", cleaned)

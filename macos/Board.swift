@@ -17,6 +17,7 @@ enum PanelError: String, Error {
     case scripting = "读取分屏失败，请检查 Ghostty 版本和 macos-applescript 设置。"
     case board = "读取任务失败，请检查 Python 3 和任务目录。"
     case binding = "关联失败，请确认目标分屏仍在运行。"
+    case finishing = "结束编排失败，请确认任务未在运行且未被占用。"
 }
 
 actor GhosttySession {
@@ -200,6 +201,8 @@ struct BoardTask: Decodable, Identifiable, Equatable {
     let mainSessionId: String?
     let title, project, group, status, step, age: String
     let sourceCwd: String
+    let updatedAt: String?
+    let worktreeActive: Bool?
     let finished: Bool?
     let attentionReason: String?
     let attentionRound: Int?
@@ -212,10 +215,46 @@ struct BoardTask: Decodable, Identifiable, Equatable {
     let rework: ReworkInfo?
     let plan: [PlanStep]?
 
+    static let staleThresholdSeconds: TimeInterval = 3 * 24 * 3600
+
     var id: String { taskId }
     var repository: String {
         let name = (sourceCwd as NSString).lastPathComponent
         return name.isEmpty ? project : name
+    }
+
+    var updatedDate: Date? {
+        guard let raw = updatedAt, !raw.isEmpty else { return nil }
+        if let date = try? Date(raw, strategy: .iso8601) { return date }
+        return try? Date(raw, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+    }
+
+    var isNative: Bool { taskId.hasPrefix("native:") }
+
+    var isRunningAttention: Bool {
+        guard group == "attention", let reason = attentionReason else { return false }
+        return reason == "heartbeat_stale" || reason == "stale_running_round" || reason.hasPrefix("idle_")
+    }
+
+    var isHighRiskAttention: Bool {
+        guard group == "attention", let reason = attentionReason else { return false }
+        return isRunningAttention || reason.hasPrefix("apply_state=") || reason.contains("unexpected_edits")
+    }
+
+    func isStaleOpen(now: Date = Date()) -> Bool {
+        guard finished != true, group != "active", !isHighRiskAttention else { return false }
+        guard let date = updatedDate else { return false }
+        return now.timeIntervalSince(date) >= Self.staleThresholdSeconds
+    }
+
+    var canFinishFromPanel: Bool {
+        guard finished != true, !isNative, group != "active", !isRunningAttention else { return false }
+        guard let session = mainSessionId, !session.isEmpty else { return false }
+        return true
+    }
+
+    var isSafeBatchFinish: Bool {
+        canFinishFromPanel && worktreeActive != true && !isHighRiskAttention
     }
 }
 
@@ -441,16 +480,25 @@ final class PanelStore: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var expansion: [String: Bool] = [:]
     @Published private(set) var expandedHistory: Set<String> = []
+    @Published private(set) var staleExpanded = false
     @Published private(set) var bindingError: PanelError?
+    @Published private(set) var finishing = false
+    @Published private(set) var finishError: PanelError?
+    @Published private(set) var finishErrorTarget: String?
+    @Published var confirmingFinishTarget: String?
     @Published var search = ""
 
     var onPaneChange: (() -> Void)?
     private var openingPaneID: String?
     private var rememberedHistory: [String: Set<String>] = [:]
+    private var rememberedStaleExpanded: [String: Bool] = [:]
     private var permissionDeniedThisPresentation = false
     private var consecutiveFailures = 0
     private let ghostty: GhosttySession
     private let cliRunner: @Sendable ([String]) async throws -> Data
+    private let writeRunner: @Sendable ([String]) async throws -> Data
+    private var finishTail: Task<Void, Never>?
+    private var presentationToken: UInt64 = 0
     private var current: Query?
     private var probe: Task<Void, Never>?
     private var request: Task<Void, Never>?
@@ -458,9 +506,11 @@ final class PanelStore: ObservableObject {
     private var timer: Timer?
 
     init(ghostty: GhosttySession = GhosttySession(),
-         cliRunner: @escaping @Sendable ([String]) async throws -> Data = { try await DispatchCLI.run($0) }) {
+         cliRunner: (@Sendable ([String]) async throws -> Data)? = nil,
+         writeRunner: (@Sendable ([String]) async throws -> Data)? = nil) {
         self.ghostty = ghostty
-        self.cliRunner = cliRunner
+        self.cliRunner = cliRunner ?? { try await DispatchCLI.run($0) }
+        self.writeRunner = writeRunner ?? cliRunner ?? { try await DispatchCLI.run($0, waitForReapOnCancel: true) }
     }
 
     func start() {
@@ -492,13 +542,19 @@ final class PanelStore: ObservableObject {
     }
 
     private func clear(_ error: PanelError? = nil) {
+        presentationToken &+= 1
         cancelRequests()
         consecutiveFailures = 0
         current = nil
         if board != .empty { board = .empty }
         if !expansion.isEmpty { expansion.removeAll() }
         if !expandedHistory.isEmpty { expandedHistory.removeAll() }
+        if staleExpanded { staleExpanded = false }
         if bindingError != nil { bindingError = nil }
+        if finishing { finishing = false }
+        if finishError != nil { finishError = nil }
+        if finishErrorTarget != nil { finishErrorTarget = nil }
+        if confirmingFinishTarget != nil { confirmingFinishTarget = nil }
         if !search.isEmpty { search = "" }
         if problem != error { problem = error }
         if loading { loading = false }
@@ -514,6 +570,9 @@ final class PanelStore: ObservableObject {
 
     func toggle(_ id: String, expandedByDefault: Bool) {
         let expanded = !(expansion[id] ?? expandedByDefault)
+        if !expanded && confirmingFinishTarget == id {
+            confirmingFinishTarget = nil
+        }
         if scope == .all {
             expansion = expanded ? [id: true] : [:]
             if bindingError != nil { bindingError = nil }
@@ -535,6 +594,16 @@ final class PanelStore: ObservableObject {
             rememberedHistory.removeValue(forKey: key)
         } else {
             rememberedHistory[key] = expandedHistory
+        }
+    }
+
+    func toggleStaleSection() {
+        staleExpanded.toggle()
+        let key = currentHistoryKey
+        if staleExpanded {
+            rememberedStaleExpanded[key] = true
+        } else {
+            rememberedStaleExpanded.removeValue(forKey: key)
         }
     }
 
@@ -667,6 +736,41 @@ final class PanelStore: ObservableObject {
                 }
             }
         }
+        if wasEmpty && !staleExpanded {
+            if rememberedStaleExpanded[key] == true { staleExpanded = true }
+        } else if !sameSession && staleExpanded {
+            staleExpanded = false
+        }
+    }
+
+    func finish(taskIds: [String], sessionId: String, target: String) {
+        guard !taskIds.isEmpty, !sessionId.isEmpty, !finishing else { return }
+        confirmingFinishTarget = nil
+        finishing = true
+        finishError = nil
+        finishErrorTarget = nil
+        let token = presentationToken
+        let runner = writeRunner
+        let args = ["finish", "--session", sessionId] + taskIds
+        let previous = finishTail
+        let work = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
+            let succeeded: Bool
+            do {
+                _ = try await runner(args)
+                succeeded = true
+            } catch {
+                succeeded = false
+            }
+            guard let self, self.presentationToken == token else { return }
+            self.finishing = false
+            if !succeeded {
+                self.finishError = .finishing
+                self.finishErrorTarget = target
+            }
+            self.refresh(force: true)
+        }
+        finishTail = work
     }
 
     func bind(_ session: String) {
