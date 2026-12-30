@@ -209,7 +209,7 @@ class RoundRunner:
             "observation": {
                 "pre_snapshot": None, "post_snapshot": None, "coverage": "unknown",
                 "audit_complete": False, "touched_files": None, "out_of_scope_files": [],
-                "unexpected_edits": [],
+                "unexpected_edits": [], "audit_reasons": [],
             },
             "commands": [], "artifacts": {}, "warnings": [],
         }
@@ -316,6 +316,9 @@ class RoundRunner:
                 self._observe_changes()
             except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 self.warnings.append("post_snapshot_failed: " + state.redact_secrets(str(exc))[:1000])
+                observation = self.record["observation"]
+                observation["audit_reasons"] = list(dict.fromkeys(
+                    state.as_list(observation.get("audit_reasons")) + ["snapshot_failed"]))
                 if self.record["status"] in ("running", "completed"):
                     self._failure("audit")
             self.record.update(finished_at=state.utc_now(), duration_sec=round(time.monotonic() - started, 2))
@@ -343,12 +346,16 @@ class RoundRunner:
             self.warnings.append("out_of_scope_files: " + ", ".join(outside))
         if unexpected:
             self.warnings.append("unexpected_edits: " + ", ".join(unexpected))
-        self.record["observation"].update(
+        observation = self.record["observation"]
+        observation.update(
             coverage=delta["coverage"], hash_skipped=delta["hash_skipped"],
             audit_complete=(delta["coverage"] == "full" and not delta["hash_skipped"]
                             and self.record["status"] != "interrupted"), touched_files=touched,
             out_of_scope_files=outside, unexpected_edits=unexpected,
+            audit_reasons=delta.get("audit_reasons", []),
         )
+        if "file_limit" in delta:
+            observation["file_limit"] = delta["file_limit"]
 
     def _verify(self) -> None:
         commands = self.record["commands"]

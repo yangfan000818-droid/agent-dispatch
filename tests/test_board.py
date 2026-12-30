@@ -286,6 +286,184 @@ class TestBoard(DispatchTestBase):
     def json_query(self, *argv, width=300, height=24, tty=False):
         return json.loads(self.query("board", "--json", *argv, width=width, height=height, tty=tty))
 
+    def limited_worker(self, number=1):
+        return dict(round=number, role="work" if number == 1 else "rework", agent="claude",
+                    status="completed", outcome=None, exit_code=0, policy={"readonly": False},
+                    warnings=["permission_denials: 1", "File limit exceeded (2000)"],
+                    observation=dict(audit_complete=False, coverage="partial", hash_skipped=False,
+                                     pre_snapshot="pre.json", post_snapshot="post.json",
+                                     touched_files=[], unexpected_edits=[], out_of_scope_files=[]))
+
+    def test_finished_plan_and_retries_are_independent_of_acceptance(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        plan = [dict(title="检查", status="completed")]
+        task.update(main_session_id="s", session_finished_plan=plan)
+
+        def finished_row():
+            task["session_finished_round"] = len(task["rounds"])
+            state.save_state(task)
+            row, = self.json_query("--session", "s", "--include-finished")["tasks"]
+            self.assertEqual(row["plan"], plan)
+            return row
+
+        row = finished_row()
+        self.assertEqual((row["group"], row["status"]), ("idle", "已结束"))
+        self.assertNotIn("round_steps", row)
+        first = self.limited_worker()
+        task["rounds"].append(first)
+        row = finished_row()
+        self.assertEqual((row["group"], row["status"]), ("idle", "已执行"))
+        self.assertEqual(row["audit"], dict(level="limited", reasons=["file_limit_exceeded"],
+                                            affected_rounds=[1], file_limit=2000))
+        self.assertEqual(row["round_steps"][0]["status"], "completed")
+        self.assertNotIn("attention_reason", row)
+        self.assertIn("文件审计受限", self.query("board", "--details", "--include-finished"))
+        self.assertFalse(state.load_state("t1")["rounds"][0]["observation"]["audit_complete"])
+
+        retry = self.limited_worker(2)
+        retry.update(status="failed", outcome="ERROR", diagnosis={"kind": "upstream_429"}, exit_code=1)
+        task["rounds"].append(retry)
+        task["finalizations"] = [dict(round=2, decision="accepted", evidence=["manual"],
+                                      observation_sha256="a" * 64, unverified=[])]
+        row = finished_row()
+        self.assertEqual((row["status"], row["attention_round"], row["attention_reason"]),
+                         ("执行失败", 2, "upstream_429"))
+        task["rounds"].append(self.limited_worker(3))
+        row = finished_row()
+        self.assertEqual((row["status"], row["audit"]["affected_rounds"]), ("已执行", [1, 2, 3]))
+        self.assertEqual(row["execution"], dict(worker_rounds=3, failed_rounds=[2], exit_code=0))
+        self.assertEqual(row["round_steps"][1]["diagnosis_kind"], "upstream_429")
+        self.assertTrue(row["round_steps"][1]["superseded"])
+        self.assertEqual(row["round_steps"][2]["status"], "completed")
+        self.assertEqual(row["rework"]["count"], 2)
+        self.assertNotIn("attention_reason", row)
+
+        task["finalizations"][0]["round"] = 3
+        row = finished_row()
+        self.assertEqual((row["group"], row["status"]), ("passed", "终审通过"))
+        task["rounds"].append(dict(round=4, role="verify", status="completed", outcome="PASS",
+                                   observation={"audit_complete": True}))
+        row = finished_row()
+        self.assertEqual((row["group"], row["status"]), ("passed", "验证通过"))
+
+    def test_limited_audit_requires_only_confirmed_resource_reasons(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        for reason, coverage, skipped, expected in (
+            ("large_file_hash_skipped", "full", True, "limited"),
+            ("hash_budget_exceeded", "partial", True, "limited"),
+            ("read_failed", "partial", True, "incomplete"),
+            ("unrecognized", "partial", False, "incomplete"),
+        ):
+            record = self.limited_worker()
+            record["warnings"] = []
+            record["observation"].update(coverage=coverage, hash_skipped=skipped, audit_reasons=[reason])
+            task["rounds"] = [record]
+            state.save_state(task)
+            row, = self.json_query("--all")["tasks"]
+            self.assertEqual(row["audit"]["level"], expected, reason)
+
+        for role, readonly, change, warning in (
+            ("work", False, {"hash_skipped": True}, "Some content hashes unavailable; metadata alone"),
+            ("work", False, {"post_snapshot": None}, ""),
+            ("work", False, {"touched_files": None}, ""),
+            ("work", False, {"hash_skipped": None}, ""),
+            ("work", False, {"audit_reasons": ["file_limit_exceeded", "read_failed"]}, ""),
+            ("work", False, {}, "Cannot scan hidden: Permission denied"),
+            ("work", False, {}, "post_snapshot_failed: hidden"),
+            ("work", False, {}, "git HEAD changed during round"),
+            ("work", False, {}, "unrecognized warning"),
+            ("work", True, {}, ""),
+            ("review", False, {}, ""),
+            ("verify", True, {}, ""),
+        ):
+            record = self.limited_worker()
+            record.update(role=role, policy={"readonly": readonly})
+            record["observation"].update(change)
+            if warning:
+                record["warnings"].append(warning)
+            task["rounds"] = [record]
+            state.save_state(task)
+            row, = self.json_query("--all")["tasks"]
+            self.assertEqual((row["audit"]["level"], row["status"], row["attention_round"]),
+                             ("incomplete", "审计不全", 1), (role, change, warning))
+            self.assertNotIn("hidden", json.dumps(row))
+
+        for settings in (dict(baseline=dict(task["baseline"], is_git=True)),
+                         dict(git_isolated=dict(root=str(self.repo), dev=1, ino=1))):
+            state.save_state(dict(task, rounds=[self.limited_worker()], **settings))
+            row, = self.json_query("--all")["tasks"]
+            self.assertEqual(row["audit"]["level"], "incomplete")
+
+    def test_protocol_advisories_do_not_change_resource_only_audit(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        worker = self.limited_worker()
+        worker.update(agent="codex", warnings=[
+            "Codex emitted an intermediate error event", "Codex -o message exceeds size limit",
+            "Cannot read Codex -o message", "File limit exceeded (2000)",
+        ])
+        retry = self.limited_worker(2)
+        retry["warnings"].append("rework_resume_fallback: previous session missing; starting fresh")
+        retry["observation"].update(hash_skipped=True, audit_reasons=["large_file_hash_skipped"])
+        task["rounds"] = [worker, retry]
+        state.save_state(task)
+        row, = self.json_query("--all")["tasks"]
+        self.assertEqual((row["status"], row["audit"]["level"]), ("已返工", "limited"))
+        self.assertEqual(row["audit"]["reasons"], ["file_limit_exceeded", "large_file_hash_skipped"])
+
+        worker["warnings"].append("Cannot inspect file: Permission denied")
+        state.save_state(task)
+        row, = self.json_query("--all")["tasks"]
+        self.assertEqual((row["status"], row["attention_round"]), ("审计不全", 1))
+        self.assertIn("scan_failed", row["audit"]["reasons"])
+
+    def test_risk_and_running_are_independent_and_keep_the_blocking_round(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        task["main_session_id"] = "s"
+        task["rounds"] = [
+            self.limited_worker(),
+            dict(round=2, role="verify", status="completed", outcome="PASS",
+                 observation={"audit_complete": True, "unexpected_edits": ["private"]}),
+            dict(round=3, role="rework", status="running", outcome=None, observation={"audit_complete": False}),
+        ]
+        state.save_state(task)
+        row, = self.json_query("--session", "s", "--include-finished")["tasks"]
+        self.assertEqual((row["status"], row["attention_reason"], row["attention_round"]),
+                         ("只读改动", "R2 verify unexpected_edits", 2))
+        self.assertTrue(row["is_running"])
+        self.assertTrue(row["high_risk"])
+        self.assertEqual((row["audit"]["level"], row["audit"]["affected_rounds"]), ("blocked", [1, 2]))
+        self.assertEqual(row["plan"][-1]["status"], "in_progress")
+        self.assertNotIn("issue", row["plan"][-1])
+        self.assertIn("运行中 1    需关注 1", self.query("board"))
+
+    def test_failed_claude_uses_saved_denials_without_tool_inputs_or_logs(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        record = self.limited_worker()
+        denials = [dict(tool_name="Bash", tool_use_id=str(i), tool_input="private command") for i in range(18)]
+        for denial in denials[:4]:
+            denial["auto_mode_unchecked"] = "no_verdict"
+        record.update(status="failed", outcome="ERROR", error_kind="process", exit_code=1,
+                      permission_denials=denials, diagnosis={"kind": "process_failure", "advice": "private"})
+        task.update(main_session_id="s", rounds=[record], session_finished_round=1,
+                    session_finished_plan=[dict(title="实测", status="completed")])
+        state.save_state(task)
+        with mock.patch.object(board.diagnostics, "summarize_round_log", side_effect=AssertionError), \
+                mock.patch.object(board.diagnostics, "diagnose_failure", side_effect=AssertionError):
+            row, = self.json_query("--session", "s", "--include-finished")["tasks"]
+        self.assertEqual((row["status"], row["attention_reason"]), ("执行失败", "auto_mode_unchecked"))
+        self.assertEqual(row["execution"]["diagnosis"],
+                         dict(kind="auto_mode_unchecked", blocked_tool_count=4, blocked_tools={"Bash": 4}))
+        self.assertEqual(row["audit"]["level"], "limited")
+        self.assertEqual(row["round_steps"][0]["exit_code"], 1)
+        self.assertNotIn("private command", json.dumps(row))
+        self.assertNotIn("advice", json.dumps(row))
+        self.assertNotIn("permission_denials", json.dumps(row))
+
     def test_json_board_filters_sessions_in_same_directory(self):
         for task_id, session, stamp in (
             ("alpha", "session-a", "2026-01-01T00:00:01Z"),

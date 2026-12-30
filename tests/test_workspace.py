@@ -105,7 +105,8 @@ class TestWorkspace(DispatchTestBase):
         full = observe_workspace(self.root)
         (self.root / 'a').write_text('added')
         (self.root / 'b').write_text('updated')
-        for budget, limit in [('MAX_FILES', 2), ('MAX_HASH_TOTAL_BYTES', 12)]:
+        for budget, limit, budget_reason in [('MAX_FILES', 2, 'file_limit_exceeded'),
+                                             ('MAX_HASH_TOTAL_BYTES', 12, 'hash_budget_exceeded')]:
             with mock.patch.object(workspace, budget, limit):
                 partial = observe_workspace(self.root)
             self.assertEqual(partial['coverage'], 'partial')
@@ -120,6 +121,129 @@ class TestWorkspace(DispatchTestBase):
             self.assertEqual(reverse['added_files'], [])
             self.assertEqual(reverse['deleted_files'], ['a'])
             self.assertEqual(reverse['coverage'], 'partial')
+            self.assertEqual(forward['audit_reasons'], [budget_reason])
+            self.assertEqual(reverse['audit_reasons'], [budget_reason])
+
+    def test_plain_audit_reasons_distinguish_large_unreadable_and_special(self):
+        (self.root / 'large').write_text('0123456789')
+        (self.root / 'unreadable').write_text('abc')
+        os.mkfifo(self.root / 'pipe')
+        real_hash = workspace.sha256_file
+
+        def fake_hash(path, *, root=None):
+            return None if path.name == 'unreadable' else real_hash(path, root=root)
+
+        with mock.patch.object(workspace, 'MAX_HASH_FILE_BYTES', 5), \
+                mock.patch.object(workspace, 'sha256_file', side_effect=fake_hash):
+            snapshot = observe_workspace(self.root)
+        self.assertEqual(snapshot['coverage'], 'full')
+        self.assertTrue(snapshot['hash_skipped'])
+        self.assertCountEqual(snapshot['audit_reasons'],
+                              ['large_file_hash_skipped', 'read_failed', 'hash_unavailable'])
+        self.assertEqual(len(snapshot['audit_reasons']), 3)
+        self.assertNotIn('file_limit', snapshot)
+        for name in ('large', 'unreadable', 'pipe'):
+            self.assertTrue(snapshot['files'][name]['hash_skipped'])
+            self.assertIsNone(snapshot['files'][name]['sha256'])
+        self.assertEqual(snapshot['warnings'],
+                         ['Some content hashes unavailable; metadata alone cannot establish freshness.'])
+
+    def test_plain_file_limit_records_reason_value_and_legacy_snapshots(self):
+        for name in ('a', 'b', 'c'):
+            (self.root / name).write_text('x')
+        clean = observe_workspace(self.root)
+        self.assertNotIn('audit_reasons', clean)
+        self.assertNotIn('file_limit', clean)
+        with mock.patch.object(workspace, 'MAX_FILES', 2):
+            partial = observe_workspace(self.root)
+        self.assertEqual(partial['coverage'], 'partial')
+        self.assertFalse(partial['hash_skipped'])
+        self.assertEqual(partial['audit_reasons'], ['file_limit_exceeded'])
+        self.assertEqual(partial['file_limit'], 2)
+        self.assertIn('File limit exceeded (2)', partial['warnings'])
+        for before, after in ((clean, partial), (partial, clean), (partial, partial)):
+            delta = compare_snapshots(before, after)
+            self.assertEqual(delta['audit_reasons'], ['file_limit_exceeded'])
+            self.assertEqual(delta['file_limit'], 2)
+            self.assertEqual(delta['coverage'], 'partial')
+        self.assertEqual(snapshot_freshness(partial, partial), 'unknown')
+        clean_delta = compare_snapshots(clean, clean)
+        self.assertEqual(clean_delta['audit_reasons'], [])
+        self.assertNotIn('file_limit', clean_delta)
+        self.assertNotIn('audit_reasons', workspace.WorkspaceSnapshot.__required_keys__)
+        self.assertNotIn('file_limit', workspace.WorkspaceSnapshot.__required_keys__)
+
+    def test_plain_hash_budget_and_scan_failures_record_structured_reasons(self):
+        (self.root / 'a').write_text('abc')
+        (self.root / 'b').write_text('def')
+        with mock.patch.object(workspace, 'MAX_HASH_TOTAL_BYTES', 5):
+            budget = observe_workspace(self.root)
+        self.assertEqual(budget['coverage'], 'partial')
+        self.assertTrue(budget['hash_skipped'])
+        self.assertEqual(budget['audit_reasons'], ['hash_budget_exceeded'])
+        self.assertNotIn('file_limit', budget)
+        self.assertEqual(list(budget['files']), ['a'])
+        self.assertIn('Hash budget exceeded (5 bytes)', budget['warnings'])
+
+        (self.root / 'bad').write_text('bad')
+        (self.root / 'sub').mkdir()
+        (self.root / 'sub' / 'child').write_text('child')
+        iterdir, lstat = Path.iterdir, Path.lstat
+
+        def broken_iterdir(path):
+            if path.name == 'sub':
+                raise PermissionError('denied dir')
+            return iterdir(path)
+
+        def broken_lstat(path, *args, **kwargs):
+            if path.name == 'bad':
+                raise PermissionError('denied file')
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'iterdir', broken_iterdir), \
+                mock.patch.object(Path, 'lstat', broken_lstat):
+            scanned = observe_workspace(self.root)
+        self.assertEqual(scanned['coverage'], 'partial')
+        self.assertFalse(scanned['hash_skipped'])
+        self.assertEqual(scanned['audit_reasons'], ['scan_failed'])
+        self.assertEqual(sorted(scanned['files']), ['a', 'b'])
+        warnings = ' '.join(scanned['warnings'])
+        self.assertIn('Cannot inspect bad', warnings)
+        self.assertIn('Cannot scan', warnings)
+
+    def test_compare_snapshots_merges_reasons_dedupes_and_accepts_legacy_snapshots(self):
+        (self.root / 'large').write_text('0123456789')
+        (self.root / 'other').write_text('ab')
+        real_hash = workspace.sha256_file
+
+        def failing_hash(path, *, root=None):
+            return None if path.name == 'other' else real_hash(path, root=root)
+
+        with mock.patch.object(workspace, 'MAX_HASH_FILE_BYTES', 5):
+            before = observe_workspace(self.root)
+            with mock.patch.object(workspace, 'sha256_file', side_effect=failing_hash):
+                after = observe_workspace(self.root)
+        self.assertEqual(before['audit_reasons'], ['large_file_hash_skipped'])
+        self.assertCountEqual(after['audit_reasons'], ['large_file_hash_skipped', 'read_failed'])
+        for first, second in ((before, after), (after, before), (after, after)):
+            delta = compare_snapshots(first, second)
+            self.assertEqual(len(delta['audit_reasons']), 2)
+            self.assertCountEqual(delta['audit_reasons'],
+                                  ['large_file_hash_skipped', 'read_failed'])
+            self.assertNotIn('file_limit', delta)
+        legacy_before = {key: value for key, value in before.items() if key != 'audit_reasons'}
+        legacy_after = {key: value for key, value in after.items() if key != 'audit_reasons'}
+        self.assertEqual(compare_snapshots(legacy_before, legacy_after)['audit_reasons'], [])
+        malformed = dict(legacy_after, audit_reasons=[{}], file_limit='invalid')
+        delta = compare_snapshots(legacy_before, malformed)
+        self.assertEqual(delta['audit_reasons'], ['unknown'])
+        self.assertNotIn('file_limit', delta)
+        audited_path = self.tmp_path / 'audited.json'
+        legacy_path = self.tmp_path / 'legacy.json'
+        audited_path.write_text(json.dumps(before, ensure_ascii=False), encoding='utf-8')
+        legacy_path.write_text(json.dumps(legacy_before, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual(workspace.read_snapshot(str(audited_path)), before)
+        self.assertEqual(workspace.read_snapshot(str(legacy_path)), legacy_before)
 
     def test_plain_ignored_directories_symlinks_and_sensitive_preview(self):
         build = self.root / 'nested/build'

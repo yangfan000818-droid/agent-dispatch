@@ -41,39 +41,6 @@ private func formattedStage(_ stage: String?) -> String? {
     }
 }
 
-private func formattedDiagnostic(_ code: String) -> String {
-    switch code {
-    case "upstream_429": return "上游限流 429"
-    case "upstream_5xx": return "上游服务异常"
-    case "timeout_progress": return "有进展但超时"
-    case "timeout_no_progress": return "无进展超时"
-    case "protocol_failure": return "协议输出异常"
-    case "process_failure": return "进程执行失败"
-    case "timeout": return "执行超时"
-    case "interrupted": return "已中断"
-    case "rate_limit": return "触发限流"
-    case "schema": return "复核格式异常"
-    case "failed": return "执行失败"
-    default: return code
-    }
-}
-
-private func formattedIssue(_ issue: String) -> String {
-    switch issue {
-    case "unexpected_edits": return "只读改动"
-    case "audit_incomplete": return "审计不全"
-    case "interrupted": return "已中断"
-    case "zero_tests": return "零项测试"
-    case "output_incomplete": return "输出不全"
-    case "verdict_inconsistency": return "复核矛盾"
-    case "unverified": return "待补证"
-    case "evidence_missing": return "证据不足"
-    case "verify_stale": return "验证过期"
-    case "verify_unknown": return "证据不明"
-    default: return "待处理"
-    }
-}
-
 private func formattedTriggerReason(_ reason: String?, round: Int?) -> String? {
     guard let reason, !reason.isEmpty else { return nil }
     let prefix = round.map { "R\($0) " } ?? ""
@@ -91,10 +58,6 @@ private func formattedTriggerReason(_ reason: String?, round: Int?) -> String? {
 private extension BoardTask {
     var isFinished: Bool { finished == true }
     var reworkCount: Int { rework?.count ?? 0 }
-
-    var isRoundFlowTask: Bool {
-        plan?.contains(where: { $0.role != nil }) == true
-    }
 
     var isStalled: Bool {
         group == "attention" && (
@@ -119,20 +82,20 @@ private extension BoardTask {
     }
 
     var isReworkAwaitingCheck: Bool {
-        !isFinished && group != "attention" && group != "active"
-            && (rework?.phase == .awaitingCheck || status == "已返工")
+        !isFinished && group == "idle" && (rework?.phase == .awaitingCheck || status == "已返工")
     }
 
     var isInReworkCycle: Bool {
         !isFinished && (
-            isReworkRunning || isReworkStalled || isReworkAwaitingCheck
+            isReworkRunning || (isRunningNow && rework?.phase == .active)
+                || isReworkStalled || isReworkAwaitingCheck
                 || rework?.phase == .failed
                 || (isReworkRequested && reworkCount > 0)
         )
     }
 
     var priorityRank: Int {
-        if group == "active" { return 0 }
+        if isRunningNow { return 0 }
         if group == "attention" { return 1 }
         if isReworkAwaitingCheck { return 2 }
         if group == "idle" { return 3 }
@@ -176,6 +139,13 @@ private extension BoardTask {
         }
     }
 
+    var hasAcceptanceData: Bool {
+        [verify, review, finalization].contains { value in
+            guard let value else { return false }
+            return !value.isEmpty && value != "-"
+        }
+    }
+
     var formattedAttentionReason: String? {
         guard let reason = attentionReason, !reason.isEmpty else { return nil }
         let targetRound = attentionRound ?? (rework?.phase == .requested ? rework?.triggerRound : nil)
@@ -187,6 +157,8 @@ private extension BoardTask {
             return isFinished ? "\(roundPrefix)验证未通过" : "\(roundPrefix)验证未通过 · 待返工"
         case "verify_error":
             return "\(roundPrefix)验证出错"
+        case "review_error":
+            return "\(roundPrefix)复核出错"
         case "finalization_changes_requested":
             return isFinished ? "\(roundPrefix)终审未通过" : "\(roundPrefix)终审要求修改 · 待返工"
         case "review_blocked":
@@ -197,23 +169,64 @@ private extension BoardTask {
             return isReworkStalled ? "第 \(max(1, reworkCount)) 次返工久无心跳" : "运行久无心跳"
         case "stale_running_round":
             return "存在未结束的历史运行轮次"
+        case "auto_mode_unchecked":
+            let autoRound = attentionRound ?? execution?.failedRounds.last ?? round
+            let detail = DiagnosisInfo(kind: "auto_mode_unchecked",
+                                       blockedToolCount: execution?.diagnosis?.blockedToolCount,
+                                       blockedTools: execution?.diagnosis?.blockedTools)
+            return BoardText.diagnosisLine(detail, round: autoRound) ?? "自动审批未完成"
         default:
-            if reason.hasPrefix("idle_"), reason.hasSuffix("s") {
-                let seconds = reason.dropFirst(5).dropLast()
+            if reason.hasPrefix("idle_"), reason.hasSuffix("s"), let seconds = Int(reason.dropFirst(5).dropLast()) {
                 if isReworkStalled {
                     return "第 \(max(1, reworkCount)) 次返工已 \(seconds) 秒无输出"
                 }
                 return "已 \(seconds) 秒无输出"
             }
             if reason.hasPrefix("apply_state=") {
-                return "工作树回灌状态待查（\(reason.dropFirst("apply_state=".count))）"
+                switch reason.dropFirst("apply_state=".count) {
+                case "applying": return "工作树回灌进行中"
+                case "uncertain": return "工作树回灌状态待查"
+                default: return "工作树回灌状态待查"
+                }
             }
-            let readable = formattedDiagnostic(reason)
+            if let translated = BoardText.translateCompositeReason(
+                reason, diagnosis: execution?.diagnosis
+            ) {
+                return translated
+            }
+            if let readable = BoardText.diagnosis(reason) {
+                if !isFinished && rework?.phase == .failed {
+                    return "第 \(max(1, reworkCount)) 次返工异常（\(readable)）"
+                }
+                return readable
+            }
             if !isFinished && rework?.phase == .failed {
-                return "第 \(max(1, reworkCount)) 次返工异常（\(readable)）"
+                return "第 \(max(1, reworkCount)) 次返工异常（需要关注）"
             }
-            return readable
+            return "需要关注"
         }
+    }
+
+    var headerNotice: (text: String, tint: Color, isAlert: Bool)? {
+        let audit = effectiveAudit
+        if group == "attention", let reason = formattedAttentionReason {
+            if let audit, audit.level == .incomplete, status == "审计不全" {
+                return (BoardText.auditSummary(audit), .orange, true)
+            }
+            return (reason, .orange, true)
+        }
+        if highRisk == true {
+            return ("高风险改动 · 禁止批量归档", .orange, true)
+        }
+        if let audit {
+            if audit.level == .incomplete || audit.level == .blocked {
+                return (BoardText.auditSummary(audit), .orange, true)
+            }
+            if audit.level == .limited {
+                return (BoardText.auditSummary(audit), .secondary, false)
+            }
+        }
+        return nil
     }
 }
 
@@ -322,7 +335,7 @@ struct PanelView: View {
         let open = visible.filter { !$0.isFinished }
         let stale = open.filter { $0.isStaleOpen(now: now) }
         let freshOpen = open.filter { !$0.isStaleOpen(now: now) }
-        let running = freshOpen.filter { $0.group == "active" }
+        let running = freshOpen.filter(\.isRunningNow)
         let reworkActive = freshOpen.filter(\.isInReworkCycle)
         let current = freshOpen.enumerated().sorted { lhs, rhs in
             let leftRank = lhs.element.priorityRank
@@ -461,7 +474,8 @@ struct PanelView: View {
     }
 
     private func card(_ task: BoardTask, showPlan: Bool, isStale: Bool) -> some View {
-        let expandedByDefault = store.scope != .all && showPlan && task.plan?.isEmpty == false
+        let expandedByDefault = store.scope != .all && showPlan
+            && (task.plan?.isEmpty == false || task.roundSteps?.isEmpty == false)
         let expanded = store.expansion[task.id] ?? expandedByDefault
         return TaskCard(task: task, store: store, expandedByDefault: expandedByDefault,
                         expanded: expanded, historyExpanded: store.expandedHistory.contains(task.id),
@@ -508,9 +522,6 @@ private struct TaskFlow: View, Equatable {
     let rework: ReworkInfo?
     let taskGroup: String
     let taskStep: String
-    let verify: String?
-    let review: String?
-    let finalization: String?
     let runningSec: Int?
     let runningStage: String?
     let banner: (icon: String, tint: Color, text: String)?
@@ -521,8 +532,7 @@ private struct TaskFlow: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.taskId == rhs.taskId && lhs.store === rhs.store && lhs.steps == rhs.steps
             && lhs.rework == rhs.rework && lhs.taskGroup == rhs.taskGroup
-            && lhs.taskStep == rhs.taskStep && lhs.verify == rhs.verify
-            && lhs.review == rhs.review && lhs.finalization == rhs.finalization
+            && lhs.taskStep == rhs.taskStep
             && lhs.runningSec == rhs.runningSec && lhs.runningStage == rhs.runningStage
             && lhs.banner?.text == rhs.banner?.text && lhs.banner?.icon == rhs.banner?.icon
             && lhs.finished == rhs.finished && lhs.historyExpanded == rhs.historyExpanded
@@ -544,11 +554,7 @@ private struct TaskFlow: View, Equatable {
             let stageText = formattedStage(runningStage) ?? "运行中"
             return "\(taskStep) · \(stageText) \(formatDuration(runningSec))"
         }
-        var parts: [String] = []
-        if let v = verify, v != "-" { parts.append("验证 \(v)") }
-        if let r = review, r != "-" { parts.append("复核 \(r)") }
-        if let f = finalization, f != "-" { parts.append("终审 \(f)") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        return nil
     }
 
     private struct FoldPlan {
@@ -704,6 +710,27 @@ private struct TaskFlow: View, Equatable {
             if finished { return .primary.opacity(0.88) }
             return .primary
         }()
+        let statusLabel = step.resolvedLabel(isNext: nextPending == index,
+                                             isReworkHighlight: isReworkHighlight,
+                                             isPlanReworkRequested: isPlanReworkRequested,
+                                             finished: finished)
+        let stepExtras: [String] = {
+            var parts: [String] = []
+            if let kind = step.diagnosisKind, !kind.isEmpty,
+               let text = BoardText.diagnosis(kind), text != statusLabel {
+                parts.append(text)
+            }
+            if let code = step.exitCode, code != 0 {
+                parts.append("退出码 \(code)")
+            }
+            if let raw = step.auditLevel, !raw.isEmpty {
+                let level = AuditInfo.Level(rawValue: raw) ?? .unknown
+                if level == .limited || (level == .incomplete && step.issue != "audit_incomplete") {
+                    parts.append(BoardText.auditLevel(level))
+                }
+            }
+            return parts
+        }()
 
         HStack(alignment: .center, spacing: 8) {
             Image(systemName: step.resolvedSymbol(isReworkHighlight: isReworkHighlight,
@@ -729,6 +756,12 @@ private struct TaskFlow: View, Equatable {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                if !stepExtras.isEmpty {
+                    Text(stepExtras.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 4)
             HStack(spacing: 5) {
@@ -738,10 +771,7 @@ private struct TaskFlow: View, Equatable {
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
-                Text(step.resolvedLabel(isNext: nextPending == index,
-                                        isReworkHighlight: isReworkHighlight,
-                                        isPlanReworkRequested: isPlanReworkRequested,
-                                        finished: finished))
+                Text(statusLabel)
                     .font(.caption.weight(isHighlighted ? .medium : .regular))
                     .foregroundStyle(step.resolvedLabelColor(stepTint: stepTint, finished: finished,
                                                                isHighlighted: isHighlighted))
@@ -883,6 +913,7 @@ private extension PlanStep {
     func resolvedTint(isReworkHighlight: Bool, finished: Bool) -> Color {
         if isReworkHighlight { return .indigo }
         if superseded == true { return .secondary }
+        if status == .completed && role != "verify" && role != "review" { return .secondary }
         if finished {
             switch status {
             case .completed: return .green.opacity(0.65)
@@ -924,7 +955,7 @@ private extension PlanStep {
             }
         }
         if issue == "unexpected_edits" {
-            return formattedIssue("unexpected_edits")
+            return "只读改动"
         }
         if status == .attention {
             if isPlanReworkRequested { return "待返工" }
@@ -941,7 +972,7 @@ private extension PlanStep {
             }
             if outcome == "BLOCKED" { return "受阻" }
             if outcome == "ERROR" { return "出错" }
-            if let issue { return formattedIssue(issue) }
+            if let issue { return BoardText.diagnosis(issue) ?? "待处理" }
             return "待处理"
         }
         switch status {
@@ -1045,7 +1076,9 @@ private struct TaskCard: View, Equatable {
     }
 
     private var canExpand: Bool {
-        task.plan?.isEmpty == false || session != nil || (isStale && task.canFinishFromPanel)
+        task.plan?.isEmpty == false || task.roundSteps?.isEmpty == false
+            || task.audit != nil || task.execution != nil
+            || session != nil || (isStale && task.canFinishFromPanel)
     }
 
     private var reworkCountColor: Color {
@@ -1053,11 +1086,91 @@ private struct TaskCard: View, Equatable {
         return task.reworkCount >= 2 ? .orange : .indigo
     }
 
+    private var hasFlow: Bool { !primarySteps.isEmpty }
+
+    private var primarySteps: [PlanStep] {
+        if let plan = task.plan, !plan.isEmpty { return plan }
+        return task.roundSteps ?? []
+    }
+
+    private var isCustomPlan: Bool {
+        guard let plan = task.plan, !plan.isEmpty else { return false }
+        return !plan.contains { $0.role != nil }
+    }
+
+    private var showsSummary: Bool {
+        (task.round ?? 0) > 0 || task.execution != nil || task.audit != nil
+            || task.roundSteps?.isEmpty == false || task.hasAcceptanceData
+    }
+
+    private var executionSummary: String {
+        var parts: [String] = []
+        if let execution = task.execution {
+            parts.append(execution.workerRounds > 0 ? "共 \(execution.workerRounds) 轮" : "无执行记录")
+            if !execution.failedRounds.isEmpty {
+                parts.append("失败轮次 " + execution.failedRounds.map { "R\($0)" }.joined(separator: "、"))
+            }
+            if let exitCode = execution.exitCode {
+                parts.append("最近退出码 \(exitCode)")
+            }
+            if let diagnosis = execution.diagnosis, let line = BoardText.diagnosisLine(diagnosis) {
+                parts.append(line)
+            }
+        } else if let round = task.round, round > 0 {
+            parts.append("轮数 \(round)")
+        }
+        return parts.isEmpty ? "无执行记录" : parts.joined(separator: " · ")
+    }
+
+    private var acceptanceSummary: String {
+        var parts: [String] = []
+        if let v = BoardText.checkResult(task.verify) { parts.append("验证 \(v)") }
+        if let r = BoardText.checkResult(task.review) { parts.append("复核 \(r)") }
+        if let f = BoardText.checkResult(task.finalization) { parts.append("终审 \(f)") }
+        return parts.isEmpty ? "无验收记录" : parts.joined(separator: " · ")
+    }
+
+    private func summaryRow(_ label: String, _ value: String, tint: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .leading)
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var summaryBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            summaryRow("执行", executionSummary, tint: .primary.opacity(0.82))
+            if let audit = task.effectiveAudit {
+                let alert = audit.level == .incomplete || audit.level == .blocked
+                summaryRow("文件审计", BoardText.auditSummary(audit, includeRounds: true, showLabel: false),
+                           tint: alert ? .orange : .secondary)
+            }
+            summaryRow("验收", acceptanceSummary, tint: .primary.opacity(0.82))
+        }
+    }
+
+    private func flow(_ steps: [PlanStep], showBanner: Bool = true) -> some View {
+        TaskFlow(taskId: task.id, store: store, steps: steps, rework: task.rework,
+                 taskGroup: task.group, taskStep: task.step,
+                 runningSec: task.runningSec, runningStage: task.runningStage,
+                 banner: showBanner ? task.flowBannerContent : nil, finished: task.isFinished,
+                 historyExpanded: historyExpanded)
+            .equatable()
+    }
+
     private var header: some View {
         let banner = task.flowBannerContent
-        let hideHeaderReason = expanded && banner != nil && (
-            task.rework?.phase == .requested || task.rework?.phase == .failed || task.isStalled
-        )
+        let repeatsSummary = (task.status == "审计不全" && task.effectiveAudit != nil)
+            || (task.execution?.diagnosis != nil && task.execution?.diagnosis?.kind == task.attentionReason)
+        let repeatsBanner = banner != nil && (task.rework?.phase == .requested || task.isStalled)
+        let hideHeaderReason = expanded && (repeatsSummary || repeatsBanner)
         return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(task.title)
@@ -1065,11 +1178,22 @@ private struct TaskCard: View, Equatable {
                     .foregroundStyle(task.isFinished ? Color.primary.opacity(0.9) : Color.primary)
                     .multilineTextAlignment(.leading)
                     .lineLimit(expanded || !canExpand ? nil : 2)
+                    .minimumScaleFactor(0.9)
                 Spacer(minLength: 0)
                 statusBadge
             }
             HStack(spacing: 6) {
                 Text(task.repository).truncationMode(.middle).help(task.sourceCwd)
+                if task.isRunningNow && task.group != "active" {
+                    Text("·")
+                    HStack(spacing: 3) {
+                        Circle().fill(Color.teal).frame(width: 5, height: 5)
+                        Text("运行中")
+                    }
+                    .foregroundStyle(.teal)
+                    .layoutPriority(1)
+                    .accessibilityElement(children: .combine)
+                }
                 if task.reworkCount > 0 {
                     Text("·")
                     HStack(spacing: 2) {
@@ -1090,13 +1214,18 @@ private struct TaskCard: View, Equatable {
                     Text("·")
                     if task.isRoundFlowTask {
                         Text("\(task.round ?? steps.count) 轮").monospacedDigit().layoutPriority(1)
-                    } else if task.reworkCount > 0 {
-                        Text("\(steps.lazy.filter { $0.status == .completed }.count)/\(steps.count) 步")
-                            .monospacedDigit().layoutPriority(1)
                     } else {
-                        Text("\(steps.lazy.filter { $0.status == .completed }.count)/\(steps.count) 步已完成")
+                        Text("计划 \(steps.lazy.filter { $0.status == .completed }.count)/\(steps.count)")
                             .monospacedDigit().layoutPriority(1)
+                        let rounds = task.roundSteps?.count ?? task.round ?? 0
+                        if rounds > 0 {
+                            Text("·")
+                            Text("\(rounds) 轮").monospacedDigit().layoutPriority(1)
+                        }
                     }
+                } else if let roundSteps = task.roundSteps, !roundSteps.isEmpty {
+                    Text("·")
+                    Text("\(task.round ?? roundSteps.count) 轮").monospacedDigit().layoutPriority(1)
                 } else if task.step != "-" {
                     Text("·")
                     Text(task.step).layoutPriority(1)
@@ -1110,15 +1239,15 @@ private struct TaskCard: View, Equatable {
                 }
             }
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            if !hideHeaderReason, task.group == "attention", let reason = task.formattedAttentionReason {
+            if let notice = task.headerNotice, !(notice.isAlert ? hideHeaderReason : expanded) {
                 HStack(spacing: 5) {
-                    Circle().fill(Color.orange.opacity(task.isFinished ? 0.7 : 1))
+                    Circle().fill(notice.tint.opacity(task.isFinished ? 0.7 : 1))
                         .frame(width: 5, height: 5)
                         .accessibilityHidden(true)
-                    Text(reason)
+                    Text(notice.text)
                         .font(.caption)
-                        .foregroundStyle(.primary.opacity(0.85))
-                        .lineLimit(1).truncationMode(.tail)
+                        .foregroundStyle(notice.isAlert ? Color.primary.opacity(0.85) : Color.secondary)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -1152,18 +1281,25 @@ private struct TaskCard: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if expanded, let steps = task.plan, !steps.isEmpty {
+            if expanded && showsSummary {
                 Divider()
-                TaskFlow(taskId: task.id, store: store, steps: steps, rework: task.rework,
-                         taskGroup: task.group, taskStep: task.step,
-                         verify: task.verify, review: task.review, finalization: task.finalization,
-                         runningSec: task.runningSec, runningStage: task.runningStage,
-                         banner: task.flowBannerContent, finished: task.isFinished,
-                         historyExpanded: historyExpanded)
-                    .equatable()
+                summaryBlock
+            }
+            if expanded && hasFlow {
+                Divider()
+                if isCustomPlan, let plan = task.plan, let rounds = task.roundSteps, !rounds.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("计划").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        flow(plan, showBanner: false)
+                        Text("实际轮次").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        flow(rounds)
+                    }
+                } else {
+                    flow(primarySteps)
+                }
             }
             if expanded && task.canFinishFromPanel, let sid = task.mainSessionId {
-                if task.plan?.isEmpty != false && session == nil {
+                if !showsSummary && !hasFlow && session == nil {
                     Divider()
                 }
                 if confirmingFinish {

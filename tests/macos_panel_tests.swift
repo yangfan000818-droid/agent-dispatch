@@ -428,6 +428,197 @@ private func testDecode(_ data: Data, _ reworkData: Data) throws {
     try check(byId["native:old"]?.canFinishFromPanel == false, "native task must not finish")
 }
 
+private func testNewBoardSchema() throws {
+    let now = Date(timeIntervalSince1970: 1_767_100_000)
+    let iso = ISO8601DateFormatter()
+    let oldStamp = iso.string(from: now.addingTimeInterval(-4 * 86400))
+    let board = try Query.session("s1").decode(Data("""
+    {"session_id": "s1", "tasks": [
+        {"task_id": "limited", "main_session_id": "s1", "title": "Limited", "project": "p",
+         "source_cwd": "/p", "group": "idle", "status": "已执行", "step": "Claude / 执行",
+         "age": "1秒前", "finished": false, "is_running": false, "high_risk": false,
+         "verify": "通过", "review": "-", "finalization": "-", "round": 1,
+         "audit": {"level": "limited", "reasons": ["file_limit_exceeded"],
+                   "affected_rounds": [1], "file_limit": 2000},
+         "execution": {"worker_rounds": 1, "failed_rounds": [], "exit_code": 0},
+         "plan": [{"title": "Inspect", "status": "completed"}, {"title": "Deliver", "status": "completed"}],
+         "round_steps": [{"title": "执行 · Claude", "status": "completed", "round": 1, "role": "work",
+                          "exit_code": 0, "audit_level": "limited"}]},
+        {"task_id": "auto-mode", "main_session_id": "s1", "title": "mxxy", "project": "p",
+         "source_cwd": "/p", "group": "attention", "status": "执行失败", "step": "Claude / 执行",
+         "age": "1秒前", "finished": false, "is_running": false, "high_risk": true,
+         "attention_reason": "auto_mode_unchecked", "attention_round": 1, "round": 1,
+         "audit": {"level": "incomplete", "reasons": ["hash_unavailable"], "affected_rounds": [1]},
+         "execution": {"worker_rounds": 1, "failed_rounds": [1], "exit_code": 1,
+                       "diagnosis": {"kind": "auto_mode_unchecked", "blocked_tool_count": 4,
+                                     "blocked_tools": {"Bash": 4}}},
+         "round_steps": [{"title": "执行 · Claude", "status": "attention", "round": 1, "role": "work",
+                          "outcome": "ERROR", "diagnosis_kind": "auto_mode_unchecked", "exit_code": 1,
+                          "audit_level": "incomplete"}]},
+        {"task_id": "running-risk", "main_session_id": "s1", "title": "RunningRisk", "project": "p",
+         "source_cwd": "/p", "group": "attention", "status": "只读改动", "step": "Claude / 执行",
+         "age": "4天前", "updated_at": "\(oldStamp)", "finished": false, "is_running": true,
+         "high_risk": true, "attention_reason": "R1 work unexpected_edits", "attention_round": 1, "round": 1},
+        {"task_id": "running-idle", "main_session_id": "s1", "title": "RunningIdle", "project": "p",
+         "source_cwd": "/p", "group": "idle", "status": "已执行", "step": "Claude / 执行",
+         "age": "4天前", "updated_at": "\(oldStamp)", "finished": false, "is_running": true, "high_risk": false},
+        {"task_id": "high-idle", "main_session_id": "s1", "title": "HighIdle", "project": "p",
+         "source_cwd": "/p", "group": "idle", "status": "已执行", "step": "Claude / 执行",
+         "age": "4天前", "updated_at": "\(oldStamp)", "finished": false, "is_running": false, "high_risk": true},
+        {"task_id": "future", "main_session_id": "s1", "title": "Future", "project": "p",
+         "source_cwd": "/p", "group": "idle", "status": "已执行", "step": "-",
+         "age": "1秒前", "finished": false, "is_running": false, "high_risk": false, "round": 2,
+         "audit": {"level": "future_level", "reasons": ["future_reason", "unknown"],
+                   "affected_rounds": []},
+         "execution": {"worker_rounds": 2, "failed_rounds": [2],
+                       "diagnosis": {"kind": "future_kind"}},
+         "plan": [{"title": "Plan", "status": "completed"}],
+         "round_steps": [{"title": "执行 · Claude", "status": "completed", "round": 1, "role": "work"},
+                         {"title": "执行 · Claude", "status": "attention", "round": 2, "role": "work",
+                          "diagnosis_kind": "future_kind", "exit_code": 2, "audit_level": "future_level"}]},
+        {"task_id": "old-active", "main_session_id": "s1", "title": "OldActive", "project": "p",
+         "source_cwd": "/p", "group": "active", "status": "执行中", "step": "-",
+         "age": "4天前", "updated_at": "\(oldStamp)", "finished": false},
+        {"task_id": "old-unexp", "main_session_id": "s1", "title": "OldUnexp", "project": "p",
+         "source_cwd": "/p", "group": "attention", "status": "只读改动", "step": "-",
+         "age": "4天前", "updated_at": "\(oldStamp)", "finished": false,
+         "attention_reason": "R1 review unexpected_edits"}
+    ]}
+    """.utf8))
+    let byId = Dictionary(uniqueKeysWithValues: board.tasks.map { ($0.id, $0) })
+
+    // Old JSON: fall back to active group, keep existing protections, no new fields.
+    let oldActive = byId["old-active"]
+    try check(oldActive?.isRunningNow == true, "old active task should count as running")
+    try check(oldActive?.canFinishFromPanel == false, "old active task must not finish")
+    try check(oldActive?.isStaleOpen(now: now) == false, "old active task must not fold")
+    try check(oldActive?.audit == nil && oldActive?.execution == nil && oldActive?.roundSteps == nil,
+              "old JSON should leave new fields empty")
+    try check(oldActive?.hasHighRisk == false, "old JSON without risk must not be high risk")
+    try check(byId["old-unexp"]?.hasHighRisk == true, "old unexpected_edits should remain high risk")
+    try check(byId["old-unexp"]?.isSafeBatchFinish == false, "old unexpected_edits must not batch finish")
+
+    // Resource-limited audit is a normal idle task with a Chinese auxiliary summary.
+    guard let limited = byId["limited"], let limitedAudit = limited.audit else {
+        throw Failure("missing limited audit fixture")
+    }
+    try check(limited.isRunningNow == false && limited.canFinishFromPanel == true,
+              "limited audit idle task should stay finishable")
+    try check(limited.isSafeBatchFinish == true, "limited audit idle task should be batch-finishable")
+    try check(limitedAudit.level == .limited && limitedAudit.fileLimit == 2000
+              && limitedAudit.reasons == ["file_limit_exceeded"] && limitedAudit.affectedRounds == [1],
+              "wrong limited audit decode")
+    try check(BoardText.auditSummary(limitedAudit) == "文件审计受限 · 扫描上限 2000 个文件",
+              "wrong limited audit text: \(BoardText.auditSummary(limitedAudit))")
+    try check(BoardText.auditSummary(limitedAudit, includeRounds: true)
+              == "文件审计受限 · 扫描上限 2000 个文件 · 影响 R1", "wrong limited audit round text")
+    try check(limited.isRoundFlowTask == false && limited.plan?.count == 2
+              && limited.roundSteps?.count == 1, "plan and round_steps should coexist")
+    try check(limited.roundSteps?.first?.exitCode == 0 && limited.roundSteps?.first?.auditLevel == "limited",
+              "lost round step metadata")
+    try check(limited.execution == ExecutionInfo(workerRounds: 1, failedRounds: [], exitCode: 0),
+              "wrong limited execution decode")
+
+    // Diagnosis with blocked tools and incomplete audit.
+    guard let auto = byId["auto-mode"], let autoAudit = auto.audit,
+          let autoDiag = auto.execution?.diagnosis else { throw Failure("missing auto-mode fixture") }
+    try check(autoDiag.kind == "auto_mode_unchecked" && autoDiag.blockedToolCount == 4
+              && autoDiag.blockedTools == ["Bash": 4], "wrong blocked tool decode")
+    try check(BoardText.diagnosisLine(autoDiag, round: 1) == "R1 自动审批未完成 · 4 次 Bash 调用未执行",
+              "wrong auto-mode text: \(String(describing: BoardText.diagnosisLine(autoDiag, round: 1)))")
+    try check(BoardText.diagnosisLine(autoDiag) == "自动审批未完成 · 4 次 Bash 调用未执行",
+              "wrong execution-row auto-mode text")
+    try check(autoAudit.level == .incomplete
+              && BoardText.auditSummary(autoAudit) == "文件审计不全 · 部分文件缺少哈希，原因未确认",
+              "wrong incomplete audit text")
+    try check(auto.execution?.exitCode == 1 && auto.execution?.failedRounds == [1],
+              "lost execution failure metadata")
+    try check(auto.roundSteps?.first?.diagnosisKind == "auto_mode_unchecked"
+              && auto.roundSteps?.first?.exitCode == 1
+              && auto.roundSteps?.first?.auditLevel == "incomplete", "lost step diagnosis metadata")
+    try check(auto.hasHighRisk == true && auto.canFinishFromPanel == true
+              && auto.isSafeBatchFinish == false, "high_risk must block batch archive only")
+
+    // Running with historical risk: counted as running, cannot finish or archive.
+    let runningRisk = byId["running-risk"]
+    try check(runningRisk?.isRunningNow == true, "is_running task must count as running")
+    try check(runningRisk?.hasHighRisk == true, "running task should keep historical risk")
+    try check(runningRisk?.canFinishFromPanel == false, "running task must not finish")
+    try check(runningRisk?.isSafeBatchFinish == false, "running task must not batch finish")
+    try check(runningRisk?.isStaleOpen(now: now) == false, "running task must not fold")
+
+    // is_running overrides normal idle grouping for running count and finish guards.
+    let runningIdle = byId["running-idle"]
+    try check(runningIdle?.isRunningNow == true, "idle group with is_running should count as running")
+    try check(runningIdle?.canFinishFromPanel == false, "running idle task must not finish")
+    try check(runningIdle?.isSafeBatchFinish == false, "running idle task must not batch finish")
+    try check(runningIdle?.isStaleOpen(now: now) == false, "running idle task must not fold")
+
+    // high_risk alone blocks batch archive and stale folding, not single finish.
+    let highIdle = byId["high-idle"]
+    try check(highIdle?.hasHighRisk == true && highIdle?.isRunningNow == false,
+              "wrong high-risk idle flags")
+    try check(highIdle?.canFinishFromPanel == true, "high-risk idle task should allow single finish")
+    try check(highIdle?.isSafeBatchFinish == false, "high-risk task must not batch finish")
+    try check(highIdle?.isStaleOpen(now: now) == false, "high-risk task must not fold into batch section")
+
+    // Future enum values and reasons fall back safely without raw English codes.
+    guard let future = byId["future"], let futureAudit = future.audit else {
+        throw Failure("missing future fixture")
+    }
+    try check(futureAudit.level == .unknown, "unknown audit level should fall back")
+    try check(BoardText.auditSummary(futureAudit) == "文件审计状态未知 · 其他原因、未知原因",
+              "wrong unknown audit text: \(BoardText.auditSummary(futureAudit))")
+    guard let futureDiagnosis = future.execution?.diagnosis else { throw Failure("missing future diagnosis") }
+    try check(BoardText.diagnosisLine(futureDiagnosis, round: 2) == "R2 执行异常",
+              "unknown diagnosis should fall back safely")
+    try check(future.plan?.count == 1 && future.roundSteps?.count == 2 && future.isRoundFlowTask == false,
+              "custom plan and rounds should coexist for future fixture")
+    try check(future.roundSteps?.last?.exitCode == 2 && future.roundSteps?.last?.auditLevel == "future_level",
+              "unknown per-round metadata should decode")
+
+    // Composite reasons in both English and Chinese.
+    try check(BoardText.translateCompositeReason("R1 work audit_incomplete") == "R1 执行审计不全",
+              "wrong English audit_incomplete translation")
+    try check(BoardText.translateCompositeReason("R1 执行 审计不全") == "R1 执行审计不全",
+              "wrong Chinese audit_incomplete translation")
+    try check(BoardText.translateCompositeReason("R1 执行审计不全") == "R1 执行审计不全",
+              "wrong joined Chinese audit_incomplete translation")
+    try check(BoardText.translateCompositeReason("R1 work unexpected_edits") == "R1 执行只读改动",
+              "wrong unexpected_edits translation")
+    try check(BoardText.translateCompositeReason("R2 review UNVERIFIED") == "R2 复核待补证",
+              "wrong UNVERIFIED translation")
+    try check(BoardText.translateCompositeReason("R1 verify output_complete=false") == "R1 验证输出不全",
+              "wrong output_complete translation")
+    try check(BoardText.translateCompositeReason("verify R1 freshness: stale") == "R1 验证证据过期",
+              "wrong freshness translation")
+    try check(BoardText.translateCompositeReason("R1 work auto_mode_unchecked", diagnosis: autoDiag)
+              == "R1 自动审批未完成 · 4 次 Bash 调用未执行",
+              "wrong composite auto_mode translation")
+    try check(BoardText.translateCompositeReason("R1 work future_code") == nil,
+              "unknown composite must not leak raw code")
+    try check(BoardText.translateCompositeReason("R1 work finished", diagnosis: autoDiag) == nil,
+              "unknown reason must not take the diagnosis of another round")
+    try check(BoardText.checkResult("accepted 补证2") == "通过 补证2"
+              && BoardText.checkResult("changes_requested 补证1") == "需修改 补证1"
+              && BoardText.checkResult("BLOCKED") == "受阻"
+              && BoardText.checkResult("future_code") == "未知"
+              && BoardText.checkResult("-") == nil, "check results should be localized")
+    let fallback = try Query.session("s1").decode(Data("""
+    {"session_id":"s1","tasks":[
+        {"task_id":"mixed","main_session_id":"s1","title":"mixed","project":"p",
+         "source_cwd":"/p","group":"attention","status":"审计不全","step":"-","age":"1秒前",
+         "round_steps":[{"title":"执行","status":"completed","round":1,"role":"work","audit_level":"limited"},
+                        {"title":"返工","status":"attention","round":2,"role":"rework","audit_level":"incomplete"}]}
+    ]}
+    """.utf8))
+    try check(fallback.tasks.first?.effectiveAudit == AuditInfo(level: .incomplete, affectedRounds: [1, 2]),
+              "incomplete round takes precedence when no aggregate is available")
+    try check(BoardText.diagnosis("future_code") == nil, "unknown diagnosis must not leak raw code")
+    try check(BoardText.auditReason("future_reason", fileLimit: nil) == "其他原因",
+              "unknown audit reason must fall back safely")
+}
+
 private actor FinishRecorder {
     private(set) var calls: [[String]] = []
     private var shouldFail = false
@@ -491,6 +682,7 @@ private enum PanelTests {
             let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
             let reworkData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
             try testDecode(data, reworkData)
+            try testNewBoardSchema()
             try await testProcesses()
             try await testBindings(data)
             try await testStore(data)

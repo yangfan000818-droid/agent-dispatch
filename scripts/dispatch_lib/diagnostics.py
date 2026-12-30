@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 import stat
-from typing import Any, Dict, Iterable, Iterator, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from . import agents, parsing, process, state
 
@@ -111,9 +111,12 @@ def _status_of(mapping: Any) -> Optional[str]:
             targets.append(inner["data"])
     for index, target in enumerate(targets):
         for key in _STATUS_KEYS + (("msg", "detail", "details", "type", "reason") if index else ()):
-            status = _value_status(target.get(key))
-            if status:
-                return status
+            value = target.get(key)
+            entries = value[:50] if key == "errors" and isinstance(value, list) else [value]
+            for entry in entries:
+                status = _value_status(entry)
+                if status:
+                    return status
     return None
 
 
@@ -139,6 +142,8 @@ class _Scan:
     def __init__(self) -> None:
         self.seq = self.events = self.progress_seq = self.success_seq = 0
         self.signal, self.signal_seq, self.saw_result = "", 0, False
+        self.claude_codes: List[str] = []
+        self.claude_denials: Any = None
 
     def record(self, outcome: Optional[str]) -> None:
         if outcome == "progress":
@@ -173,7 +178,7 @@ def _scan_event(agent: str, event: Dict[str, Any]) -> Optional[str]:
     kind = event.get("type") or event.get("event")
     if agent == "claude":
         if kind == "result":
-            if event.get("is_error") or _lower(event.get("subtype")).startswith("error"):
+            if agents.claude_result_is_error(event):
                 return _status_of(event) or _api_status(event.get("result"))
             return "success"
         if kind == "system" and event.get("subtype") == "api_retry":
@@ -253,6 +258,12 @@ def _scan_stream(agent: str, path: Any, scan: _Scan) -> None:
         scan.seq += 1
         if agent == "claude" and event.get("type") == "result":
             scan.saw_result = True
+            if agents.claude_result_is_error(event):
+                scan.claude_codes = agents.claude_result_error_codes(event)
+                scan.claude_denials = event.get("permission_denials")
+            else:
+                scan.claude_codes = []
+                scan.claude_denials = None
         scan.record(_scan_event(agent, event))
 
 
@@ -269,6 +280,96 @@ def _scan_claude_fallbacks(record: dict, artifacts: dict, scan: _Scan) -> None:
     if found:
         scan.seq += 1
         scan.record(found)
+
+
+def _auto_mode_allowed(record: Any) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if _lower(record.get("agent")) != "claude" or _lower(record.get("status")) != "failed":
+        return False
+    if record.get("timed_out") is True or record.get("interrupted") is True:
+        return False
+    error_kind = _lower(record.get("error_kind"))
+    if error_kind not in ("", "process"):
+        return False
+    existing = record.get("diagnosis")
+    if isinstance(existing, dict):
+        kind = _lower(existing.get("kind"))
+        if kind not in ("", "process_failure", "auto_mode_unchecked"):
+            return False
+    return True
+
+
+def _claude_denial_tool(item: dict) -> str:
+    for key in ("tool_name", "tool"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            return agents.safe_claude_tool_name(value)
+    return agents.CLAUDE_ANONYMOUS_TOOL
+
+
+def _claude_denial_counts(value: Any) -> Tuple[int, Dict[str, int]]:
+    if not isinstance(value, list):
+        return 0, {}
+    seen = set()
+    counts: Dict[str, int] = {}
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        marker = item.get("auto_mode_unchecked")
+        if not (isinstance(marker, str) and marker == agents.AUTO_MODE_UNCHECKED):
+            continue
+        tool_use_id = item.get("tool_use_id")
+        if not (isinstance(tool_use_id, str) and tool_use_id.strip()) or tool_use_id in seen:
+            continue
+        seen.add(tool_use_id)
+        tool = _claude_denial_tool(item)
+        counts[tool] = counts.get(tool, 0) + 1
+    return sum(counts.values()), dict(sorted(counts.items()))
+
+
+def _claude_auto_mode_marker(record: dict) -> bool:
+    return any(
+        isinstance(values, list) and agents.AUTO_MODE_UNCHECKED_CODE in values
+        for values in (record.get("warnings"), record.get("errors"))
+    )
+
+
+def auto_mode_diagnosis(record: dict) -> Optional[dict]:
+    """Pure metadata diagnosis for Claude auto-mode blocked tool calls; never reads logs."""
+    if not _auto_mode_allowed(record):
+        return None
+    total, tools = _claude_denial_counts(record.get("permission_denials"))
+    diagnosis: Dict[str, Any] = {"kind": "auto_mode_unchecked"}
+    if total:
+        diagnosis["blocked_tool_count"] = total
+        diagnosis["blocked_tools"] = tools
+        return diagnosis
+    existing = record.get("diagnosis")
+    existing_kind = _lower(existing.get("kind")) if isinstance(existing, dict) else ""
+    if existing_kind == "auto_mode_unchecked" or _claude_auto_mode_marker(record):
+        return diagnosis
+    return None
+
+
+def _auto_mode_failure(record: dict, scan: _Scan) -> Optional[dict]:
+    if not _auto_mode_allowed(record):
+        return None
+    diagnosis = auto_mode_diagnosis(record)
+    if diagnosis is not None:
+        if "blocked_tool_count" not in diagnosis:
+            total, tools = _claude_denial_counts(scan.claude_denials)
+            if total:
+                diagnosis = dict(diagnosis, blocked_tool_count=total, blocked_tools=tools)
+        return diagnosis
+    if agents.AUTO_MODE_UNCHECKED_CODE not in scan.claude_codes:
+        return None
+    diagnosis = {"kind": "auto_mode_unchecked"}
+    total, tools = _claude_denial_counts(scan.claude_denials)
+    if total:
+        diagnosis["blocked_tool_count"] = total
+        diagnosis["blocked_tools"] = tools
+    return diagnosis
 
 
 _ADVICE = {
@@ -301,6 +402,10 @@ _ADVICE = {
     "protocol_failure_review": "Invalid review output. Inspect stderr and narrow the review scope or switch --agent.",
     "process_failure": "Agent process error. Inspect stderr and partial changes. Use rework --fresh or switch --agent.",
     "process_failure_review": "Review process error. Inspect stderr and check the CLI before retrying or switching --agent.",
+    "auto_mode_unchecked": (
+        "Claude auto mode returned no verdict for tool calls, so they were not executed. "
+        "Inspect tool logs and partial changes before retrying with rework --fresh or switching --agent."
+    ),
 }
 
 
@@ -326,8 +431,14 @@ def diagnose_failure(record: dict, timeout: int) -> dict:
             preview = record.get("result_preview")
             progress = bool(scan.progress_seq) or (isinstance(preview, str) and bool(preview[:65536].strip()))
             kind = "timeout_progress" if progress else "timeout_no_progress"
+        elif error_kind in ("protocol", "schema"):
+            kind = "protocol_failure"
         else:
-            kind = "protocol_failure" if error_kind in ("protocol", "schema") else "process_failure"
+            auto = _auto_mode_failure(record, scan)
+            if auto is not None:
+                auto["advice"] = _ADVICE["auto_mode_unchecked"]
+                return auto
+            kind = "process_failure"
     key = f"{kind}_review" if role == "review" and f"{kind}_review" in _ADVICE else kind
     label = f" (currently {timeout}s)" if type(timeout) is int and timeout > 0 else ""
     return {"kind": kind, "advice": _ADVICE[key].format(label=label)}
@@ -404,8 +515,11 @@ def _activity_lines(agent: str, event: dict) -> Iterator[str]:
             stream = agents._object(event.get("event"))
             yield from _content_lines([stream.get("content_block"), stream.get("delta")])
         elif kind == "result":
-            if event.get("is_error") or _lower(event.get("subtype")).startswith("error"):
-                yield "[error] " + (_error_detail(event) or "request failed")
+            if agents.claude_result_is_error(event):
+                if agents.AUTO_MODE_UNCHECKED_CODE in agents.claude_result_error_codes(event):
+                    yield "[error] " + agents.AUTO_MODE_UNCHECKED_CODE
+                else:
+                    yield "[error] " + (_error_detail(event) or "request failed")
             else:
                 yield "[done] " + (_field(event, "result", "subtype") or "completed")
     elif agent == "codex":

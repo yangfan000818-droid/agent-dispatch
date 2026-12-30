@@ -306,6 +306,175 @@ class TestDiagnostics(DispatchTestBase):
         self.assertIn(b"head", bounded)
         self.assertIn(b"tail", bounded)
 
+    def test_auto_mode_diagnosis_uses_only_deduped_safe_metadata(self) -> None:
+        secret_input = {"command": "private-command /private/path", "path": "/private/path"}
+        denials = [
+            {"tool_name": "Bash", "tool_use_id": f"wrong-{index}", "tool_input": secret_input,
+             "auto_mode_unchecked": marker}
+            for index, marker in enumerate((True, 1, "allowed", "NO_VERDICT", " no_verdict", None))
+        ]
+        denials.extend(
+            {"tool_name": "Read", "tool_use_id": f"read-{index}", "tool_input": secret_input}
+            for index in range(4)
+        )
+        for duplicate in range(2):
+            denials.extend(
+                {"tool_name": "Bash", "tool_use_id": f"bash-{index}", "tool_input": secret_input,
+                 "auto_mode_unchecked": "no_verdict"}
+                for index in range(4)
+            )
+        self.assertEqual(len(denials), 18)
+        record = {
+            "agent": "claude", "role": "work", "status": "failed", "exit_code": 1, "error_kind": "process",
+            "diagnosis": {"kind": "process_failure"},
+            "permission_denials": denials,
+            "artifacts": {"stdout": str(self.tmp_path / "missing"), "stderr": str(self.tmp_path / "missing")},
+        }
+        before = json.loads(json.dumps(record))
+        with mock.patch.object(process, "iter_log_lines", side_effect=AssertionError), \
+                mock.patch.object(diagnostics, "_log_lines", side_effect=AssertionError):
+            result = diagnostics.auto_mode_diagnosis(record)
+        self.assertEqual(result, {"kind": "auto_mode_unchecked", "blocked_tool_count": 4,
+                                  "blocked_tools": {"Bash": 4}})
+        self.assertNotIn("advice", result)
+        self.assertEqual(record, before)
+        self.assertNotIn("private", json.dumps(result))
+
+        mixed = dict(record, permission_denials=[
+            {"tool_name": "Bash", "tool_use_id": "b1", "tool_input": secret_input,
+             "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "Read", "tool_use_id": "r1", "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "/private/secret-tool", "tool_use_id": "x1", "tool_input": secret_input,
+             "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "Bash", "tool_use_id": "b1", "auto_mode_unchecked": "no_verdict"},
+        ])
+        mixed_result = diagnostics.auto_mode_diagnosis(mixed)
+        self.assertEqual(mixed_result, {"kind": "auto_mode_unchecked", "blocked_tool_count": 3,
+                                        "blocked_tools": {"Bash": 1, "Read": 1, "other": 1}})
+        self.assertNotIn("/private", json.dumps(mixed_result))
+
+        self.assertEqual(diagnostics.auto_mode_diagnosis(dict(
+            record, permission_denials=[{"tool_name": "Bash", "tool_use_id": "b1",
+                                         "auto_mode_unchecked": "no_verdict"},
+                                        {"tool_name": "Bash", "tool_use_id": "b1",
+                                         "auto_mode_unchecked": "no_verdict"}],
+        )), {"kind": "auto_mode_unchecked", "blocked_tool_count": 1, "blocked_tools": {"Bash": 1}})
+
+    def test_auto_mode_diagnosis_ignores_other_failures_and_success(self) -> None:
+        marker = [{"tool_name": "Bash", "tool_use_id": "b1", "auto_mode_unchecked": "no_verdict"}]
+        base = {"agent": "claude", "role": "work", "status": "failed", "exit_code": 1,
+                "error_kind": "process", "diagnosis": {"kind": "process_failure"},
+                "permission_denials": marker}
+        self.assertEqual(diagnostics.auto_mode_diagnosis(base)["kind"], "auto_mode_unchecked")
+        for override in (
+            {"agent": "codex"},
+            {"status": "completed"},
+            {"status": "timeout"},
+            {"status": "interrupted"},
+            {"error_kind": "timeout"},
+            {"error_kind": "interrupted"},
+            {"error_kind": "protocol"},
+            {"error_kind": "schema"},
+            {"timed_out": True},
+            {"interrupted": True},
+            {"diagnosis": {"kind": "upstream_429"}},
+            {"diagnosis": {"kind": "upstream_5xx"}},
+            {"diagnosis": {"kind": "timeout_progress"}},
+            {"diagnosis": {"kind": "timeout_no_progress"}},
+            {"diagnosis": {"kind": "protocol_failure"}},
+            {"diagnosis": {"kind": "interrupted"}},
+        ):
+            with self.subTest(override=override):
+                self.assertIsNone(diagnostics.auto_mode_diagnosis(dict(base, **override)))
+        ordinary = dict(base, permission_denials=[
+            {"tool_name": "Bash", "tool_use_id": "b1", "tool_input": {"command": "exit 1"}},
+            {"tool_name": "Read", "tool_use_id": "r1", "auto_mode_unchecked": "denied"},
+        ])
+        self.assertIsNone(diagnostics.auto_mode_diagnosis(ordinary))
+        self.assertIsNone(diagnostics.auto_mode_diagnosis(dict(
+            ordinary, result_preview="403 Forbidden missing tool_result bash exited 1 [auto_mode_unchecked]",
+            warnings=["auto mode [auto_mode_unchecked]"],
+        )))
+        self.assertIsNone(diagnostics.auto_mode_diagnosis(dict(
+            base, permission_denials=[], status="completed",
+        )))
+
+    def test_diagnose_failure_auto_mode_metadata_terminal_code_and_priorities(self) -> None:
+        secret = "private-command /private/path"
+        denials = [
+            {"tool_name": "Bash", "tool_use_id": f"bash-{index}", "tool_input": {"command": secret},
+             "auto_mode_unchecked": "no_verdict"}
+            for index in range(4)
+        ] + [
+            {"tool_name": "Read", "tool_use_id": f"read-{index}", "tool_input": {"path": "/private/path"}}
+            for index in range(14)
+        ]
+        metadata = self.diagnose(agent="claude", error_kind="process", permission_denials=denials)
+        self.assertEqual(metadata["kind"], "auto_mode_unchecked")
+        self.assertEqual(metadata["blocked_tool_count"], 4)
+        self.assertEqual(metadata["blocked_tools"], {"Bash": 4})
+        self.assertIn("auto mode", metadata["advice"])
+        self.assertIn("--fresh", metadata["advice"])
+        self.assertNotIn("private", json.dumps(metadata))
+
+        auto_event = {
+            "type": "result", "subtype": "success", "is_error": True,
+            "errors": [f"Auto mode could not decide for Bash (4 calls): {secret} [auto_mode_unchecked]"],
+            "result": "partial body", "permission_denials": denials,
+        }
+        code_only = self.diagnose([auto_event], agent="claude", error_kind="process")
+        self.assertEqual(code_only["kind"], "auto_mode_unchecked")
+        self.assertEqual(code_only["blocked_tool_count"], 4)
+        self.assertEqual(code_only["blocked_tools"], {"Bash": 4})
+        self.assertIn("advice", code_only)
+        self.assertNotIn("private", json.dumps(code_only))
+
+        no_metadata_event = {**auto_event, "permission_denials": []}
+        no_counts = self.diagnose([no_metadata_event], agent="claude", error_kind="process")
+        self.assertEqual(no_counts["kind"], "auto_mode_unchecked")
+        self.assertNotIn("blocked_tool_count", no_counts)
+        self.assertNotIn("blocked_tools", no_counts)
+
+        # Only the terminal result error code counts, never prose or non-terminal events.
+        for events in (
+            [{"type": "assistant", "message": {"content": [{"type": "text", "text": "[auto_mode_unchecked]"}]}},
+             {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "failed"}],
+            [{"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "errors": ["missing tool_result [missing_tool_result]"]}],
+            [{"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "errors": ["HTTP 403 Forbidden"], "result": "bash exited with code 1"}],
+            [{"type": "result", "subtype": "success", "is_error": False,
+              "errors": ["[auto_mode_unchecked]"], "result": "done"}],
+        ):
+            with self.subTest(events=events):
+                self.assertEqual(self.diagnose(events, agent="claude", error_kind="process")["kind"],
+                                 "process_failure")
+
+        # Higher-priority classifications still win over auto-mode metadata.
+        self.assertEqual(self.diagnose(
+            [{"type": "result", "is_error": True, "result": "API Error: 429 Too Many Requests"}],
+            agent="claude", error_kind="process", permission_denials=denials)["kind"], "upstream_429")
+        for status, kind in ((429, "upstream_429"), (503, "upstream_5xx")):
+            event = dict(auto_event, errors=[f"API Error: {status}", "[auto_mode_unchecked]"])
+            self.assertEqual(self.diagnose([event], agent="claude", error_kind="process",
+                                           permission_denials=denials)["kind"], kind)
+        self.assertEqual(self.diagnose(
+            [{"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "result": "API Error: 503 Service Unavailable"}],
+            agent="claude", error_kind="process", permission_denials=denials)["kind"], "upstream_5xx")
+        self.assertEqual(self.diagnose(
+            [auto_event], agent="claude", error_kind="timeout", permission_denials=denials)["kind"],
+            "timeout_no_progress")
+        self.assertEqual(self.diagnose(
+            [auto_event], agent="claude", error_kind="interrupted", permission_denials=denials)["kind"],
+            "interrupted")
+        self.assertEqual(self.diagnose(
+            [auto_event], agent="claude", error_kind="protocol", permission_denials=denials)["kind"],
+            "protocol_failure")
+        self.assertEqual(self.diagnose(
+            [auto_event], agent="codex", error_kind="process", permission_denials=denials)["kind"],
+            "process_failure")
+
 
 class TestRoundLogs(DispatchTestBase):
     def test_activity_and_errors_across_agent_protocols(self):
@@ -387,6 +556,41 @@ class TestRoundLogs(DispatchTestBase):
         self.assertLessEqual(sum(call.args[1] for call in read.call_args_list), 256 * 1024)
         for call in read.call_args_list:
             self.assertGreaterEqual(call.args[2], log.stat().st_size - 256 * 1024)
+
+    def test_auto_mode_error_line_is_precise_without_leaking(self):
+        record = dict(round=1, role="work", agent="claude")
+        secret = "private-command /private/path token=secret-value"
+        event = {
+            "type": "result", "subtype": "success", "is_error": True,
+            "errors": [f"Auto mode could not decide Bash (4 calls): {secret} [auto_mode_unchecked]"],
+            "result": secret,
+            "permission_denials": [{"tool_name": "Bash", "tool_use_id": "b1",
+                                    "tool_input": {"command": secret},
+                                    "auto_mode_unchecked": "no_verdict"}],
+        }
+        log = self.tmp_path / "work-r1.stdout"
+        log.write_bytes(_line(event))
+        result = diagnostics.summarize_round_log(self.tmp_path, record)
+        self.assertEqual(result["lines"], ["[error] auto_mode_unchecked"])
+        self.assertNotIn("private", json.dumps(result))
+        self.assertNotIn("secret-value", json.dumps(result))
+
+        repo = self.tmp_path / "project"
+        repo.mkdir()
+        self._run_init(repo)
+        task = state.load_state("t1")
+        task["rounds"] = [dict(round=1, role="work", agent="claude", status="failed", outcome="ERROR",
+                               observation={})]
+        state.save_state(task)
+        folder = state.task_dir_for("t1")
+        (folder / "work-r1.stdout").write_bytes(_line(event))
+        with redirect_stdout(io.StringIO()) as output:
+            diagnostics.cmd_logs(argparse.Namespace(task_id="t1", tail=5))
+        lines = output.getvalue().splitlines()
+        self.assertIn("agent=claude", lines[0])
+        self.assertEqual(lines[1], "[error] auto_mode_unchecked")
+        self.assertNotIn("private", output.getvalue())
+        self.assertNotIn("secret-value", output.getvalue())
 
     def test_cmd_logs_selects_round_and_never_locks_or_writes(self):
         repo = self.tmp_path / "project"

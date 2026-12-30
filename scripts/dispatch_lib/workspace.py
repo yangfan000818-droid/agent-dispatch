@@ -43,7 +43,7 @@ IGNORED_NON_GIT_DIRS = {
 }
 
 
-class WorkspaceSnapshot(TypedDict):
+class _SnapshotFields(TypedDict):
     is_git: bool
     root: str
     cwd_prefix: str
@@ -52,6 +52,11 @@ class WorkspaceSnapshot(TypedDict):
     coverage: str
     hash_skipped: bool
     warnings: list[str]
+
+
+class WorkspaceSnapshot(_SnapshotFields, total=False):
+    audit_reasons: list[str]
+    file_limit: int
 
 
 def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: bool = False,
@@ -386,6 +391,12 @@ def _observe_git(snapshot: WorkspaceSnapshot, root: Path, backup_root: Optional[
         remaining -= len(data)
 
 
+def _add_audit_reason(snapshot: WorkspaceSnapshot, reason: str) -> None:
+    reasons = snapshot.setdefault('audit_reasons', [])
+    if reason not in reasons:
+        reasons.append(reason)
+
+
 def _observe_plain(snapshot: WorkspaceSnapshot, root: Path) -> None:
     files = snapshot['files']
     remaining = MAX_HASH_TOTAL_BYTES
@@ -397,6 +408,7 @@ def _observe_plain(snapshot: WorkspaceSnapshot, root: Path) -> None:
         except OSError as exc:
             snapshot['coverage'] = 'partial'
             snapshot['warnings'].append(f'Cannot scan {directory}: {exc}')
+            _add_audit_reason(snapshot, 'scan_failed')
             continue
         subdirs = []
         for path in children:
@@ -406,6 +418,7 @@ def _observe_plain(snapshot: WorkspaceSnapshot, root: Path) -> None:
             except OSError as exc:
                 snapshot['coverage'] = 'partial'
                 snapshot['warnings'].append(f'Cannot inspect {rel}: {exc}')
+                _add_audit_reason(snapshot, 'scan_failed')
                 continue
             kind = _file_type(info.st_mode)
             if kind == 'dir':
@@ -417,20 +430,31 @@ def _observe_plain(snapshot: WorkspaceSnapshot, root: Path) -> None:
             if len(files) >= MAX_FILES:
                 snapshot['coverage'] = 'partial'
                 snapshot['warnings'].append(f'File limit exceeded ({MAX_FILES})')
+                snapshot['file_limit'] = MAX_FILES
+                _add_audit_reason(snapshot, 'file_limit_exceeded')
                 return
             digest = None
-            if kind in ('file', 'symlink') and info.st_size <= MAX_HASH_FILE_BYTES:
-                if info.st_size > remaining:
+            reason = None
+            if kind in ('file', 'symlink'):
+                if info.st_size > MAX_HASH_FILE_BYTES:
+                    reason = 'large_file_hash_skipped'
+                elif info.st_size > remaining:
                     snapshot['coverage'] = 'partial'
                     snapshot['hash_skipped'] = True
                     snapshot['warnings'].append(f'Hash budget exceeded ({MAX_HASH_TOTAL_BYTES} bytes)')
+                    _add_audit_reason(snapshot, 'hash_budget_exceeded')
                     return
-                remaining -= info.st_size
-                digest = sha256_file(path, root=root)
+                else:
+                    remaining -= info.st_size
+                    digest = sha256_file(path, root=root)
+                    reason = None if digest is not None else 'read_failed'
+            else:
+                reason = 'hash_unavailable'
             entry = _entry(info.st_mode, kind, digest)
             if digest is None:
                 entry.update(size=info.st_size, mtime_ns=info.st_mtime_ns)
                 snapshot['hash_skipped'] = True
+                _add_audit_reason(snapshot, reason or 'hash_unavailable')
             files[rel] = entry
         pending.extend(reversed(subdirs))
 
@@ -519,7 +543,13 @@ def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
         else:
             changes[rel] = 'M'
     partial = 'partial' in (before['coverage'], after['coverage'])
-    return {
+    audit_reasons = []
+    for snapshot in (before, after):
+        reasons = snapshot.get('audit_reasons', [])
+        if not isinstance(reasons, list) or not all(isinstance(code, str) for code in reasons):
+            reasons = ['unknown']
+        audit_reasons.extend(reasons)
+    result = {
         'is_git': git, 'base_head': before['head'], 'current_head': after['head'],
         'head_changed': before['head'] != after['head'], 'changed_files': list(changes),
         'added_files': [path for path in changes if changes[path] == 'A'],
@@ -531,8 +561,13 @@ def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
         'coverage': 'partial' if partial else 'full',
         'hash_skipped': before['hash_skipped'] or after['hash_skipped'],
         'warnings': list(dict.fromkeys(before['warnings'] + after['warnings'])),
+        'audit_reasons': list(dict.fromkeys(audit_reasons)),
         'diff_stat': '\n'.join(f'{code}  {path}' for path, code in changes.items()),
     }
+    file_limit = after.get('file_limit', before.get('file_limit'))
+    if type(file_limit) is int and file_limit > 0:
+        result['file_limit'] = file_limit
+    return result
 
 
 def snapshot_freshness(before: Optional[WorkspaceSnapshot], after: Optional[WorkspaceSnapshot]) -> str:
@@ -571,7 +606,7 @@ def read_snapshot(path: Optional[str]) -> Optional[WorkspaceSnapshot]:
         return None
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
-        if (isinstance(data, dict) and WorkspaceSnapshot.__annotations__.keys() <= data.keys()
+        if (isinstance(data, dict) and WorkspaceSnapshot.__required_keys__ <= data.keys()
                 and isinstance(data['files'], dict) and all(isinstance(entry, dict) for entry in data['files'].values())):
             return data
     except (OSError, ValueError, RecursionError):

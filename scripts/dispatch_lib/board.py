@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
-from typing import Optional
+from typing import NamedTuple, Optional
 import unicodedata
 
 from . import acceptance, diagnostics, lifecycle, process, progress, reporting, rounds, state, workspace
@@ -20,43 +21,173 @@ def _unresolved_apply(task: dict) -> Optional[str]:
     return phase if phase in ("applying", "uncertain") else None
 
 
-def _attention(task: dict, verify: dict, review: dict, finalization: Optional[dict] = None,
-               *, include_role: bool = False) -> tuple[str, str]:
-    # A later successful round cannot clear an earlier delivery blocker.
-    for record in task["rounds"]:
-        audit = record["observation"]
-        if audit.get("unexpected_edits"):
-            return "只读改动", f"R{record['round']} {record['role']} unexpected_edits"
-        # Worktree delivery requires a positive audit even for older records.
-        complete = audit.get("audit_complete", not task["use_worktree"])
-        if record["status"] == "interrupted" or complete is not True:
-            return "审计不全", f"R{record['round']} {record['role']} audit_incomplete"
+_LIMIT_REASONS = {"file_limit_exceeded", "hash_budget_exceeded", "large_file_hash_skipped"}
+_AUDIT_REASONS = _LIMIT_REASONS | {"scan_failed", "read_failed", "hash_unavailable", "snapshot_failed"}
+# Protocol warnings share the same list as file observation warnings in saved rounds.
+_AGENT_WARNINGS = {
+    "Claude reported an error result", "auto_mode_unchecked",
+    "Codex -o message exceeds size limit", "Cannot read Codex -o message",
+    "Codex emitted an intermediate error event",
+}
+_AGENT_WARNING_PREFIXES = (
+    "permission_denials:", "diagnosis:", "rework_resume_fallback:", "review_resume_fallback:",
+    "schema_validation_failed:",
+)
 
+
+class _Audit(NamedTuple):
+    level: str
+    reasons: tuple[str, ...] = ()
+    file_limit: Optional[int] = None
+
+
+def _audit_reasons(record: dict) -> tuple[set[str], Optional[int]]:
+    observation = record["observation"]
+    raw = observation.get("audit_reasons", [])
+    reasons = set()
+    if not isinstance(raw, list):
+        raw = ["unknown"]
+    for code in raw:
+        reasons.add(code if isinstance(code, str) and code in _AUDIT_REASONS else "unknown")
+    limit = observation.get("file_limit")
+    if type(limit) is not int or not 0 < limit <= sys.maxsize:
+        limit = None
+
+    # Older rounds only persisted warning strings. Never infer a resource limit from a missing hash.
+    warnings = record.get("warnings", [])
+    if not isinstance(warnings, list):
+        reasons.add("unknown")
+    for warning in state.as_list(warnings):
+        if not isinstance(warning, str):
+            reasons.add("unknown")
+            continue
+        match = re.fullmatch(r"File limit exceeded \(([1-9][0-9]{0,8})\)", warning)
+        if match:
+            reasons.add("file_limit_exceeded")
+            limit = int(match[1])
+        elif re.fullmatch(r"Hash budget exceeded \([0-9]+ bytes\)", warning):
+            reasons.add("hash_budget_exceeded")
+        elif warning.startswith(("Cannot scan", "Cannot inspect")):
+            reasons.add("scan_failed")
+        elif warning.startswith(("post_snapshot_failed", "reconcile_post_snapshot_unavailable",
+                                 "Workspace identity changed", "git HEAD changed")):
+            reasons.add("snapshot_failed")
+        elif warning in _AGENT_WARNINGS or warning.startswith(_AGENT_WARNING_PREFIXES):
+            continue
+        elif not warning.startswith(("Some content hashes unavailable;", "unexpected_edits:", "out_of_scope_files:")):
+            reasons.add("unknown")
+    if observation.get("coverage") == "partial" and not reasons.intersection(
+        {"file_limit_exceeded", "hash_budget_exceeded", "scan_failed", "snapshot_failed"}
+    ):
+        reasons.add("unknown")
+    if observation.get("hash_skipped") and not reasons.intersection(
+        {"large_file_hash_skipped", "hash_budget_exceeded", "read_failed"}
+    ):
+        reasons.add("hash_unavailable")
+    if observation.get("unexpected_edits"):
+        reasons.add("unexpected_edits")
+    if observation.get("out_of_scope_files"):
+        reasons.add("out_of_scope")
+    if record["status"] == "interrupted":
+        reasons.add("interrupted")
+    return reasons, limit
+
+
+def _round_audit(task: dict, record: dict) -> _Audit:
+    if record["status"] == "running":
+        return _Audit("unknown")
+    observation = record["observation"]
+    complete = observation.get("audit_complete")
+    if (record["status"] != "interrupted" and not observation.get("unexpected_edits")
+            and not observation.get("out_of_scope_files") and observation.get("coverage") != "partial"
+            and not observation.get("hash_skipped") and not observation.get("audit_reasons")):
+        if complete is True:
+            return _Audit("complete")
+        if "audit_complete" not in observation and not task["use_worktree"]:
+            return _Audit("unknown")
+
+    reasons, limit = _audit_reasons(record)
+    policy = record.get("policy")
+    snapshots = (observation.get("pre_snapshot"), observation.get("post_snapshot"))
+    # A limited display is only safe when every gap in this writable, plain-directory
+    # round is explained by a recorded resource limit. Delivery still uses audit_complete.
+    if "unexpected_edits" in reasons or "out_of_scope" in reasons:
+        level = "blocked"
+    elif (complete is False and reasons and reasons <= _LIMIT_REASONS
+          and not task["use_worktree"] and task.get("git_isolated") is None
+          and task["baseline"]["is_git"] is False and record["role"] in rounds.WORKER_ROLES
+          and isinstance(policy, dict) and policy.get("readonly") is False
+          and all(isinstance(path, str) and path.strip() for path in snapshots)
+          and isinstance(observation.get("touched_files"), list)
+          and observation.get("unexpected_edits") == [] and observation.get("out_of_scope_files") == []
+          and observation.get("coverage") in ("partial", "full")
+          and type(observation.get("hash_skipped")) is bool
+          and (observation["coverage"] == "partial" or observation["hash_skipped"])):
+        level = "limited"
+    else:
+        level = "incomplete"
+    return _Audit(level, tuple(sorted(reasons or {"unknown"})), limit)
+
+
+def _audit_summary(audits: dict[int, _Audit]) -> dict:
+    levels = ("complete", "unknown", "limited", "incomplete", "blocked")
+    level = max((audit.level for audit in audits.values()), key=levels.index)
+    affected = [number for number, audit in audits.items() if audit.reasons]
+    result = dict(level=level, affected_rounds=affected,
+                  reasons=sorted({reason for audit in audits.values() for reason in audit.reasons}))
+    limits = {audit.file_limit for audit in audits.values() if audit.file_limit is not None}
+    if len(limits) == 1:
+        result["file_limit"] = limits.pop()
+    return result
+
+
+class _Status(NamedTuple):
+    group: str
+    label: str
+    reason: str = ""
+    number: Optional[int] = None
+    high_risk: bool = False
+
+
+def _audit_warning(records: list[dict], audits: dict[int, _Audit]) -> Optional[_Status]:
+    priority = (("unexpected_edits", "只读改动"), ("out_of_scope", "范围外改动"), ("audit_incomplete", "审计不全"))
+    for code, label in priority:
+        for record in records:
+            number = record["round"]
+            audit = audits[number]
+            if code in audit.reasons or (code == "audit_incomplete" and audit.level == "incomplete"):
+                reason = f"R{number} {record['role']} {code}"
+                return _Status("attention", label, reason, number, audit.level == "blocked")
+    return None
+
+
+def _evidence_warnings(verify: dict, review: dict, finalization: Optional[dict]) -> list[str]:
     warnings = rounds.evidence_warnings(verify, review)
     if finalization and acceptance.unverified_cleared(finalization):
         warnings = [
             warning for warning in warnings
             if not (warning.startswith("verdict_advisory:") and "UNVERIFIED" in warning)
         ]
+    return warnings
+
+
+def _evidence_issue(verify: dict, review: dict, finalization: Optional[dict], *,
+                    include_role: bool = True) -> Optional[_Status]:
+    warnings = _evidence_warnings(verify, review, finalization)
     if not warnings:
-        return "", ""
-
-    def reference(record: dict) -> str:
-        number = f"R{record['round']}"
-        return f"{number} {record['role']}" if include_role else number
-
+        return None
     warning = warnings[0]
     code = warning.partition(":")[0]
-    if code == "verdict_inconsistency":
-        return "复核矛盾", f"{reference(review)} {code}"
-    if code == "zero_tests":
-        return "零项测试", f"{reference(verify)} {code}"
-    if code == "verify_output_incomplete":
-        return "证据不足", f"{reference(verify)} output_complete=false"
+    labels = {"verdict_inconsistency": "复核矛盾", "zero_tests": "零项测试"}
     if warning.startswith("verify R"):
-        return ("证据过期" if warning.endswith("stale") else "证据不足"), warning
-    reason = "UNVERIFIED" if code == "verdict_advisory" else code
-    return "证据不足", f"{reference(review)} {reason}"
+        label = "证据过期" if warning.endswith("stale") else "证据不足"
+        return _Status("attention", label, warning, verify.get("round"))
+    record = verify if code in ("zero_tests", "verify_output_incomplete") else review
+    reason = {"verdict_advisory": "UNVERIFIED", "verify_output_incomplete": "output_complete=false"}.get(code, code)
+    reference = f"R{record['round']}"
+    if include_role:
+        reference += f" {record['role']}"
+    return _Status("attention", labels.get(code, "证据不足"), f"{reference} {reason}", record["round"])
 
 
 def _finalization_summary(task_id: str, task: dict) -> Optional[dict]:
@@ -126,13 +257,20 @@ def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[s
         fields.append(detail)
     tree = task.get("worktree") or {}
     phase = _unresolved_apply(task)
-    concern, reason = _attention(task, cur_verify, cur_review, finalization)
+    audits = {record["round"]: _round_audit(task, record) for record in records}
+    concern = _audit_warning(records, audits) or _evidence_issue(
+        cur_verify, cur_review, finalization, include_role=False)
+    if any(audit.level == "limited" for audit in audits.values()):
+        fields.append("文件审计受限（仅覆盖已扫描范围）")
+    diagnosis = _diagnosis(records[-1]) if records else {}
+    if diagnosis:
+        fields.append("diagnosis=" + diagnosis["kind"])
     if phase:
         fields.append(f"回灌待查 (apply_state={phase})")
     elif any(record["status"] == "running" for record in records):
         fields.append("monitor / inspect")
     elif concern:
-        fields.append(f"{concern} ({reason})")
+        fields.append(f"{concern.label} ({concern.reason})")
     elif tree.get("applied") or tree.get("cleaned"):
         fields.append("start new task")
     elif verify != "-" or review != "-":
@@ -195,158 +333,117 @@ _GROUPS = ("active", "attention", "idle", "passed")
 _COLORS = {"active": "1;36", "attention": "1;33", "idle": "0", "passed": "32"}
 
 
-def _status(task: dict, verify: dict, review: dict, stale: bool,
-            finalization: Optional[dict] = None, *, quiet: Optional[int] = None) -> tuple[str, str]:
-    if _unresolved_apply(task):
-        return "attention", "回灌待查"
-    records = task["rounds"]
-    if not records:
-        if finalization and finalization["freshness"] == "not_checked":
-            if finalization["decision"] == "blocked":
-                return "attention", "终审受阻"
-            if finalization["decision"] == "changes_requested":
-                return "attention", "需修改"
-        return "idle", "待开始"
-    latest = records[-1]
-    if any(record["status"] == "running" for record in records[:-1]):
-        return "attention", "轮次未结"
-    if latest["status"] == "running":
-        if stale:
-            return "attention", "久无心跳"
-        if quiet is not None:
-            return "attention", "较久无输出"
-        return "active", _ROLES[latest["role"]] + "中"
-    errors = {"interrupted": "已中断", "timeout": "已超时", "failed": "执行失败"}
-    if latest["status"] in errors:
-        return "attention", errors[latest["status"]]
-    if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
-        return "attention", "执行失败"
-    if review.get("outcome") == "BLOCKED":
-        return "attention", "复核受阻"
-    if review.get("outcome") == "REQUEST_CHANGES":
-        return "attention", "需修改"
-    if verify.get("outcome") in ("FAIL", "ERROR"):
-        return "attention", "验证失败"
-    if review.get("outcome") == "ERROR":
-        return "attention", "复核出错"
-    concern, _ = _attention(task, verify, review, finalization)
-    if concern:
-        return "attention", concern
-    if finalization and finalization["freshness"] == "not_checked":
-        if finalization["decision"] == "blocked":
-            return "attention", "终审受阻"
-        if finalization["decision"] == "changes_requested":
-            return "attention", "需修改"
-    if latest["role"] in ("work", "rework"):
-        return "idle", "已返工" if latest["role"] == "rework" else "已执行"
-    if latest["outcome"] == "PASS":
-        return "passed", _ROLES[latest["role"]] + "通过"
-    return "idle", "已结束"
+def _diagnosis(record: dict) -> dict:
+    auto = diagnostics.auto_mode_diagnosis(record)
+    if auto:
+        return auto
+    diagnosis = record.get("diagnosis")
+    kind = diagnosis.get("kind") if isinstance(diagnosis, dict) else None
+    if isinstance(kind, str) and kind.strip():
+        return {"kind": kind.strip()}
+    return {}
 
 
 def _error_reason(record: dict, fallback: str) -> str:
-    diagnosis = record.get("diagnosis")
-    kind = diagnosis.get("kind") if isinstance(diagnosis, dict) else None
-    for value in (kind, record.get("error_kind")):
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return fallback
+    error = record.get("error_kind")
+    reason = error.strip() if isinstance(error, str) else ""
+    return _diagnosis(record).get("kind") or reason or fallback
 
 
-def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, finalization: Optional[dict],
-                      *, quiet: Optional[int] = None) -> str:
-    # Keep the reason in the same priority order as the status badge.
+def _worker_failed(record: dict) -> bool:
+    return record["status"] in ("failed", "timeout", "interrupted") or record.get("outcome") in ("FAIL", "ERROR")
+
+
+def _execution_summary(records: list[dict]) -> dict:
+    workers = [record for record in records if record["role"] in rounds.WORKER_ROLES]
+    summary = dict(worker_rounds=len(workers), failed_rounds=[r["round"] for r in workers if _worker_failed(r)])
+    if workers:
+        latest = workers[-1]
+        if type(latest.get("exit_code")) is int:
+            summary["exit_code"] = latest["exit_code"]
+        diagnosis = _diagnosis(latest)
+        if diagnosis:
+            summary["diagnosis"] = diagnosis
+    return summary
+
+
+def _resolve_status(task: dict, verify: dict, review: dict, finalization: Optional[dict],
+                    audits: dict[int, _Audit], stale: bool, quiet: Optional[int]) -> _Status:
     phase = _unresolved_apply(task)
     if phase:
-        return f"apply_state={phase}"
+        return _Status("attention", "回灌待查", f"apply_state={phase}", high_risk=True)
     records = task["rounds"]
-    if not records:
-        if (finalization and finalization["freshness"] == "not_checked"
-                and finalization["decision"] in ("blocked", "changes_requested")):
-            return f"finalization_{finalization['decision']}"
-        return ""
-    latest = records[-1]
-    if any(record["status"] == "running" for record in records[:-1]):
-        return "stale_running_round"
-    if latest["status"] == "running":
-        if stale:
-            return "heartbeat_stale"
-        return f"idle_{quiet}s" if quiet is not None else ""
-    if latest["status"] in ("interrupted", "timeout", "failed"):
-        return _error_reason(latest, latest["status"])
-    if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
-        return _error_reason(latest, latest["outcome"])
+    for record in records[:-1]:
+        if record["status"] == "running":
+            return _Status("attention", "轮次未结", "stale_running_round", record["round"], True)
+    latest = records[-1] if records else {}
+    if stale:
+        return _Status("attention", "久无心跳", "heartbeat_stale", latest["round"], True)
+    if quiet is not None:
+        return _Status("attention", "较久无输出", f"idle_{quiet}s", latest["round"], True)
+    concern = _audit_warning(records, audits)
+    if concern and concern.high_risk:
+        return concern
+    if latest.get("status") == "running":
+        return _Status("active", _ROLES[latest["role"]] + "中")
+    errors = {"interrupted": "已中断", "timeout": "已超时", "failed": "执行失败"}
+    if latest.get("status") in errors:
+        label = errors[latest["status"]]
+        return _Status("attention", label, _error_reason(latest, latest["status"]), latest["round"])
+    worker = next((r for r in reversed(records) if r["role"] in rounds.WORKER_ROLES), None)
+    if worker and _worker_failed(worker):
+        reason = _error_reason(worker, worker.get("outcome") or "failed")
+        return _Status("attention", "执行失败", reason, worker["round"])
     if review.get("outcome") == "BLOCKED":
-        return "review_blocked"
+        return _Status("attention", "复核受阻", "review_blocked", review["round"])
     if review.get("outcome") == "REQUEST_CHANGES":
-        return "review_changes_requested"
+        return _Status("attention", "需修改", "review_changes_requested", review["round"])
     if verify.get("outcome") in ("FAIL", "ERROR"):
-        return f"verify_{verify['outcome'].lower()}"
+        return _Status("attention", "验证失败", f"verify_{verify['outcome'].lower()}", verify["round"])
     if review.get("outcome") == "ERROR":
-        return _error_reason(review, "review_error")
-    _, detail = _attention(task, verify, review, finalization, include_role=True)
-    if detail:
-        return detail
-    if (finalization and finalization["freshness"] == "not_checked"
-            and finalization["decision"] in ("blocked", "changes_requested")):
-        return f"finalization_{finalization['decision']}"
-    return ""
+        return _Status("attention", "复核出错", _error_reason(review, "review_error"), review["round"])
+    concern = concern or _evidence_issue(verify, review, finalization)
+    if concern:
+        return concern
+    decision = finalization["decision"] if finalization and finalization["freshness"] == "not_checked" else None
+    if decision in ("blocked", "changes_requested"):
+        label = "终审受阻" if decision == "blocked" else "需修改"
+        return _Status("attention", label, f"finalization_{decision}", finalization["round"])
+
+    # Plans track the main session's progress. Only recorded checks establish a pass.
+    finished = lifecycle.session_finished(task)
+    statuses = {step["status"] for step in _saved_plan(task)}
+    if not finished and "in_progress" in statuses:
+        return _Status("active", "进行中")
+    if not finished and "pending" in statuses:
+        return _Status("idle", "待继续" if "completed" in statuses else "待开始")
+    if finished and statuses - {"completed"}:
+        return _Status("idle", "已结束")
+    if latest.get("role") in ("verify", "review") and latest.get("outcome") == "PASS":
+        return _Status("passed", _ROLES[latest["role"]] + "通过")
+    if (decision == "accepted" and records and finalization["evidence"]
+            and finalization["observation_sha256"] and not finalization["unresolved"]):
+        return _Status("passed", "终审通过")
+    if latest.get("role") in rounds.WORKER_ROLES:
+        return _Status("idle", "已返工" if latest["role"] == "rework" and not finished else "已执行")
+    if finished or records:
+        return _Status("idle", "已结束")
+    return _Status("idle", "步骤完成" if statuses else "待开始")
 
 
-def _attention_round(task: dict, verify: dict, review: dict, stale: bool,
-                     finalization: Optional[dict], *, quiet: Optional[int] = None) -> Optional[int]:
-    if _unresolved_apply(task):
-        return None
-    records = task["rounds"]
-    if not records:
-        if (finalization and finalization["freshness"] == "not_checked"
-                and finalization["decision"] in ("blocked", "changes_requested")):
-            return finalization.get("round")
-        return None
-    latest = records[-1]
-    if any(record["status"] == "running" for record in records[:-1]):
-        return None
-    if latest["status"] == "running":
-        return latest.get("round") if (stale or quiet is not None) else None
-    if latest["status"] in ("interrupted", "timeout", "failed"):
-        return latest.get("round")
-    if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
-        return latest.get("round")
-    if review.get("outcome") in ("BLOCKED", "REQUEST_CHANGES"):
-        return review.get("round")
-    if verify.get("outcome") in ("FAIL", "ERROR"):
-        return verify.get("round")
-    if review.get("outcome") == "ERROR":
-        return review.get("round")
-    _, detail = _attention(task, verify, review, finalization, include_role=True)
-    if detail:
-        return None
-    if (finalization and finalization["freshness"] == "not_checked"
-            and finalization["decision"] in ("blocked", "changes_requested")):
-        return finalization.get("round")
-    return None
-
-
-def _round_issue(task: dict, record: dict, verify: dict, review: dict,
+def _round_issue(record: dict, audit: _Audit, verify: dict, review: dict,
                  finalization: Optional[dict]) -> Optional[str]:
     if record["status"] == "running":
         return None
-    audit = record.get("observation") or {}
-    if audit.get("unexpected_edits"):
-        return "unexpected_edits"
+    if audit.level == "blocked":
+        return "unexpected_edits" if "unexpected_edits" in audit.reasons else "out_of_scope"
     if record["status"] == "interrupted":
         return "interrupted"
-    complete = audit.get("audit_complete", not task["use_worktree"])
-    if complete is not True:
+    if audit.level == "incomplete":
         return "audit_incomplete"
     if record is not verify and record is not review:
         return None
-    warnings = rounds.evidence_warnings(verify, review)
-    if finalization and acceptance.unverified_cleared(finalization):
-        warnings = [
-            warning for warning in warnings
-            if not (warning.startswith("verdict_advisory:") and "UNVERIFIED" in warning)
-        ]
+    warnings = _evidence_warnings(verify, review, finalization)
     if record is review:
         for warning in warnings:
             if warning.startswith("verdict_inconsistency:"):
@@ -400,7 +497,7 @@ def _summary_with_meta(task_id: str, task: dict, supported: bool, now: datetime,
     row = dict(title=task.get("title") or task_id, project=project,
                group="idle", status="旧版", step="-", verify="-", review="-", finalization="-", age="-")
     meta: dict = {"finalization": None, "runtime": None, "stale": False, "quiet": None,
-                  "verify": {}, "review": {}}
+                  "audits": {}}
     if not supported:
         return row, meta
     records = task["rounds"]
@@ -431,28 +528,20 @@ def _summary_with_meta(task_id: str, task: dict, supported: bool, now: datetime,
             row["age"] = _age(max(0, int((now - updated).total_seconds())))
         except ValueError:
             pass
-    row["group"], row["status"] = _status(task, verify, review, stale, finalization, quiet=quiet)
-    if include_reason and row["group"] == "attention":
-        reason = _attention_reason(task, verify, review, stale, finalization, quiet=quiet)
-        if reason:
-            row["attention_reason"] = reason
-    # Main-session work can continue between CLI rounds, including before the first one.
-    steps = _saved_plan(task)
-    if steps and row["group"] not in ("active", "attention"):
-        statuses = {step["status"] for step in steps}
-        if lifecycle.session_finished(task):
-            if statuses == {"completed"}:
-                row["group"], row["status"] = "passed", "已完成"
-            else:
-                row["group"], row["status"] = "idle", "已结束"
-        elif "in_progress" in statuses:
-            row["group"], row["status"] = "active", "进行中"
-        elif "pending" in statuses:
-            row["group"], row["status"] = "idle", "待继续" if "completed" in statuses else "待开始"
-        elif not records:
-            row["status"] = "步骤完成"
-    meta.update(finalization=finalization, runtime=runtime, stale=stale, quiet=quiet,
-                verify=verify, review=review)
+    audits = {record["round"]: _round_audit(task, record) for record in records}
+    status = _resolve_status(task, verify, review, finalization, audits, stale, quiet)
+    row.update(group=status.group, status=status.label)
+    if include_reason and status.reason:
+        row["attention_reason"] = status.reason
+        if status.number is not None:
+            row["attention_round"] = status.number
+    if records:
+        row["is_running"] = any(record["status"] == "running" for record in records)
+        if include_reason:
+            row.update(high_risk=status.high_risk, audit=_audit_summary(audits), execution=_execution_summary(records))
+    elif status.high_risk:
+        row["high_risk"] = True
+    meta.update(finalization=finalization, runtime=runtime, stale=stale, quiet=quiet, audits=audits)
     return row, meta
 
 
@@ -481,14 +570,14 @@ def _columns(width: int, status_width: int = 8) -> list[tuple[str, str, int]]:
 
 def _overview(rows: list[dict], width: int, height: Optional[int], color: bool, watch: bool, title: str) -> str:
     rows.sort(key=lambda row: _GROUPS.index(row["group"]))
-    active = sum(row["group"] == "active" for row in rows)
+    active = sum(row["group"] == "active" or row.get("is_running", False) for row in rows)
     attention = sum(row["group"] == "attention" for row in rows)
     heading = f"运行中 {active}    需关注 {attention}    共 {len(rows)} 项"
     if width >= 50:
         heading = title + "    " + heading
     if watch and width >= 78:
         heading += "     每 2 秒刷新    Ctrl+C 退出"
-    columns = _columns(width, 10 if any(row["status"] == "较久无输出" for row in rows) else 8)
+    columns = _columns(width, 10 if any(len(row["status"]) > 4 for row in rows) else 8)
     lines = [_fit(heading, width).rstrip(), "  ".join(_fit(label, size) for _, label, size in columns).rstrip()]
     if color:
         lines[0] = f"\x1b[1m{lines[0]}\x1b[0m"
@@ -565,24 +654,11 @@ def _log_preview(folder: Path, record: dict) -> str:
     return ""
 
 
-def _has_delivery_blocker(task: dict, record: dict) -> bool:
-    if record["status"] == "running":
-        return False
-    audit = record.get("observation") or {}
-    if audit.get("unexpected_edits"):
-        return True
-    # Worktree delivery requires a positive audit even for older records.
-    complete = audit.get("audit_complete", not task["use_worktree"])
-    return record["status"] == "interrupted" or complete is not True
-
-
-def _is_superseded(task: dict, records: list[dict], index: int) -> bool:
+def _is_superseded(records: list[dict], index: int) -> bool:
     record = records[index]
     if record["status"] == "running":
         return False
     if record["status"] == "completed" and record.get("outcome") in (None, "PASS"):
-        return False
-    if _has_delivery_blocker(task, record):
         return False
     later = records[index + 1:]
     if any(item["role"] in rounds.WORKER_ROLES for item in later):
@@ -608,10 +684,7 @@ def _rework_trigger(records: list[dict], end_index: int,
         matching = [item for item in finalizations if item.get("round") == prev_round]
         if matching and matching[-1].get("decision") == "changes_requested":
             return prev_round, "finalization_changes_requested"
-        if prev["role"] in rounds.WORKER_ROLES and (
-            prev["status"] in ("failed", "timeout", "interrupted")
-            or prev.get("outcome") in ("FAIL", "ERROR")
-        ):
+        if prev["role"] in rounds.WORKER_ROLES and _worker_failed(prev):
             return prev_round, "worker_failed"
     return None, None
 
@@ -640,10 +713,7 @@ def _rework_info(task_id: str, task: dict, row: dict, finished: bool,
     elif latest and latest["role"] == "rework" and latest["status"] == "running":
         phase = "active"
         rework_idx = len(records) - 1
-    elif latest and latest["role"] == "rework" and (
-        latest["status"] in ("interrupted", "timeout", "failed")
-        or latest.get("outcome") in ("FAIL", "ERROR")
-    ):
+    elif latest and latest["role"] == "rework" and _worker_failed(latest):
         phase = "failed"
         rework_idx = len(records) - 1
     elif (row["group"] == "attention"
@@ -658,7 +728,8 @@ def _rework_info(task_id: str, task: dict, row: dict, finished: bool,
         else:
             summary = finalization if finalization is not None else _finalization_summary(task_id, task)
             trigger_round = summary["round"] if summary else None
-    elif latest and latest["role"] == "rework" and latest["status"] == "completed" and row["group"] != "attention":
+    elif (latest and latest["role"] == "rework" and latest["status"] == "completed"
+          and row["group"] not in ("attention", "passed")):
         phase = "awaiting_check"
         rework_idx = len(records) - 1
     elif count > 0:
@@ -686,23 +757,23 @@ def _rework_info(task_id: str, task: dict, row: dict, finished: bool,
     return info
 
 
-def _plan(task: dict, row: dict, finished: bool, now: Optional[datetime] = None, *,
-          runtime: Optional[dict] = None, finalization: Optional[dict] = None,
-          is_stalled: bool = False) -> list[dict]:
-    steps = _saved_plan(task)
-    if steps:
-        in_progress_count = sum(1 for step in steps if step["status"] == "in_progress")
-        result = []
-        for step in steps:
-            status = step["status"]
-            if finished and status != "completed":
-                status = "stopped"
-            elif row["group"] == "attention" and status == "in_progress" and in_progress_count == 1:
-                status = "attention"
-            result.append({"title": step["title"], "status": status})
-        return result
+def _plan(steps: list[dict], row: dict, finished: bool) -> list[dict]:
+    in_progress_count = sum(1 for step in steps if step["status"] == "in_progress")
+    result = []
+    for step in steps:
+        status = step["status"]
+        if finished and status != "completed":
+            status = "stopped"
+        elif row["group"] == "attention" and status == "in_progress" and in_progress_count == 1:
+            status = "attention"
+        result.append({"title": step["title"], "status": status})
+    return result
 
-    # Older tasks have only their recorded rounds. A check passing does not close the task.
+
+def _round_steps(task: dict, row: dict, meta: dict, now: datetime) -> list[dict]:
+    runtime = meta["runtime"]
+    is_stalled = meta["stale"] or meta["quiet"] is not None
+    # When a custom plan exists, the actual rounds get a separate timeline.
     records = task["rounds"]
     verify, review = rounds.current_checks(records)
     raw_finalizations = task.get("finalizations")
@@ -711,17 +782,17 @@ def _plan(task: dict, row: dict, finished: bool, now: Optional[datetime] = None,
         if isinstance(raw_finalizations, list) else []
     )
     latest = records[-1] if records else None
-    current_time = now if now is not None else datetime.now(timezone.utc)
     result = []
     rework_seq = 0
     for index, record in enumerate(records):
         role = record["role"]
         agent = _AGENTS.get(str(record.get("agent")))
         title = _ROLES[role] + (f" · {agent}" if agent else "")
-        issue = _round_issue(task, record, verify, review, finalization)
-        superseded = False if issue is not None else _is_superseded(task, records, index)
+        audit = meta["audits"][record["round"]]
+        issue = _round_issue(record, audit, verify, review, meta["finalization"])
+        superseded = issue is None and _is_superseded(records, index)
         if record["status"] == "running":
-            status = "in_progress" if row["group"] == "active" else "attention"
+            status = "attention" if is_stalled or record is not latest else "in_progress"
         elif issue is not None:
             status = "attention"
         elif record["status"] == "completed" and record.get("outcome") in (None, "PASS"):
@@ -750,7 +821,14 @@ def _plan(task: dict, row: dict, finished: bool, now: Optional[datetime] = None,
             item["superseded"] = True
         if issue is not None:
             item["issue"] = issue
-        duration = _round_duration_sec(record, current_time, runtime if record is latest else None)
+        if audit.reasons:
+            item["audit_level"] = audit.level
+        if row["plan"] and type(record.get("exit_code")) is int:
+            item["exit_code"] = record["exit_code"]
+        diagnosis = _diagnosis(record)
+        if diagnosis:
+            item["diagnosis_kind"] = diagnosis["kind"]
+        duration = _round_duration_sec(record, now, runtime if record is latest else None)
         if duration is not None:
             item["duration_sec"] = duration
         if record["status"] == "running" and record is latest:
@@ -782,15 +860,8 @@ def json_board(session_id: Optional[str], include_finished: bool = False, log_id
             is_finished = lifecycle.session_finished(task)
             finalization = meta["finalization"]
             runtime = meta["runtime"]
-            is_stalled = bool(meta["stale"] or meta["quiet"] is not None)
             if lifecycle._has_uncleaned_worktree(entry, task):
                 row["worktree_active"] = True
-            if row["group"] == "attention":
-                att_round = _attention_round(
-                    task, meta["verify"], meta["review"], meta["stale"], finalization, quiet=meta["quiet"],
-                )
-                if type(att_round) is int:
-                    row["attention_round"] = att_round
             latest = records[-1] if records else None
             if latest and latest.get("status") == "running":
                 running_sec = _round_duration_sec(latest, now, runtime)
@@ -803,8 +874,10 @@ def json_board(session_id: Optional[str], include_finished: bool = False, log_id
                 row["rework"] = rework_info
             if session_id and (include_finished or task.get("plan")):
                 row["finished"] = is_finished
-                row["plan"] = _plan(task, row, is_finished, now, runtime=runtime,
-                                    finalization=finalization, is_stalled=is_stalled)
+                steps = _saved_plan(task)
+                row["plan"] = _plan(steps, row, is_finished)
+                if records:
+                    row["round_steps" if steps else "plan"] = _round_steps(task, row, meta, now)
             elif session_id is None:
                 row["finished"] = is_finished
         row.update(

@@ -205,6 +205,70 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(self.invoke(agent, json.dumps(structured).encode())["is_error"])
         self.assertFalse(self.invoke("agy", b'{"event":"result","status":"success","response":"ok"}')["is_error"])
 
+    def test_claude_auto_mode_result_keeps_failure_and_sanitizes_metadata(self):
+        secret = "private-command /private/path"
+        denials = [
+            {"tool_name": "Bash", "tool_use_id": "bash-1", "tool_input": {"command": secret},
+             "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "Bash", "tool_use_id": "bash-1", "tool_input": {"command": secret},
+             "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "/private/secret-tool", "tool_use_id": "x-1", "tool_input": {"path": secret},
+             "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "Read", "tool_use_id": "read-1", "tool_input": {"path": secret}},
+            {"tool_name": "Bash", "tool_use_id": "bash-2", "auto_mode_unchecked": "allowed"},
+        ]
+        result_event = {
+            "type": "result", "subtype": "success", "is_error": True, "session_id": SESSION_ID,
+            "errors": [f"Auto mode could not decide Bash (4 calls): {secret} [auto_mode_unchecked]"],
+            "result": "partial body", "permission_denials": denials,
+        }
+        data = (
+            json.dumps({"type": "system", "subtype": "init", "session_id": SESSION_ID}) + "\n" +
+            json.dumps(result_event) + "\n"
+        ).encode()
+        result = self.invoke("claude", data, exit_code=1)
+        self.assertTrue(result["is_error"])
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["result_text"], "partial body")
+        self.assertIn("Claude reported an error result", result["errors"])
+        self.assertIn("auto_mode_unchecked", result["errors"])
+        serialized = json.dumps(result)
+        for secret_part in ("private", "secret-tool", "tool_input"):
+            self.assertNotIn(secret_part, serialized)
+        self.assertEqual(result["permission_denials"], [
+            {"tool_name": "Bash", "tool_use_id": "bash-1", "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "Bash", "tool_use_id": "bash-1", "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "other", "tool_use_id": "x-1", "auto_mode_unchecked": "no_verdict"},
+            {"tool_name": "Read", "tool_use_id": "read-1"},
+            {"tool_name": "Bash", "tool_use_id": "bash-2"},
+        ])
+        self.assertTrue(self.invoke("claude", data, output_complete=False)["is_error"])
+        assistant = {"type": "assistant", "message": {"content": [{"type": "text", "text": "partial"}]}}
+        empty = dict(result_event, result="")
+        partial = self.invoke("claude", (json.dumps(assistant) + "\n" + json.dumps(empty)).encode())
+        self.assertEqual(partial["result_text"], "partial")
+        self.assertTrue(partial["is_error"])
+
+        success = self.invoke("claude", json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "session_id": SESSION_ID,
+            "result": MESSAGE, "errors": ["[auto_mode_unchecked]"],
+        }).encode())
+        self.assertFalse(success["is_error"])
+        self.assertNotIn("auto_mode_unchecked", success["errors"])
+
+        prose = self.invoke("claude", json.dumps({
+            "type": "result", "subtype": "error_during_execution", "is_error": True,
+            "session_id": SESSION_ID, "result": f"Auto mode {secret} [auto_mode_unchecked]",
+        }).encode(), exit_code=1)
+        self.assertTrue(prose["is_error"])
+        self.assertNotIn("auto_mode_unchecked", prose["errors"])
+        missing = self.invoke("claude", json.dumps({
+            "type": "result", "subtype": "error_during_execution", "is_error": True,
+            "session_id": SESSION_ID, "result": "failed",
+            "errors": ["missing tool_result [missing_tool_result]"],
+        }).encode(), exit_code=1)
+        self.assertNotIn("auto_mode_unchecked", missing["errors"])
+
     def test_codex_terminal_and_warnings(self):
         samples = SAMPLES["codex"]
         commentary = samples["missing_terminal"] + b'{"type":"turn.completed"}'

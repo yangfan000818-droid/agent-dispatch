@@ -410,9 +410,54 @@ class TestRounds(DispatchTestBase):
         record = state.load_state("t1")["rounds"][-1]
         self.assertEqual(record["status"], "failed")
         self.assertFalse(record["observation"]["audit_complete"])
+        self.assertEqual(record["observation"]["audit_reasons"], ["snapshot_failed"])
         self.assertIsNone(record["observation"]["post_snapshot"])
         self.assertIsNone(record["observation"]["touched_files"])
         self.assertTrue(self.command("status")["audit_incomplete"])
+
+    def test_plain_round_records_clean_and_distinct_audit_reasons(self):
+        clean = self.command("verify", "--cmd", "true")
+        observation = clean["observation"]
+        self.assertTrue(observation["audit_complete"])
+        self.assertEqual(observation["audit_reasons"], [])
+        self.assertNotIn("file_limit", observation)
+        snapshot = json.loads(Path(observation["pre_snapshot"]).read_text(encoding="utf-8"))
+        self.assertNotIn("audit_reasons", snapshot)
+        self.assertNotIn("file_limit", snapshot)
+        (self.repo / "large").write_text("0123456789")
+        (self.repo / "unreadable").write_text("abc")
+        real_hash = workspace.sha256_file
+
+        def failing_hash(path, *, root=None):
+            return None if path.name == "unreadable" else real_hash(path, root=root)
+
+        with mock.patch.object(workspace, "MAX_HASH_FILE_BYTES", 5), \
+                mock.patch.object(workspace, "sha256_file", side_effect=failing_hash):
+            result = self.command("verify", "--cmd", "true")
+        observation = result["observation"]
+        self.assertFalse(observation["audit_complete"])
+        self.assertTrue(observation["hash_skipped"])
+        self.assertCountEqual(observation["audit_reasons"],
+                              ["large_file_hash_skipped", "read_failed"])
+        self.assertEqual(len(observation["audit_reasons"]), 2)
+        self.assertNotIn("file_limit", observation)
+        self.assertEqual(state.load_state("t1")["rounds"][-1]["observation"]["audit_reasons"],
+                         observation["audit_reasons"])
+
+    def test_round_observation_records_file_limit_and_dedupes_reasons(self):
+        for name in ("a", "b"):
+            (self.repo / name).write_text("x")
+        with mock.patch.object(workspace, "MAX_FILES", 1):
+            result = self.command("verify", "--cmd", "true")
+        observation = result["observation"]
+        self.assertEqual(observation["coverage"], "partial")
+        self.assertFalse(observation["audit_complete"])
+        self.assertEqual(observation["audit_reasons"], ["file_limit_exceeded"])
+        self.assertEqual(observation["file_limit"], 1)
+        self.assertEqual(result["warnings"].count("File limit exceeded (1)"), 1)
+        saved = state.load_state("t1")["rounds"][-1]["observation"]
+        self.assertEqual(saved["audit_reasons"], ["file_limit_exceeded"])
+        self.assertEqual(saved["file_limit"], 1)
 
     def test_valid_json_cannot_override_execution_failure(self):
         for flag, code, status in (("is_error", 1, "failed"), ("timed_out", 124, "timeout"),

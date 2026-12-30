@@ -30,6 +30,19 @@ CLAUDE_PERMISSION_MODES = (
 )
 CLAUDE_READONLY_TOOLS = "Read,Glob,Grep"
 CLAUDE_READONLY_DISALLOWED_TOOLS = ["Edit", "Write", "NotebookEdit", "MultiEdit"]
+CLAUDE_TOOL_NAMES = frozenset({
+    "Agent", "AskUserQuestion", "Bash", "BashOutput", "Edit", "EnterPlanMode", "ExitPlanMode",
+    "Glob", "Grep", "KillShell", "LS", "ListMcpResourcesTool", "Monitor", "MultiEdit",
+    "NotebookEdit", "NotebookRead", "Read", "ReadMcpResourceTool", "Skill", "SlashCommand",
+    "Task", "TaskCreate", "TaskGet", "TaskList", "TaskOutput", "TaskStop", "TaskUpdate",
+    "TodoWrite", "WebFetch", "WebSearch", "Workflow", "Write",
+})
+CLAUDE_ANONYMOUS_TOOL = "other"
+AUTO_MODE_UNCHECKED = "no_verdict"
+AUTO_MODE_UNCHECKED_CODE = "auto_mode_unchecked"
+_CLAUDE_RESULT_CODES = (AUTO_MODE_UNCHECKED_CODE,)
+_CLAUDE_ERROR_CODE_RE = re.compile(r"\[([a-z][a-z0-9_]{1,63})\]")
+_CLAUDE_TOOL_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
 
 def valid_session_id(agent: str, session_id: Any) -> bool:
@@ -289,6 +302,63 @@ class _SessionID:
             self.errors.append(f"{self.agent} protocol error: invalid session ID")
 
 
+def safe_claude_tool_name(value: Any) -> str:
+    if isinstance(value, str) and value in CLAUDE_TOOL_NAMES:
+        return value
+    return CLAUDE_ANONYMOUS_TOOL
+
+
+def claude_result_error_codes(event: Any) -> List[str]:
+    """Allowlisted short error codes from a Claude terminal result, never raw text."""
+    raw = event.get("errors") if isinstance(event, dict) else None
+    items = raw if isinstance(raw, list) else [raw] if isinstance(raw, str) else []
+    found: List[str] = []
+    for item in items[:50]:
+        if not isinstance(item, str):
+            continue
+        sample = item[:8192]
+        for match in _CLAUDE_ERROR_CODE_RE.finditer(sample):
+            code = match.group(1)
+            if code in _CLAUDE_RESULT_CODES and code not in found:
+                found.append(code)
+        stripped = sample.strip()
+        if stripped in _CLAUDE_RESULT_CODES and stripped not in found:
+            found.append(stripped)
+    return found
+
+
+def claude_result_is_error(event: Any) -> bool:
+    if not isinstance(event, dict):
+        return False
+    if event.get("is_error"):
+        return True
+    if _text(event.get("subtype")).lower().startswith("error"):
+        return True
+    if event.get("is_error") is not None:
+        return False
+    return bool(claude_result_error_codes(event))
+
+
+def sanitize_claude_permission_denials(value: Any) -> List[Dict[str, str]]:
+    """Keep only safe metadata: no tool inputs, commands or paths."""
+    denials: List[Dict[str, str]] = []
+    for item in state.as_list(value):
+        if not isinstance(item, dict):
+            continue
+        raw_name = item.get("tool_name")
+        if not isinstance(raw_name, str):
+            raw_name = item.get("tool")
+        entry = {"tool_name": safe_claude_tool_name(raw_name)}
+        tool_id = item.get("tool_use_id")
+        if isinstance(tool_id, str) and _CLAUDE_TOOL_ID_RE.fullmatch(tool_id):
+            entry["tool_use_id"] = tool_id
+        marker = item.get("auto_mode_unchecked")
+        if isinstance(marker, str) and marker == AUTO_MODE_UNCHECKED:
+            entry["auto_mode_unchecked"] = AUTO_MODE_UNCHECKED
+        denials.append(entry)
+    return denials
+
+
 def parse_claude_output(stdout_path: Path) -> Dict[str, Any]:
     result: Dict[str, Any] = {}
     partial = ""
@@ -302,22 +372,26 @@ def parse_claude_output(stdout_path: Path) -> Dict[str, Any]:
                     partial = _text(block.get("text")) or partial
         elif event["type"] == "result":
             result = event
-            if not errors and (result.get("is_error") or _text(result.get("subtype")).lower().startswith("error")):
+            if not errors and claude_result_is_error(result):
                 errors.append("Claude reported an error result")
+    if result and claude_result_is_error(result):
+        for code in claude_result_error_codes(result):
+            if code not in errors:
+                errors.append(code)
     text = _text(result.get("result"))
     structured = result.get("structured_output")
     if not result or (not session.value and not session.invalid) or not _has_payload(text, structured):
         errors.append("Claude protocol error: missing result, session_id or payload")
     return {
         "session_id": session.value,
-        "result_text": text if result else partial,
+        "result_text": text or (partial if errors and structured is None else ""),
         "structured_output": structured,
         "parsed_is_error": bool(errors),
         "errors": errors,
         "cost_usd": result.get("total_cost_usd"),
         "usage": result.get("usage"),
         "models_used": list(_object(result.get("modelUsage"))),
-        "permission_denials": state.as_list(result.get("permission_denials")),
+        "permission_denials": sanitize_claude_permission_denials(result.get("permission_denials")),
     }
 
 
