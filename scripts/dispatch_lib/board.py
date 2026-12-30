@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import math
 import os
 from pathlib import Path
 import shutil
@@ -200,6 +201,11 @@ def _status(task: dict, verify: dict, review: dict, stale: bool,
         return "attention", "回灌待查"
     records = task["rounds"]
     if not records:
+        if finalization and finalization["freshness"] == "not_checked":
+            if finalization["decision"] == "blocked":
+                return "attention", "终审受阻"
+            if finalization["decision"] == "changes_requested":
+                return "attention", "需修改"
         return "idle", "待开始"
     latest = records[-1]
     if any(record["status"] == "running" for record in records[:-1]):
@@ -255,6 +261,9 @@ def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, final
         return f"apply_state={phase}"
     records = task["rounds"]
     if not records:
+        if (finalization and finalization["freshness"] == "not_checked"
+                and finalization["decision"] in ("blocked", "changes_requested")):
+            return f"finalization_{finalization['decision']}"
         return ""
     latest = records[-1]
     if any(record["status"] == "running" for record in records[:-1]):
@@ -284,6 +293,95 @@ def _attention_reason(task: dict, verify: dict, review: dict, stale: bool, final
     return ""
 
 
+def _attention_round(task: dict, verify: dict, review: dict, stale: bool,
+                     finalization: Optional[dict], *, quiet: Optional[int] = None) -> Optional[int]:
+    if _unresolved_apply(task):
+        return None
+    records = task["rounds"]
+    if not records:
+        if (finalization and finalization["freshness"] == "not_checked"
+                and finalization["decision"] in ("blocked", "changes_requested")):
+            return finalization.get("round")
+        return None
+    latest = records[-1]
+    if any(record["status"] == "running" for record in records[:-1]):
+        return None
+    if latest["status"] == "running":
+        return latest.get("round") if (stale or quiet is not None) else None
+    if latest["status"] in ("interrupted", "timeout", "failed"):
+        return latest.get("round")
+    if latest["role"] in ("work", "rework") and latest["outcome"] in ("FAIL", "ERROR"):
+        return latest.get("round")
+    if review.get("outcome") in ("BLOCKED", "REQUEST_CHANGES"):
+        return review.get("round")
+    if verify.get("outcome") in ("FAIL", "ERROR"):
+        return verify.get("round")
+    if review.get("outcome") == "ERROR":
+        return review.get("round")
+    _, detail = _attention(task, verify, review, finalization, include_role=True)
+    if detail:
+        return None
+    if (finalization and finalization["freshness"] == "not_checked"
+            and finalization["decision"] in ("blocked", "changes_requested")):
+        return finalization.get("round")
+    return None
+
+
+def _round_issue(task: dict, record: dict, verify: dict, review: dict,
+                 finalization: Optional[dict]) -> Optional[str]:
+    audit = record.get("observation") or {}
+    if audit.get("unexpected_edits"):
+        return "unexpected_edits"
+    if record["status"] == "interrupted":
+        return "interrupted"
+    complete = audit.get("audit_complete", not task["use_worktree"])
+    if complete is not True:
+        return "audit_incomplete"
+    if record is not verify and record is not review:
+        return None
+    warnings = rounds.evidence_warnings(verify, review)
+    if finalization and acceptance.unverified_cleared(finalization):
+        warnings = [
+            warning for warning in warnings
+            if not (warning.startswith("verdict_advisory:") and "UNVERIFIED" in warning)
+        ]
+    if record is review:
+        for warning in warnings:
+            if warning.startswith("verdict_inconsistency:"):
+                return "verdict_inconsistency"
+            if warning.startswith("review_evidence_missing:"):
+                return "evidence_missing"
+            if warning.startswith("verdict_advisory:") and "UNVERIFIED" in warning:
+                return "unverified"
+            if warning.startswith("verify R"):
+                return "verify_stale" if warning.endswith("stale") else "verify_unknown"
+    if record is verify:
+        for warning in warnings:
+            if warning.startswith("zero_tests:"):
+                return "zero_tests"
+            if warning.startswith("verify_output_incomplete:"):
+                return "output_incomplete"
+    return None
+
+
+def _round_duration_sec(record: dict, now: datetime, runtime: Optional[dict] = None) -> Optional[int]:
+    if record["status"] == "running":
+        raw_started = record.get("started_at")
+        if isinstance(raw_started, str) and raw_started:
+            try:
+                started = progress._timestamp(raw_started)
+                return max(0, int((now - started).total_seconds()))
+            except ValueError:
+                pass
+        if runtime and progress._valid_seconds(runtime.get("elapsed_sec")):
+            return int(round(runtime["elapsed_sec"]))
+        return None
+    val = record.get("duration_sec")
+    if type(val) in (int, float) and math.isfinite(val) and val >= 0:
+        return int(round(val))
+    return None
+
+
 def _saved_plan(task: dict) -> list[dict]:
     steps = task.get("session_finished_plan" if lifecycle.session_finished(task) else "plan")
     if isinstance(steps, list) and all(
@@ -294,12 +392,15 @@ def _saved_plan(task: dict) -> list[dict]:
     return []
 
 
-def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, include_reason: bool = False) -> dict:
+def _summary_with_meta(task_id: str, task: dict, supported: bool, now: datetime,
+                       *, include_reason: bool = False) -> tuple[dict, dict]:
     project = Path(str(task.get("cwd") or task.get("source_cwd") or "")).name
     row = dict(title=task.get("title") or task_id, project=project,
                group="idle", status="旧版", step="-", verify="-", review="-", finalization="-", age="-")
+    meta: dict = {"finalization": None, "runtime": None, "stale": False, "quiet": None,
+                  "verify": {}, "review": {}}
     if not supported:
-        return row
+        return row, meta
     records = task["rounds"]
     latest = records[-1] if records else {}
     verify, review = rounds.current_checks(records)
@@ -312,6 +413,7 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, includ
         row["step"] = f"{agent} / {_ROLES[latest['role']]}"
     stale = False
     quiet = None
+    runtime = None
     if latest.get("status") == "running":
         runtime = progress.read(task)
         if runtime:
@@ -347,6 +449,13 @@ def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, includ
             row["group"], row["status"] = "idle", "待继续" if "completed" in statuses else "待开始"
         elif not records:
             row["status"] = "步骤完成"
+    meta.update(finalization=finalization, runtime=runtime, stale=stale, quiet=quiet,
+                verify=verify, review=review)
+    return row, meta
+
+
+def _summary(task_id: str, task: dict, supported: bool, now: datetime, *, include_reason: bool = False) -> dict:
+    row, _ = _summary_with_meta(task_id, task, supported, now, include_reason=include_reason)
     return row
 
 
@@ -454,32 +563,203 @@ def _log_preview(folder: Path, record: dict) -> str:
     return ""
 
 
-def _plan(task: dict, row: dict, finished: bool) -> list[dict]:
+def _has_delivery_blocker(task: dict, record: dict) -> bool:
+    audit = record.get("observation") or {}
+    if audit.get("unexpected_edits"):
+        return True
+    # Worktree delivery requires a positive audit even for older records.
+    complete = audit.get("audit_complete", not task["use_worktree"])
+    return record["status"] == "interrupted" or complete is not True
+
+
+def _is_superseded(task: dict, records: list[dict], index: int) -> bool:
+    record = records[index]
+    if record["status"] == "running":
+        return False
+    if record["status"] == "completed" and record.get("outcome") in (None, "PASS"):
+        return False
+    if _has_delivery_blocker(task, record):
+        return False
+    later = records[index + 1:]
+    if any(item["role"] in rounds.WORKER_ROLES for item in later):
+        return True
+    return record["role"] in ("verify", "review") and any(item["role"] == record["role"] for item in later)
+
+
+def _rework_trigger(records: list[dict], end_index: int,
+                    finalizations: list[dict]) -> tuple[Optional[int], Optional[str]]:
+    prefix = records[:end_index]
+    verify, review = rounds.current_checks(prefix)
+    if review.get("outcome") == "REQUEST_CHANGES":
+        return review.get("round"), "review_changes_requested"
+    if review.get("outcome") == "BLOCKED":
+        return review.get("round"), "review_blocked"
+    if verify.get("outcome") == "FAIL":
+        return verify.get("round"), "verify_fail"
+    if verify.get("outcome") == "ERROR":
+        return verify.get("round"), "verify_error"
+    if end_index > 0:
+        prev = prefix[-1]
+        prev_round = prev.get("round")
+        matching = [item for item in finalizations if item.get("round") == prev_round]
+        if matching and matching[-1].get("decision") == "changes_requested":
+            return prev_round, "finalization_changes_requested"
+        if prev["role"] in rounds.WORKER_ROLES and (
+            prev["status"] in ("failed", "timeout", "interrupted")
+            or prev.get("outcome") in ("FAIL", "ERROR")
+        ):
+            return prev_round, "worker_failed"
+    return None, None
+
+
+def _rework_info(task_id: str, task: dict, row: dict, finished: bool,
+                 finalization: Optional[dict] = None) -> Optional[dict]:
+    records = task["rounds"]
+    rework_indices = [i for i, r in enumerate(records) if r["role"] == "rework"]
+    count = len(rework_indices)
+    latest = records[-1] if records else None
+    raw_finalizations = task.get("finalizations")
+    finalizations = (
+        [item for item in raw_finalizations if isinstance(item, dict)]
+        if isinstance(raw_finalizations, list) else []
+    )
+    attention_reason = row.get("attention_reason") or ""
+
+    rework_idx: Optional[int] = None
+    trigger_round: Optional[int] = None
+    trigger_reason: Optional[str] = None
+    if finished:
+        if count == 0:
+            return None
+        phase = "history"
+        rework_idx = rework_indices[-1]
+    elif latest and latest["role"] == "rework" and latest["status"] == "running":
+        phase = "active"
+        rework_idx = len(records) - 1
+    elif latest and latest["role"] == "rework" and (
+        latest["status"] in ("interrupted", "timeout", "failed")
+        or latest.get("outcome") in ("FAIL", "ERROR")
+    ):
+        phase = "failed"
+        rework_idx = len(records) - 1
+    elif (row["group"] == "attention"
+          and attention_reason in ("review_changes_requested", "verify_fail", "finalization_changes_requested")):
+        phase = "requested"
+        trigger_reason = attention_reason
+        verify, review = rounds.current_checks(records)
+        if attention_reason == "review_changes_requested":
+            trigger_round = review.get("round")
+        elif attention_reason == "verify_fail":
+            trigger_round = verify.get("round")
+        else:
+            summary = finalization if finalization is not None else _finalization_summary(task_id, task)
+            trigger_round = summary["round"] if summary else None
+    elif latest and latest["role"] == "rework" and latest["status"] == "completed" and row["group"] != "attention":
+        phase = "awaiting_check"
+        rework_idx = len(records) - 1
+    elif count > 0:
+        phase = "history"
+        rework_idx = rework_indices[-1]
+    else:
+        return None
+
+    info: dict = {"count": count, "phase": phase}
+    if rework_idx is not None:
+        rec = records[rework_idx]
+        trigger_round, trigger_reason = _rework_trigger(records, rework_idx, finalizations)
+        agent = _AGENTS.get(str(rec.get("agent")))
+        if agent:
+            info["agent"] = agent
+        if type(rec.get("round")) is int and rec["round"] > 0:
+            info["round"] = rec["round"]
+        resumed = rec.get("resumed_from_round")
+        if type(resumed) is int and resumed > 0:
+            info["resumed_from_round"] = resumed
+    if type(trigger_round) is int and trigger_round > 0:
+        info["trigger_round"] = trigger_round
+    if trigger_reason is not None:
+        info["trigger_reason"] = trigger_reason
+    return info
+
+
+def _plan(task: dict, row: dict, finished: bool, now: Optional[datetime] = None, *,
+          runtime: Optional[dict] = None, finalization: Optional[dict] = None,
+          is_stalled: bool = False) -> list[dict]:
     steps = _saved_plan(task)
     if steps:
+        in_progress_count = sum(1 for step in steps if step["status"] == "in_progress")
         result = []
         for step in steps:
             status = step["status"]
             if finished and status != "completed":
                 status = "stopped"
-            elif row["group"] == "attention" and status == "in_progress":
+            elif row["group"] == "attention" and status == "in_progress" and in_progress_count == 1:
                 status = "attention"
             result.append({"title": step["title"], "status": status})
         return result
 
     # Older tasks have only their recorded rounds. A check passing does not close the task.
+    records = task["rounds"]
+    verify, review = rounds.current_checks(records)
+    raw_finalizations = task.get("finalizations")
+    finalizations = (
+        [item for item in raw_finalizations if isinstance(item, dict)]
+        if isinstance(raw_finalizations, list) else []
+    )
+    latest = records[-1] if records else None
+    current_time = now if now is not None else datetime.now(timezone.utc)
     result = []
-    for record in task["rounds"]:
+    rework_seq = 0
+    for index, record in enumerate(records):
         role = record["role"]
         agent = _AGENTS.get(str(record.get("agent")))
         title = _ROLES[role] + (f" · {agent}" if agent else "")
+        issue = _round_issue(task, record, verify, review, finalization)
+        superseded = False if issue is not None else _is_superseded(task, records, index)
         if record["status"] == "running":
             status = "in_progress" if row["group"] == "active" else "attention"
-        elif record["status"] == "completed" and record["outcome"] in (None, "PASS"):
+        elif issue is not None:
+            status = "attention"
+        elif record["status"] == "completed" and record.get("outcome") in (None, "PASS"):
             status = "completed"
+        elif superseded:
+            status = "stopped"
         else:
             status = "attention"
-        result.append({"title": title, "status": status})
+        item: dict = {"title": title, "status": status, "round": record["round"], "role": role}
+        if record["status"] != "completed":
+            item["round_status"] = record["status"]
+        if role == "rework":
+            rework_seq += 1
+            item["rework_index"] = rework_seq
+            trigger_round, trigger_reason = _rework_trigger(records, index, finalizations)
+            if type(trigger_round) is int and trigger_round > 0:
+                item["trigger_round"] = trigger_round
+            if trigger_reason is not None:
+                item["trigger_reason"] = trigger_reason
+        resumed = record.get("resumed_from_round")
+        if type(resumed) is int and resumed > 0:
+            item["resumed_from_round"] = resumed
+        if isinstance(record.get("outcome"), str) and record["outcome"]:
+            item["outcome"] = record["outcome"]
+        if superseded:
+            item["superseded"] = True
+        if issue is not None:
+            item["issue"] = issue
+        duration = _round_duration_sec(record, current_time, runtime if record is latest else None)
+        if duration is not None:
+            item["duration_sec"] = duration
+        if record["status"] == "running" and record is latest:
+            if runtime and isinstance(runtime.get("stage"), str):
+                item["stage"] = runtime["stage"]
+            if is_stalled:
+                item["stalled"] = True
+        if role == "verify" and isinstance(record.get("commands"), list):
+            cmds = [cmd for cmd in record["commands"] if isinstance(cmd, dict)]
+            if len(cmds) > 1 or any(cmd.get("outcome") != "PASS" for cmd in cmds):
+                item["commands_total"] = len(cmds)
+                item["commands_passed"] = sum(1 for cmd in cmds if cmd.get("outcome") == "PASS")
+        result.append(item)
     if not result and not finished and row["group"] != "attention":
         result.append({"title": "开始执行", "status": "pending"})
     return result
@@ -492,15 +772,37 @@ def json_board(session_id: Optional[str], include_finished: bool = False, log_id
         for row in tasks:
             row["finished"] = row["status"] in native.TERMINAL_STATUS_TEXT
     for entry, task, supported in _saved_entries(session_id, include_finished):
-        row = _summary(entry.name, task, supported, now, include_reason=True)
+        row, meta = _summary_with_meta(entry.name, task, supported, now, include_reason=True)
         records = task.get("rounds")
         if supported and records and entry.name == log_id:
             row["log"] = _log_preview(entry, records[-1])
-        if session_id and supported and (include_finished or task.get("plan")):
-            row["finished"] = lifecycle.session_finished(task)
-            row["plan"] = _plan(task, row, row["finished"])
-        elif session_id is None and supported:
-            row["finished"] = lifecycle.session_finished(task)
+        if supported:
+            is_finished = lifecycle.session_finished(task)
+            finalization = meta["finalization"]
+            runtime = meta["runtime"]
+            is_stalled = bool(meta["stale"] or meta["quiet"] is not None)
+            if row["group"] == "attention":
+                att_round = _attention_round(
+                    task, meta["verify"], meta["review"], meta["stale"], finalization, quiet=meta["quiet"],
+                )
+                if type(att_round) is int:
+                    row["attention_round"] = att_round
+            latest = records[-1] if records else None
+            if latest and latest.get("status") == "running":
+                running_sec = _round_duration_sec(latest, now, runtime)
+                if running_sec is not None:
+                    row["running_sec"] = running_sec
+                if runtime and isinstance(runtime.get("stage"), str):
+                    row["running_stage"] = runtime["stage"]
+            rework_info = _rework_info(entry.name, task, row, is_finished, finalization)
+            if rework_info is not None:
+                row["rework"] = rework_info
+            if session_id and (include_finished or task.get("plan")):
+                row["finished"] = is_finished
+                row["plan"] = _plan(task, row, is_finished, now, runtime=runtime,
+                                    finalization=finalization, is_stalled=is_stalled)
+            elif session_id is None:
+                row["finished"] = is_finished
         row.update(
             task_id=entry.name,
             title=str(row["title"]),

@@ -118,14 +118,81 @@ actor GhosttySession {
     }
 }
 
+struct ReworkInfo: Decodable, Equatable {
+    enum Phase: String, Decodable {
+        case requested, active, failed, history, unknown
+        case awaitingCheck = "awaiting_check"
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Phase(rawValue: value) ?? .unknown
+        }
+    }
+
+    let count: Int
+    let phase: Phase
+    let agent: String?
+    let round: Int?
+    let triggerRound: Int?
+    let triggerReason: String?
+    let resumedFromRound: Int?
+}
+
 struct PlanStep: Decodable, Equatable {
     enum Status: String, Decodable {
-        case completed, pending, attention, stopped
+        case completed, pending, attention, stopped, unknown
         case inProgress = "in_progress"
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer().decode(String.self)
+            self = Status(rawValue: value) ?? .unknown
+        }
     }
 
     let title: String
     let status: Status
+    let round: Int?
+    let role: String?
+    let roundStatus: String?
+    let reworkIndex: Int?
+    let triggerRound: Int?
+    let triggerReason: String?
+    let resumedFromRound: Int?
+    let outcome: String?
+    let superseded: Bool?
+    let issue: String?
+    let durationSec: Int?
+    let stage: String?
+    let commandsTotal: Int?
+    let commandsPassed: Int?
+    let stalled: Bool?
+
+    init(title: String, status: Status, round: Int? = nil, role: String? = nil,
+         roundStatus: String? = nil, reworkIndex: Int? = nil,
+         triggerRound: Int? = nil, triggerReason: String? = nil,
+         resumedFromRound: Int? = nil, outcome: String? = nil,
+         superseded: Bool? = nil, issue: String? = nil,
+         durationSec: Int? = nil, stage: String? = nil,
+         commandsTotal: Int? = nil, commandsPassed: Int? = nil,
+         stalled: Bool? = nil) {
+        self.title = title
+        self.status = status
+        self.round = round
+        self.role = role
+        self.roundStatus = roundStatus
+        self.reworkIndex = reworkIndex
+        self.triggerRound = triggerRound
+        self.triggerReason = triggerReason
+        self.resumedFromRound = resumedFromRound
+        self.outcome = outcome
+        self.superseded = superseded
+        self.issue = issue
+        self.durationSec = durationSec
+        self.stage = stage
+        self.commandsTotal = commandsTotal
+        self.commandsPassed = commandsPassed
+        self.stalled = stalled
+    }
 }
 
 struct BoardTask: Decodable, Identifiable, Equatable {
@@ -135,6 +202,14 @@ struct BoardTask: Decodable, Identifiable, Equatable {
     let sourceCwd: String
     let finished: Bool?
     let attentionReason: String?
+    let attentionRound: Int?
+    let verify: String?
+    let review: String?
+    let finalization: String?
+    let runningSec: Int?
+    let runningStage: String?
+    let round: Int?
+    let rework: ReworkInfo?
     let plan: [PlanStep]?
 
     var id: String { taskId }
@@ -365,11 +440,13 @@ final class PanelStore: ObservableObject {
     @Published private(set) var problem: PanelError?
     @Published private(set) var loading = false
     @Published private(set) var expansion: [String: Bool] = [:]
+    @Published private(set) var expandedHistory: Set<String> = []
     @Published private(set) var bindingError: PanelError?
     @Published var search = ""
 
     var onPaneChange: (() -> Void)?
     private var openingPaneID: String?
+    private var rememberedHistory: [String: Set<String>] = [:]
     private var permissionDeniedThisPresentation = false
     private var consecutiveFailures = 0
     private let ghostty: GhosttySession
@@ -420,6 +497,7 @@ final class PanelStore: ObservableObject {
         current = nil
         if board != .empty { board = .empty }
         if !expansion.isEmpty { expansion.removeAll() }
+        if !expandedHistory.isEmpty { expandedHistory.removeAll() }
         if bindingError != nil { bindingError = nil }
         if !search.isEmpty { search = "" }
         if problem != error { problem = error }
@@ -441,6 +519,22 @@ final class PanelStore: ObservableObject {
             if bindingError != nil { bindingError = nil }
         } else {
             expansion[id] = expanded
+        }
+    }
+
+    private var currentHistoryKey: String { board.sessionId ?? "__all__" }
+
+    func toggleHistory(_ id: String) {
+        if expandedHistory.contains(id) {
+            expandedHistory.remove(id)
+        } else {
+            expandedHistory.insert(id)
+        }
+        let key = currentHistoryKey
+        if expandedHistory.isEmpty {
+            rememberedHistory.removeValue(forKey: key)
+        } else {
+            rememberedHistory[key] = expandedHistory
         }
     }
 
@@ -544,12 +638,35 @@ final class PanelStore: ObservableObject {
     }
 
     private func updateBoard(_ snapshot: Board) {
-        defer { board = snapshot }
-        guard !expansion.isEmpty else { return }
+        let wasEmpty = board == .empty
+        let sameSession = board.sessionId == snapshot.sessionId
         let ids = Set(snapshot.tasks.map(\.id))
-        let retained = board.sessionId == snapshot.sessionId ? expansion.filter { ids.contains($0.key) } : [:]
-        if retained.count != expansion.count { expansion = retained }
-        if expansion.isEmpty, bindingError != nil { bindingError = nil }
+        let key = snapshot.sessionId ?? "__all__"
+        defer { board = snapshot }
+        if !expansion.isEmpty {
+            let retained = sameSession ? expansion.filter { ids.contains($0.key) } : [:]
+            if retained.count != expansion.count { expansion = retained }
+            if expansion.isEmpty, bindingError != nil { bindingError = nil }
+        }
+        if wasEmpty && expandedHistory.isEmpty {
+            let restored = (rememberedHistory[key] ?? []).intersection(ids)
+            if !restored.isEmpty { expandedHistory = restored }
+            if restored.isEmpty {
+                rememberedHistory.removeValue(forKey: key)
+            } else {
+                rememberedHistory[key] = restored
+            }
+        } else if !expandedHistory.isEmpty {
+            let retainedHistory = sameSession ? expandedHistory.intersection(ids) : []
+            if retainedHistory.count != expandedHistory.count { expandedHistory = retainedHistory }
+            if sameSession {
+                if retainedHistory.isEmpty {
+                    rememberedHistory.removeValue(forKey: key)
+                } else {
+                    rememberedHistory[key] = retainedHistory
+                }
+            }
+        }
     }
 
     func bind(_ session: String) {

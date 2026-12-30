@@ -187,7 +187,11 @@ class TestMainSession(DispatchTestBase):
         self.command("verify", "alpha", "--cmd", "true")
         reopened, = board.json_board("thread-a", include_finished=True)["tasks"]
         self.assertFalse(reopened["finished"])
-        self.assertEqual(reopened["plan"], [{"title": "验证", "status": "completed"}])
+        self.assertEqual(
+            {k: v for k, v in reopened["plan"][0].items() if k != "duration_sec"},
+            {"title": "验证", "status": "completed", "round": 1, "role": "verify", "outcome": "PASS"},
+        )
+        self.assertIsInstance(reopened["plan"][0]["duration_sec"], int)
         self.command("finish", "alpha")
         self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"], reopened["plan"])
 
@@ -201,8 +205,8 @@ class TestMainSession(DispatchTestBase):
         ]
         state.save_state(task)
         self.assertEqual(board.json_board("thread-a", True)["tasks"][0]["plan"], [
-            {"title": "执行 · Codex", "status": "completed"},
-            {"title": "验证", "status": "in_progress"},
+            {"title": "执行 · Codex", "status": "completed", "round": 1, "role": "work", "outcome": "PASS"},
+            {"title": "验证", "status": "in_progress", "round": 2, "role": "verify", "round_status": "running"},
         ])
         # The task header names the current CLI round. The graph shows the user's plan.
         task["plan"] = [{"title": "检查分屏", "status": "in_progress"}]
@@ -486,3 +490,163 @@ class TestMainSession(DispatchTestBase):
         self.assertTrue((self.repo / "from-b").exists())
         self.command("cleanup", "wt", "--session", "thread-b")
         self.assertFalse(Path(wt["cwd"]).exists())
+
+    def test_fallback_plan_enriches_rework_cycles_and_preserves_blockers(self):
+        self.init("cycles")
+        task = state.load_state("cycles")
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None,
+                 observation={"audit_complete": True}),
+            dict(round=2, role="verify", status="completed", outcome="FAIL",
+                 observation={"audit_complete": True}),
+            dict(round=3, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={"audit_complete": True}),
+            dict(round=4, role="rework", agent="claude", status="completed", outcome=None,
+                 resumed_from_round=1, observation={"audit_complete": True}),
+            dict(round=5, role="verify", status="completed", outcome="PASS",
+                 observation={"audit_complete": True}),
+            dict(round=6, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={"audit_complete": True}),
+            dict(round=7, role="rework", agent="claude", status="completed", outcome=None,
+                 resumed_from_round=4, observation={"audit_complete": True}),
+            dict(round=8, role="verify", status="completed", outcome="PASS",
+                 observation={"audit_complete": True}),
+            dict(round=9, role="review", agent="opencode", status="completed", outcome="PASS",
+                 observation={"audit_complete": True}),
+        ]
+        state.save_state(task)
+        item, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertEqual(item["rework"], {
+            "count": 2, "phase": "history", "agent": "Claude", "round": 7,
+            "resumed_from_round": 4, "trigger_round": 6, "trigger_reason": "review_changes_requested",
+        })
+        plan = item["plan"]
+        self.assertEqual(len(plan), 9)
+        self.assertEqual(plan[1], {
+            "title": "验证", "status": "stopped", "round": 2, "role": "verify",
+            "outcome": "FAIL", "superseded": True,
+        })
+        self.assertEqual(plan[2], {
+            "title": "复核 · OpenCode", "status": "stopped", "round": 3, "role": "review",
+            "outcome": "REQUEST_CHANGES", "superseded": True,
+        })
+        self.assertEqual(plan[3], {
+            "title": "返工 · Claude", "status": "completed", "round": 4, "role": "rework",
+            "rework_index": 1, "trigger_round": 3, "trigger_reason": "review_changes_requested",
+            "resumed_from_round": 1,
+        })
+        self.assertEqual(plan[5]["superseded"], True)
+        self.assertEqual(plan[5]["status"], "stopped")
+        self.assertEqual(plan[6]["rework_index"], 2)
+        self.assertEqual(plan[8]["status"], "completed")
+
+        # Delivery blockers (unexpected_edits, audit_incomplete, interrupted) are never superseded
+        task["use_worktree"] = True
+        task["worktree"] = dict(
+            path="/worktree", base_ref="HEAD", base_commit="a" * 40, repo_root=str(self.repo),
+            apply_state="pending", cleaned=False, applied=False,
+        )
+        task["rounds"][1]["observation"]["unexpected_edits"] = ["a.py"]
+        task["rounds"][2]["observation"]["audit_complete"] = False
+        task["rounds"][5]["status"] = "interrupted"
+        state.save_state(task)
+        blocked, = board.json_board("thread-a", include_finished=True)["tasks"]
+        for idx in (1, 2, 5):
+            self.assertEqual(blocked["plan"][idx]["status"], "attention")
+            self.assertNotIn("superseded", blocked["plan"][idx])
+
+    def test_custom_plan_stays_minimal_and_finalize_changes_requested_triggers_rework(self):
+        self.init("custom")
+        self.command("plan", "custom", "--done", "设计", "--doing", "开发")
+        task = state.load_state("custom")
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={}),
+            dict(round=3, role="rework", agent="claude", status="completed", outcome=None, observation={}),
+        ]
+        state.save_state(task)
+        item, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertEqual(item["plan"], [
+            {"title": "设计", "status": "completed"},
+            {"title": "开发", "status": "in_progress"},
+        ])
+        self.assertEqual(item["rework"]["phase"], "awaiting_check")
+        self.assertEqual(item["rework"]["count"], 1)
+
+        # finalize --decision changes_requested on fallback plan sets rework.phase == "requested"
+        self.init("fin")
+        fin = state.load_state("fin")
+        fin["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="review", agent="opencode", status="completed", outcome="PASS", observation={}),
+        ]
+        state.save_state(fin)
+        self.command("finalize", "fin", "--decision", "changes_requested", "--evidence", "缺少边界检查")
+        fin_item, = [r for r in board.json_board("thread-a", include_finished=True)["tasks"]
+                     if r["task_id"] == "fin"]
+        self.assertEqual(fin_item["rework"], {
+            "count": 0, "phase": "requested", "trigger_round": 2,
+            "trigger_reason": "finalization_changes_requested",
+        })
+        self.assertEqual(fin_item["plan"][0]["round"], 1)
+        self.assertEqual(fin_item["plan"][1]["role"], "review")
+
+    def test_plan_flags_blockers_evidence_warnings_and_preserves_parallel_steps(self):
+        self.init("issues")
+        task = state.load_state("issues")
+        task["use_worktree"] = True
+        task["worktree"] = dict(
+            path="/worktree", base_ref="HEAD", base_commit="a" * 40, repo_root=str(self.repo),
+            apply_state="pending", cleaned=False, applied=False,
+        )
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None,
+                 duration_sec=12.4, observation={"audit_complete": True, "unexpected_edits": ["x.py"]}),
+            dict(round=2, role="verify", status="completed", outcome="PASS", duration_sec=3.6,
+                 output_complete=False, commands=[{"outcome": "PASS"}, {"outcome": "PASS"}],
+                 warnings=["zero_tests: ran 0 tests"], observation={"audit_complete": True}),
+            dict(round=3, role="review", agent="opencode", status="completed", outcome="PASS",
+                 warnings=["verdict_inconsistency: contradiction"], observation={"audit_complete": True}),
+        ]
+        state.save_state(task)
+        item, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertEqual(item["plan"][0]["status"], "attention")
+        self.assertEqual(item["plan"][0]["issue"], "unexpected_edits")
+        self.assertEqual(item["plan"][0]["duration_sec"], 12)
+        self.assertEqual(item["plan"][1]["status"], "attention")
+        self.assertEqual(item["plan"][1]["issue"], "output_incomplete")
+        self.assertEqual(item["plan"][1]["duration_sec"], 4)
+        self.assertEqual((item["plan"][1]["commands_total"], item["plan"][1]["commands_passed"]), (2, 2))
+        self.assertEqual(item["plan"][2]["status"], "attention")
+        self.assertEqual(item["plan"][2]["issue"], "verdict_inconsistency")
+
+        # Clearing unexpected_edits & output_complete surfaces zero_tests & UNVERIFIED & audit_incomplete
+        task["rounds"][0]["observation"]["unexpected_edits"] = []
+        task["rounds"][0]["observation"]["audit_complete"] = False
+        task["rounds"][1]["output_complete"] = True
+        task["rounds"][2]["warnings"] = ["verdict_advisory: verdict=PASS with 1 UNVERIFIED dod_checks item(s)"]
+        state.save_state(task)
+        item, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertEqual(item["plan"][0]["issue"], "audit_incomplete")
+        self.assertEqual(item["plan"][1]["issue"], "zero_tests")
+        self.assertEqual(item["plan"][2]["issue"], "unverified")
+
+        # Verify stale warning maps cleanly
+        task["rounds"][2]["warnings"] = ["verify R2 freshness: stale"]
+        state.save_state(task)
+        item, = board.json_board("thread-a", include_finished=True)["tasks"]
+        self.assertEqual(item["plan"][2]["issue"], "verify_stale")
+
+        # Parallel custom plan steps keep in_progress status when task enters attention
+        self.init("parallel")
+        self.command("plan", "parallel", "--doing", "开发", "--doing", "补文档")
+        par = state.load_state("parallel")
+        par["rounds"] = [
+            dict(round=1, role="verify", status="completed", outcome="FAIL", observation={}),
+        ]
+        state.save_state(par)
+        par_item, = [r for r in board.json_board("thread-a", include_finished=True)["tasks"]
+                     if r["task_id"] == "parallel"]
+        self.assertEqual(par_item["group"], "attention")
+        self.assertEqual([s["status"] for s in par_item["plan"]], ["in_progress", "in_progress"])

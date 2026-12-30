@@ -18,6 +18,204 @@ private extension Scope {
     }
 }
 
+private func formatDuration(_ seconds: Int) -> String {
+    let total = max(0, seconds)
+    if total < 60 { return "\(total)s" }
+    if total < 3600 {
+        let m = total / 60
+        let s = total % 60
+        return s == 0 ? "\(m)m" : String(format: "%dm%02ds", m, s)
+    }
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    return m == 0 ? "\(h)h" : String(format: "%dh%02dm", h, m)
+}
+
+private func formattedStage(_ stage: String?) -> String? {
+    switch stage {
+    case "preparing": return "准备中"
+    case "verifying": return "验证中"
+    case "capturing_snapshot": return "保存快照"
+    case "agent_running": return "运行中"
+    default: return nil
+    }
+}
+
+private func formattedDiagnostic(_ code: String) -> String {
+    switch code {
+    case "upstream_429": return "上游限流 429"
+    case "upstream_5xx": return "上游服务异常"
+    case "timeout_progress": return "有进展但超时"
+    case "timeout_no_progress": return "无进展超时"
+    case "protocol_failure": return "协议输出异常"
+    case "process_failure": return "进程执行失败"
+    case "timeout": return "执行超时"
+    case "interrupted": return "已中断"
+    case "rate_limit": return "触发限流"
+    case "schema": return "复核格式异常"
+    case "failed": return "执行失败"
+    default: return code
+    }
+}
+
+private func formattedIssue(_ issue: String) -> String {
+    switch issue {
+    case "unexpected_edits": return "只读改动"
+    case "audit_incomplete": return "审计不全"
+    case "interrupted": return "已中断"
+    case "zero_tests": return "零项测试"
+    case "output_incomplete": return "输出不全"
+    case "verdict_inconsistency": return "复核矛盾"
+    case "unverified": return "待补证"
+    case "evidence_missing": return "证据不足"
+    case "verify_stale": return "验证过期"
+    case "verify_unknown": return "证据不明"
+    default: return "待处理"
+    }
+}
+
+private func formattedTriggerReason(_ reason: String?, round: Int?) -> String? {
+    guard let reason, !reason.isEmpty else { return nil }
+    let prefix = round.map { "R\($0) " } ?? ""
+    switch reason {
+    case "review_changes_requested": return "\(prefix)复核打回"
+    case "verify_fail": return "\(prefix)验证未通过"
+    case "verify_error": return "\(prefix)验证出错"
+    case "finalization_changes_requested": return "\(prefix)终审要求修改"
+    case "review_blocked": return "\(prefix)复核受阻"
+    case "worker_failed": return "\(prefix)上轮执行失败"
+    default: return nil
+    }
+}
+
+private extension BoardTask {
+    var isFinished: Bool { finished == true }
+    var reworkCount: Int { rework?.count ?? 0 }
+
+    var isRoundFlowTask: Bool {
+        plan?.contains(where: { $0.role != nil }) == true
+    }
+
+    var isStalled: Bool {
+        group == "attention" && (
+            attentionReason == "heartbeat_stale" || attentionReason?.hasPrefix("idle_") == true
+        )
+    }
+
+    var isReworkRequested: Bool {
+        !isFinished && group == "attention" && (
+            rework?.phase == .requested
+                || ["review_changes_requested", "verify_fail", "finalization_changes_requested"]
+                    .contains(attentionReason ?? "")
+        )
+    }
+
+    var isReworkRunning: Bool {
+        !isFinished && group == "active" && (rework?.phase == .active || status == "返工中")
+    }
+
+    var isReworkStalled: Bool {
+        !isFinished && isStalled && rework?.phase == .active
+    }
+
+    var isReworkAwaitingCheck: Bool {
+        !isFinished && group != "attention" && group != "active"
+            && (rework?.phase == .awaitingCheck || status == "已返工")
+    }
+
+    var isInReworkCycle: Bool {
+        !isFinished && (
+            isReworkRunning || isReworkStalled || isReworkAwaitingCheck
+                || isReworkRequested || rework?.phase == .failed
+        )
+    }
+
+    var priorityRank: Int {
+        if group == "active" { return 0 }
+        if group == "attention" { return 1 }
+        if isReworkAwaitingCheck { return 2 }
+        if group == "idle" { return 3 }
+        return 4
+    }
+
+    var flowBannerContent: (icon: String, tint: Color, text: String)? {
+        guard !isFinished, let rework else { return nil }
+        if isRoundFlowTask {
+            guard rework.phase == .requested,
+                  rework.triggerReason == "finalization_changes_requested" else { return nil }
+            let trigger = formattedTriggerReason(rework.triggerReason, round: rework.triggerRound) ?? "终审要求修改"
+            let suffix = rework.count > 0 ? "（已返工 \(rework.count) 次）" : ""
+            return ("arrow.uturn.backward", .orange, "\(trigger) · 待返工\(suffix)")
+        }
+        let agentSuffix = rework.agent.map { " · \($0)" } ?? ""
+        let triggerSuffix = formattedTriggerReason(rework.triggerReason, round: rework.triggerRound)
+            .map { "（\($0)）" } ?? ""
+        switch rework.phase {
+        case .active:
+            if isStalled {
+                return ("exclamationmark.triangle.fill", .orange,
+                        "第 \(max(1, rework.count)) 次返工卡顿\(agentSuffix)")
+            }
+            if group == "attention" { return nil }
+            return ("arrow.counterclockwise", .indigo,
+                    "第 \(max(1, rework.count)) 次返工\(agentSuffix)\(triggerSuffix)")
+        case .awaitingCheck:
+            guard group != "attention" else { return nil }
+            return ("arrow.counterclockwise", .indigo,
+                    "已完成第 \(max(1, rework.count)) 次返工 · 待验证/复核")
+        case .requested:
+            let trigger = formattedTriggerReason(rework.triggerReason, round: rework.triggerRound) ?? "被打回"
+            let suffix = rework.count > 0 ? "（已返工 \(rework.count) 次）" : ""
+            return ("arrow.uturn.backward", .orange, "\(trigger) · 待返工\(suffix)")
+        case .failed:
+            return ("exclamationmark.triangle.fill", .orange,
+                    "第 \(max(1, rework.count)) 次返工失败\(agentSuffix)")
+        case .history, .unknown:
+            return nil
+        }
+    }
+
+    var formattedAttentionReason: String? {
+        guard let reason = attentionReason, !reason.isEmpty else { return nil }
+        let targetRound = attentionRound ?? (rework?.phase == .requested ? rework?.triggerRound : nil)
+        let roundPrefix = targetRound.flatMap { $0 > 0 ? "R\($0) " : nil } ?? ""
+        switch reason {
+        case "review_changes_requested":
+            return isFinished ? "\(roundPrefix)复核未通过" : "\(roundPrefix)复核打回 · 待返工"
+        case "verify_fail":
+            return isFinished ? "\(roundPrefix)验证未通过" : "\(roundPrefix)验证未通过 · 待返工"
+        case "verify_error":
+            return "\(roundPrefix)验证出错"
+        case "finalization_changes_requested":
+            return isFinished ? "\(roundPrefix)终审未通过" : "\(roundPrefix)终审要求修改 · 待返工"
+        case "review_blocked":
+            return isFinished ? "\(roundPrefix)复核受阻" : "\(roundPrefix)复核受阻 · 需先解除阻塞"
+        case "finalization_blocked":
+            return isFinished ? "\(roundPrefix)终审受阻" : "\(roundPrefix)终审受阻 · 需先解除阻塞"
+        case "heartbeat_stale":
+            return isReworkStalled ? "第 \(max(1, reworkCount)) 次返工久无心跳" : "运行久无心跳"
+        case "stale_running_round":
+            return "存在未结束的历史运行轮次"
+        default:
+            if reason.hasPrefix("idle_"), reason.hasSuffix("s") {
+                let seconds = reason.dropFirst(5).dropLast()
+                if isReworkStalled {
+                    return "第 \(max(1, reworkCount)) 次返工已 \(seconds) 秒无输出"
+                }
+                return "已 \(seconds) 秒无输出"
+            }
+            if reason.hasPrefix("apply_state=") {
+                return "工作树回灌状态待查（\(reason.dropFirst("apply_state=".count))）"
+            }
+            let readable = formattedDiagnostic(reason)
+            if !isFinished && rework?.phase == .failed {
+                return "第 \(max(1, reworkCount)) 次返工异常（\(readable)）"
+            }
+            return readable
+        }
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var store: PanelStore
     let close: () -> Void
@@ -25,9 +223,13 @@ struct PanelView: View {
     private var tasks: [BoardTask] {
         guard !store.search.isEmpty else { return store.board.tasks }
         return store.board.tasks.filter { task in
-            [task.title, task.sourceCwd, task.id, task.mainSessionId ?? ""].contains {
+            if [task.title, task.sourceCwd, task.id, task.mainSessionId ?? "", task.status, task.step].contains(where: {
                 $0.localizedCaseInsensitiveContains(store.search)
+            }) {
+                return true
             }
+            return (task.reworkCount > 0 || task.isReworkRequested)
+                && "返工".localizedCaseInsensitiveContains(store.search)
         }
     }
 
@@ -114,16 +316,34 @@ struct PanelView: View {
 
     private var taskList: some View {
         let visible = tasks
-        let open = visible.filter { $0.finished != true }
+        let open = visible.filter { !$0.isFinished }
         let running = open.filter { $0.group == "active" }
-        let current = store.scope == .all ? open : running + open.filter { $0.group != "active" }
-        let history = visible.filter { $0.finished == true }
+        let reworkActive = open.filter(\.isInReworkCycle)
+        let current = open.enumerated().sorted { lhs, rhs in
+            let leftRank = lhs.element.priorityRank
+            let rightRank = rhs.element.priorityRank
+            return leftRank == rightRank ? lhs.offset < rhs.offset : leftRank < rightRank
+        }.map(\.element)
+        let history = visible.filter(\.isFinished)
         return VStack(spacing: 0) {
-            HStack(spacing: 14) {
+            HStack(spacing: reworkActive.isEmpty ? 14 : 10) {
                 counter("进行中", count: running.count, color: .teal)
-                counter("需关注", count: current.filter { $0.group == "attention" }.count, color: .orange)
-                Spacer()
-                Text("共 \(visible.count) 项").foregroundStyle(.secondary)
+                if !reworkActive.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.indigo)
+                            .accessibilityHidden(true)
+                        Text("返工")
+                        Text("\(reworkActive.count)").bold().monospacedDigit()
+                    }
+                    .foregroundStyle(.indigo)
+                    .fixedSize()
+                    .accessibilityElement(children: .combine)
+                }
+                counter("待处理", count: current.filter { $0.group == "attention" }.count, color: .orange)
+                Spacer(minLength: 4)
+                Text("共 \(visible.count) 项").foregroundStyle(.secondary).fixedSize()
             }
             .font(.callout)
             .padding(.horizontal, 18)
@@ -155,7 +375,8 @@ struct PanelView: View {
         let expandedByDefault = store.scope != .all && showPlan && task.plan?.isEmpty == false
         let expanded = store.expansion[task.id] ?? expandedByDefault
         return TaskCard(task: task, store: store, expandedByDefault: expandedByDefault,
-                        expanded: expanded, session: store.scope == .all ? task.mainSessionId : nil,
+                        expanded: expanded, historyExpanded: store.expandedHistory.contains(task.id),
+                        session: store.scope == .all ? task.mainSessionId : nil,
                         binding: expanded && store.loading, bindingError: expanded ? store.bindingError : nil)
             .equatable()
             .id(task.id)
@@ -167,6 +388,7 @@ struct PanelView: View {
             Text(title)
             Text("\(count)").bold().monospacedDigit()
         }
+        .fixedSize()
     }
 
     private func emptyView<Actions: View>(_ title: String, icon: String, note: String,
@@ -187,74 +409,453 @@ struct PanelView: View {
 }
 
 private struct TaskFlow: View, Equatable {
+    let taskId: String
+    let store: PanelStore
     let steps: [PlanStep]
+    let rework: ReworkInfo?
+    let taskGroup: String
+    let taskStep: String
+    let verify: String?
+    let review: String?
+    let finalization: String?
+    let runningSec: Int?
+    let runningStage: String?
+    let banner: (icon: String, tint: Color, text: String)?
+    let finished: Bool
+    let historyExpanded: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.taskId == rhs.taskId && lhs.store === rhs.store && lhs.steps == rhs.steps
+            && lhs.rework == rhs.rework && lhs.taskGroup == rhs.taskGroup
+            && lhs.taskStep == rhs.taskStep && lhs.verify == rhs.verify
+            && lhs.review == rhs.review && lhs.finalization == rhs.finalization
+            && lhs.runningSec == rhs.runningSec && lhs.runningStage == rhs.runningStage
+            && lhs.banner?.text == rhs.banner?.text && lhs.banner?.icon == rhs.banner?.icon
+            && lhs.finished == rhs.finished && lhs.historyExpanded == rhs.historyExpanded
+    }
+
+    private var isRoundFlow: Bool { steps.contains { $0.role != nil } }
+
+    private var inProgressCount: Int { steps.filter { $0.status == .inProgress }.count }
+    private var attentionCount: Int { steps.filter { $0.status == .attention }.count }
+
+    private var syncPlanRework: Bool {
+        !isRoundFlow && !finished && rework?.phase == .active
+            && taskGroup == "active" && inProgressCount == 1
+    }
+
+    private var customPlanSummary: String? {
+        guard !isRoundFlow else { return nil }
+        if !finished, let runningSec, taskStep != "-" {
+            let stageText = formattedStage(runningStage) ?? "运行中"
+            return "\(taskStep) · \(stageText) \(formatDuration(runningSec))"
+        }
+        var parts: [String] = []
+        if let v = verify, v != "-" { parts.append("验证 \(v)") }
+        if let r = review, r != "-" { parts.append("复核 \(r)") }
+        if let f = finalization, f != "-" { parts.append("终审 \(f)") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private struct FoldPlan {
+        let candidate: Int
+        let foldableIndices: [Int]
+        let pinnedBlockers: [Int]
+        let hasRework: Bool
+    }
+
+    private var foldPlan: FoldPlan? {
+        guard isRoundFlow, steps.count >= 6 else { return nil }
+        let reworkIndices = steps.indices.filter { steps[$0].role == "rework" }
+        let candidate = reworkIndices.last ?? (steps.count - 3)
+        guard candidate >= 3 else { return nil }
+        var pinned: [Int] = []
+        var foldable: [Int] = []
+        for index in 0..<candidate {
+            if steps[index].status == .attention && steps[index].superseded != true {
+                pinned.append(index)
+            } else {
+                foldable.append(index)
+            }
+        }
+        guard foldable.count >= 3 else { return nil }
+        return FoldPlan(candidate: candidate, foldableIndices: foldable,
+                        pinnedBlockers: pinned, hasRework: !reworkIndices.isEmpty)
+    }
+
+    private func collapsedSummary(indices: [Int]) -> String {
+        var reworks = 0
+        var rejects = 0
+        var fails = 0
+        var others = 0
+        for index in indices {
+            let step = steps[index]
+            if step.role == "rework" { reworks += 1 }
+            if step.superseded == true {
+                if step.outcome == "REQUEST_CHANGES" { rejects += 1 }
+                else if step.outcome == "FAIL" { fails += 1 }
+                else { others += 1 }
+            }
+        }
+        var parts: [String] = []
+        if reworks > 0 { parts.append("\(reworks) 次返工") }
+        if rejects > 0 { parts.append("\(rejects) 次打回") }
+        if fails > 0 { parts.append("\(fails) 次未通过") }
+        if others > 0 { parts.append("\(others) 次异常") }
+        return parts.isEmpty ? "前 \(indices.count) 轮" : "前 \(indices.count) 轮（\(parts.joined(separator: " · "))）"
+    }
+
+    private func loopDividerTint(for index: Int) -> Color {
+        if finished { return .secondary }
+        let nextRework = steps[(index + 1)...].firstIndex { $0.role == "rework" } ?? steps.endIndex
+        let slice = steps[index..<nextRework]
+        if slice.contains(where: { $0.status == .attention }) { return .orange }
+        if slice.contains(where: { $0.status == .inProgress }) { return .indigo }
+        return .secondary
+    }
+
+    private func loopDivider(for step: PlanStep, at index: Int) -> some View {
+        let number = step.reworkIndex ?? 1
+        let tint = loopDividerTint(for: index)
+        var parts = ["第 \(number) 次返工"]
+        if let trigger = formattedTriggerReason(step.triggerReason, round: step.triggerRound) {
+            parts.append(trigger)
+        }
+        if let resumed = step.resumedFromRound {
+            parts.append("续 R\(resumed)")
+        }
+        let text = parts.joined(separator: " · ")
+        return HStack(spacing: 6) {
+            Rectangle().fill(tint.opacity(0.32)).frame(height: 1)
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(text)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundStyle(tint)
+            .layoutPriority(1)
+            Rectangle().fill(tint.opacity(0.32)).frame(height: 1)
+        }
+        .padding(.vertical, 6)
+        .help(text)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(text)开始")
+    }
+
+    private func timelineConnector(isConcurrent: Bool, isReworkHighlight: Bool, isCurrent: Bool) -> some View {
+        HStack(spacing: 0) {
+            if isConcurrent {
+                Image(systemName: "plus")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isCurrent ? Color.teal : .secondary)
+                    .frame(width: 16, height: 11)
+                    .accessibilityHidden(true)
+            } else {
+                ZStack {
+                    Rectangle()
+                        .fill(isReworkHighlight ? Color.indigo.opacity(0.55)
+                              : (isCurrent ? Color.teal.opacity(0.55) : Color.primary.opacity(0.16)))
+                        .frame(width: 1.5, height: 8)
+                }
+                .frame(width: 16, height: 8)
+                .accessibilityHidden(true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 8)
+    }
+
+    @ViewBuilder
+    private func stepRow(at index: Int, nextPending: Int?) -> some View {
+        let step = steps[index]
+        let current = !finished && step.status == .inProgress
+        let isReworkHighlight = current && (step.role == "rework" || syncPlanRework)
+        let isPlanReworkRequested = !isRoundFlow && !finished
+            && rework?.phase == .requested && step.status == .attention && attentionCount == 1
+        let isActiveAttention = !finished && step.status == .attention && step.superseded != true
+        let isSuperseded = step.superseded == true
+        let isHighlighted = isReworkHighlight || current || isActiveAttention
+        let stepTint = step.resolvedTint(isReworkHighlight: isReworkHighlight, finished: finished)
+        let bgColor: Color = {
+            if isReworkHighlight { return Color.indigo.opacity(0.12) }
+            if current { return Color.teal.opacity(0.12) }
+            if isActiveAttention { return Color.orange.opacity(0.09) }
+            return .clear
+        }()
+        let strokeColor: Color = {
+            if isReworkHighlight { return Color.indigo.opacity(0.55) }
+            if current { return Color.teal.opacity(0.55) }
+            if isActiveAttention { return Color.orange.opacity(0.40) }
+            return .clear
+        }()
+        let titleText: String = {
+            if step.role == "verify", let total = step.commandsTotal, total > 0,
+               let passed = step.commandsPassed {
+                if total > 1 { return "\(step.title) · \(passed)/\(total)" }
+                if passed < total { return "\(step.title) · 未过" }
+            }
+            return step.title
+        }()
+        let liveSubtitle: String? = {
+            guard current, (step.stage != nil || step.durationSec != nil) else { return nil }
+            let stageText = formattedStage(step.stage) ?? "运行中"
+            if let dur = step.durationSec { return "\(stageText) · \(formatDuration(dur))" }
+            return stageText
+        }()
+        let titleColor: Color = {
+            if isSuperseded { return .secondary }
+            if finished { return .primary.opacity(0.88) }
+            return .primary
+        }()
+
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: step.resolvedSymbol(isReworkHighlight: isReworkHighlight,
+                                                  isPlanReworkRequested: isPlanReworkRequested))
+                .foregroundStyle(stepTint)
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    if isRoundFlow, let round = step.round {
+                        Text("R\(round)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                    Text(titleText)
+                        .font(.callout.weight(current ? .semibold : .regular))
+                        .foregroundStyle(titleColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let liveSubtitle {
+                    Text(liveSubtitle)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 5) {
+                if step.status != .inProgress, let dur = step.durationSec, dur >= 1 {
+                    Text(formatDuration(dur))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                Text(step.resolvedLabel(isNext: nextPending == index,
+                                        isReworkHighlight: isReworkHighlight,
+                                        isPlanReworkRequested: isPlanReworkRequested,
+                                        finished: finished))
+                    .font(.caption.weight(isHighlighted ? .medium : .regular))
+                    .foregroundStyle(step.resolvedLabelColor(stepTint: stepTint, finished: finished,
+                                                               isHighlighted: isHighlighted))
+                    .fixedSize()
+            }
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, isHighlighted ? 9 : 6)
+        .padding(.vertical, isHighlighted ? 7 : 4.5)
+        .background(bgColor, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeColor))
+        .accessibilityElement(children: .combine)
+    }
 
     var body: some View {
         let next = steps.firstIndex { $0.status == .pending }
-        LazyVStack(spacing: 0) {
-            ForEach(steps.indices, id: \.self) { index in
-                let step = steps[index]
-                let current = step.status == .inProgress
-                if index > 0 {
-                    let concurrent = current && steps[index - 1].status == .inProgress
-                    Image(systemName: concurrent ? "plus" : "arrow.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(current ? Color.teal : .secondary)
-                        .frame(height: 15)
+        let fold = foldPlan
+        let visibleIndices: [Int] = {
+            guard let fold, !historyExpanded else { return Array(steps.indices) }
+            return fold.pinnedBlockers + Array(fold.candidate..<steps.count)
+        }()
+        VStack(alignment: .leading, spacing: 0) {
+            if let banner {
+                HStack(spacing: 6) {
+                    Image(systemName: banner.icon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(banner.tint)
                         .accessibilityHidden(true)
-                }
-                HStack(spacing: 8) {
-                    Image(systemName: step.symbol)
-                        .foregroundStyle(step.tint)
-                        .frame(width: 16)
-                        .accessibilityHidden(true)
-                    Text(step.title)
-                        .font(.callout.weight(current ? .semibold : .regular))
+                    Text(banner.text)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.9))
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Text(step.label(isNext: next == index))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(step.tint)
-                        .fixedSize()
                 }
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(current ? Color.teal.opacity(0.12) : Color.primary.opacity(0.035),
-                            in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8)
-                    .stroke(current ? Color.teal.opacity(0.65) : Color.primary.opacity(0.08)))
+                .padding(.horizontal, 10).padding(.vertical, 6.5)
+                .background(banner.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(banner.tint.opacity(0.28)))
+                .padding(.bottom, 8)
                 .accessibilityElement(children: .combine)
+            }
+            if let summary = customPlanSummary {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
+            }
+            if let fold {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        store.toggleHistory(taskId)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: historyExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 14)
+                            .accessibilityHidden(true)
+                        Text(historyExpanded
+                             ? "收起前 \(fold.foldableIndices.count) 轮"
+                             : collapsedSummary(indices: fold.foldableIndices))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        if !historyExpanded {
+                            Text("展开")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5.5)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.07)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, historyExpanded ? 6 : 4)
+                .accessibilityValue(historyExpanded ? "已展开" : "已收起")
+                if historyExpanded && fold.hasRework && steps.first?.role != "rework" {
+                    Text("首轮")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 8)
+                        .padding(.bottom, 2)
+                }
+            }
+            ForEach(Array(visibleIndices.enumerated()), id: \.element) { offset, index in
+                let step = steps[index]
+                let current = !finished && step.status == .inProgress
+                let isReworkHighlight = current && (step.role == "rework" || syncPlanRework)
+                if isRoundFlow && step.role == "rework" && index > 0 {
+                    loopDivider(for: step, at: index)
+                } else if offset > 0 {
+                    let prevIndex = visibleIndices[offset - 1]
+                    let concurrent = !isRoundFlow && current && steps[prevIndex].status == .inProgress
+                    timelineConnector(isConcurrent: concurrent,
+                                      isReworkHighlight: isReworkHighlight,
+                                      isCurrent: current)
+                }
+                stepRow(at: index, nextPending: next)
             }
         }
     }
 }
 
 private extension PlanStep {
-    var symbol: String {
+    func resolvedSymbol(isReworkHighlight: Bool, isPlanReworkRequested: Bool) -> String {
+        if isReworkHighlight { return "arrow.counterclockwise.circle.fill" }
+        if superseded == true {
+            return outcome == "REQUEST_CHANGES" ? "arrow.uturn.backward.circle" : "xmark.circle"
+        }
+        if issue != nil && roundStatus != "interrupted" {
+            return "exclamationmark.triangle.fill"
+        }
+        if status == .attention {
+            if isPlanReworkRequested || outcome == "REQUEST_CHANGES" {
+                return "arrow.uturn.backward.circle.fill"
+            }
+            if roundStatus == "timeout" { return "clock.badge.exclamationmark" }
+            if role == "verify" && outcome == "FAIL" { return "xmark.circle.fill" }
+            return "exclamationmark.triangle.fill"
+        }
         switch status {
         case .completed: return "checkmark.circle.fill"
         case .inProgress: return "record.circle"
         case .pending: return "circle.dashed"
         case .attention: return "exclamationmark.triangle.fill"
         case .stopped: return "minus.circle"
+        case .unknown: return "questionmark.circle"
         }
     }
 
-    var tint: Color {
+    func resolvedTint(isReworkHighlight: Bool, finished: Bool) -> Color {
+        if isReworkHighlight { return .indigo }
+        if superseded == true { return .secondary }
+        if finished {
+            switch status {
+            case .completed: return .green.opacity(0.65)
+            case .attention: return .orange.opacity(0.75)
+            default: return .secondary
+            }
+        }
         switch status {
         case .completed: return .green
         case .inProgress: return .teal
-        case .pending, .stopped: return .secondary
+        case .pending, .stopped, .unknown: return .secondary
         case .attention: return .orange
         }
     }
 
-    func label(isNext: Bool) -> String {
+    func resolvedLabelColor(stepTint: Color, finished: Bool, isHighlighted: Bool) -> Color {
+        if isHighlighted { return stepTint }
+        if finished { return .secondary }
+        if superseded == true { return .secondary }
+        return status == .completed ? .secondary : stepTint
+    }
+
+    func resolvedLabel(isNext: Bool, isReworkHighlight: Bool,
+                       isPlanReworkRequested: Bool, finished: Bool) -> String {
+        if isReworkHighlight { return "返工中" }
+        if superseded == true {
+            switch roundStatus {
+            case "timeout": return "曾超时"
+            case "interrupted": return "曾中断"
+            case "failed": return "曾失败"
+            default: break
+            }
+            switch outcome {
+            case "REQUEST_CHANGES": return "已打回"
+            case "BLOCKED": return "曾受阻"
+            case "FAIL": return "曾未通过"
+            default: return "曾出错"
+            }
+        }
+        if let issue, roundStatus != "interrupted" {
+            return formattedIssue(issue)
+        }
+        if status == .attention {
+            if isPlanReworkRequested { return "待返工" }
+            switch roundStatus {
+            case "timeout": return "已超时"
+            case "interrupted": return "已中断"
+            case "failed": return "执行失败"
+            default: break
+            }
+            if stalled == true { return "已卡顿" }
+            if outcome == "REQUEST_CHANGES" { return finished ? "未通过" : "打回修改" }
+            if outcome == "FAIL" {
+                return (role == "work" || role == "rework") ? "执行失败" : "未通过"
+            }
+            if outcome == "BLOCKED" { return "受阻" }
+            if outcome == "ERROR" { return "出错" }
+            return "待处理"
+        }
         switch status {
-        case .completed: return "已完成"
+        case .completed:
+            return (role == "verify" || role == "review") ? "通过" : "已完成"
         case .inProgress: return "进行中"
         case .pending: return isNext ? "下一步" : "待办"
-        case .attention: return "需关注"
+        case .attention: return "待处理"
         case .stopped: return "未完成"
+        case .unknown: return "未知"
         }
     }
 }
@@ -264,6 +865,7 @@ private struct TaskCard: View, Equatable {
     let store: PanelStore
     let expandedByDefault: Bool
     let expanded: Bool
+    let historyExpanded: Bool
     let session: String?
     let binding: Bool
     let bindingError: PanelError?
@@ -271,48 +873,132 @@ private struct TaskCard: View, Equatable {
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.task == rhs.task && lhs.store === rhs.store && lhs.expandedByDefault == rhs.expandedByDefault
-            && lhs.expanded == rhs.expanded && lhs.session == rhs.session
-            && lhs.binding == rhs.binding && lhs.bindingError == rhs.bindingError
+            && lhs.expanded == rhs.expanded && lhs.historyExpanded == rhs.historyExpanded
+            && lhs.session == rhs.session && lhs.binding == rhs.binding && lhs.bindingError == rhs.bindingError
     }
 
     private var tint: Color {
+        if task.isReworkRunning || task.isReworkAwaitingCheck { return .indigo }
         switch task.group {
         case "active": return .teal
-        case "attention": return .orange
-        case "passed": return .green
+        case "attention": return task.isFinished ? .orange.opacity(0.8) : .orange
+        case "passed": return task.isFinished ? .green.opacity(0.8) : .green
         default: return .secondary
         }
     }
 
+    private var accentStripeColor: Color? {
+        if task.isReworkRunning { return .indigo }
+        if task.isReworkAwaitingCheck { return .indigo.opacity(0.55) }
+        if !task.isFinished && task.group == "attention" { return .orange }
+        return nil
+    }
+
+    private var borderColor: Color {
+        if task.isReworkRunning { return .indigo.opacity(0.32) }
+        if task.isReworkAwaitingCheck { return .indigo.opacity(0.22) }
+        if !task.isFinished && task.group == "attention" { return .orange.opacity(0.28) }
+        return .primary.opacity(0.065)
+    }
+
+    private var statusBadge: some View {
+        let icon: String?
+        let label: String
+        let outlined: Bool
+        if task.isReworkRunning {
+            icon = "arrow.counterclockwise"
+            label = task.reworkCount >= 2 ? "返工 #\(task.reworkCount)" : task.status
+            outlined = false
+        } else if task.isReworkAwaitingCheck {
+            icon = "arrow.counterclockwise"
+            label = "已返工"
+            outlined = true
+        } else if task.isReworkRequested {
+            icon = "arrow.uturn.backward"
+            label = task.status
+            outlined = false
+        } else if task.group == "attention" {
+            icon = "exclamationmark.triangle.fill"
+            label = task.status
+            outlined = false
+        } else {
+            icon = nil
+            label = task.status
+            outlined = false
+        }
+        return HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            Text(label)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(tint.opacity(outlined ? 0.08 : 0.12), in: Capsule())
+        .overlay(Capsule().stroke(outlined ? tint.opacity(0.42) : .clear))
+        .fixedSize()
+    }
+
     private var canExpand: Bool { task.plan?.isEmpty == false || session != nil }
 
+    private var reworkCountColor: Color {
+        if task.isFinished || task.group == "passed" { return .secondary }
+        return task.reworkCount >= 2 ? .orange : .indigo
+    }
+
     private var header: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let banner = task.flowBannerContent
+        let hideHeaderReason = expanded && banner != nil && (
+            task.rework?.phase == .requested || task.rework?.phase == .failed || task.isStalled
+        )
+        return VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(task.title)
                     .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(task.isFinished ? Color.primary.opacity(0.9) : Color.primary)
                     .multilineTextAlignment(.leading)
                     .lineLimit(expanded || !canExpand ? nil : 2)
                 Spacer(minLength: 0)
-                Text(task.status)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(tint.opacity(0.12), in: Capsule())
-                    .fixedSize()
+                statusBadge
             }
             HStack(spacing: 6) {
                 Text(task.repository).truncationMode(.middle).help(task.sourceCwd)
+                if task.reworkCount > 0 {
+                    Text("·")
+                    HStack(spacing: 2) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 9, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text("\(task.reworkCount)").monospacedDigit()
+                    }
+                    .foregroundStyle(reworkCountColor)
+                    .layoutPriority(1)
+                    .help(task.reworkCount >= 2
+                          ? "已返工 \(task.reworkCount) 次（达两轮仍未通过建议主会话介入）"
+                          : "已返工 \(task.reworkCount) 次")
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("返工 \(task.reworkCount) 次")
+                }
                 if let steps = task.plan, !steps.isEmpty {
                     Text("·")
-                    Text("\(steps.lazy.filter { $0.status == .completed }.count)/\(steps.count) 步已完成")
-                        .monospacedDigit().layoutPriority(1)
+                    if task.isRoundFlowTask {
+                        Text("\(task.round ?? steps.count) 轮").monospacedDigit().layoutPriority(1)
+                    } else if task.reworkCount > 0 {
+                        Text("\(steps.lazy.filter { $0.status == .completed }.count)/\(steps.count) 步")
+                            .monospacedDigit().layoutPriority(1)
+                    } else {
+                        Text("\(steps.lazy.filter { $0.status == .completed }.count)/\(steps.count) 步已完成")
+                            .monospacedDigit().layoutPriority(1)
+                    }
                 } else if task.step != "-" {
                     Text("·")
                     Text(task.step).layoutPriority(1)
                 }
                 Spacer(minLength: 0)
-                Text(task.age)
+                Text(task.age).fixedSize()
                 if canExpand {
                     Image(systemName: "chevron.down").font(.caption2)
                         .rotationEffect(.degrees(expanded ? 180 : 0))
@@ -320,9 +1006,16 @@ private struct TaskCard: View, Equatable {
                 }
             }
             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            if task.group == "attention", let reason = task.attentionReason, !reason.isEmpty {
-                Text(reason).font(.caption2).foregroundStyle(.orange)
-                    .lineLimit(1).truncationMode(.tail)
+            if !hideHeaderReason, task.group == "attention", let reason = task.formattedAttentionReason {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.orange.opacity(task.isFinished ? 0.7 : 1))
+                        .frame(width: 5, height: 5)
+                        .accessibilityHidden(true)
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .lineLimit(1).truncationMode(.tail)
+                }
             }
         }
     }
@@ -357,11 +1050,26 @@ private struct TaskCard: View, Equatable {
             }
             if expanded, let steps = task.plan, !steps.isEmpty {
                 Divider()
-                TaskFlow(steps: steps).equatable()
+                TaskFlow(taskId: task.id, store: store, steps: steps, rework: task.rework,
+                         taskGroup: task.group, taskStep: task.step,
+                         verify: task.verify, review: task.review, finalization: task.finalization,
+                         runningSec: task.runningSec, runningStage: task.runningStage,
+                         banner: task.flowBannerContent, finished: task.isFinished,
+                         historyExpanded: historyExpanded)
+                    .equatable()
             }
         }
         .padding(14)
-        .background(.background.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.065)))
+        .background(.background.opacity(task.isFinished ? 0.58 : 0.72),
+                    in: RoundedRectangle(cornerRadius: 12))
+        .overlay(alignment: .leading) {
+            if let accentStripeColor {
+                Rectangle()
+                    .fill(accentStripeColor)
+                    .frame(width: 3)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(borderColor))
     }
 }

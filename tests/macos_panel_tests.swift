@@ -241,7 +241,69 @@ private func testStore(_ data: Data) async throws {
     try check(store.board == .empty, "pane change retained stale tasks")
 }
 
-private func testDecode(_ data: Data) throws {
+private actor MockBoard {
+    private var data: Data
+    init(_ data: Data) { self.data = data }
+    func set(_ next: Data) { data = next }
+    func read() -> Data { data }
+}
+
+@MainActor
+private func testHistoryExpansion(_ data: Data, _ reworkData: Data) async throws {
+    let focus = Focus()
+    await focus.set(pane)
+    let mockBoard = MockBoard(reworkData)
+    let ghostty = GhosttySession(paneProvider: { try await focus.read() }, cliRunner: { _ in throw PanelError.binding })
+    let store = PanelStore(ghostty: ghostty, cliRunner: { _ in await mockBoard.read() })
+    defer { store.stop() }
+    store.start()
+    try await eventually("rework board did not load") { store.board.tasks.contains { $0.id == "rework-task" } }
+    store.toggleHistory("rework-task")
+    store.toggleHistory("missing-task")
+    try check(store.expandedHistory == ["rework-task", "missing-task"], "toggleHistory did not insert IDs")
+
+    // Refresh in same session with changed snapshot retains existing IDs and drops missing ones.
+    await mockBoard.set(Data(String(decoding: reworkData, as: UTF8.self)
+        .replacingOccurrences(of: "\"panel-task\"", with: "\"panel-task-2\"").utf8))
+    store.refresh(force: true)
+    try await eventually("stale history ID not pruned") { store.expandedHistory == ["rework-task"] }
+    store.toggleHistory("rework-task")
+    try check(store.expandedHistory.isEmpty, "toggleHistory did not remove ID")
+    store.toggleHistory("rework-task")
+
+    // Scope change clears expandedHistory.
+    store.select(.all)
+    try check(store.expandedHistory.isEmpty, "select(.all) retained expandedHistory")
+
+    // stop() clears live expandedHistory, and reopening the same session restores it from memory.
+    store.toggleHistory("rework-task")
+    store.stop()
+    try check(store.expandedHistory.isEmpty, "stop() retained expandedHistory")
+    store.start()
+    try await eventually("reopen did not restore remembered history") {
+        store.expandedHistory == ["rework-task"]
+    }
+    store.stop()
+    try check(store.expandedHistory.isEmpty, "second stop() retained expandedHistory")
+
+    // Cross-session update clears expandedHistory when sessionId changes.
+    let otherData = Data("""
+    {"session_id": "other", "tasks": []}
+    """.utf8)
+    let switcherBoard = MockBoard(reworkData)
+    let switcher = PanelStore(ghostty: ghostty, cliRunner: { _ in await switcherBoard.read() })
+    defer { switcher.stop() }
+    switcher.select(.all)
+    try await eventually("switcher initial load failed") { !switcher.loading }
+    switcher.toggleHistory("rework-task")
+    await switcherBoard.set(otherData)
+    switcher.select(.pinned("other"))
+    try await eventually("switcher other session load failed") { switcher.board.sessionId == "other" }
+    try check(switcher.expandedHistory.isEmpty, "session change retained expandedHistory")
+    _ = data
+}
+
+private func testDecode(_ data: Data, _ reworkData: Data) throws {
     let all = try Query.all.decode(Data("""
     {"session_id": null, "tasks": [
         {"task_id": "open", "title": "Review", "project": "project", "source_cwd": "/project",
@@ -267,6 +329,52 @@ private func testDecode(_ data: Data) throws {
         _ = try Query.session("other").decode(data)
         throw Failure("accepted a different session")
     } catch PanelError.board {}
+
+    // Real CLI rework fixture decodes ReworkInfo, round, and enriched fallback PlanStep metadata.
+    let reworkBoard = try Query.session("panel-tests").decode(reworkData)
+    guard let rw = reworkBoard.tasks.first(where: { $0.id == "rework-task" }) else {
+        throw Failure("missing rework-task in rework fixture")
+    }
+    try check(rw.round == 4, "wrong rework task round: \(String(describing: rw.round))")
+    try check(rw.rework == ReworkInfo(count: 1, phase: .history, agent: "Claude", round: 3,
+                                      triggerRound: 2, triggerReason: "review_changes_requested",
+                                      resumedFromRound: 1),
+              "unexpected ReworkInfo: \(String(describing: rw.rework))")
+    try check(rw.plan?.count == 4, "wrong rework plan count")
+    try check(rw.plan?[1] == PlanStep(title: "复核 · OpenCode", status: .stopped, round: 2,
+                                      role: "review", outcome: "REQUEST_CHANGES", superseded: true),
+              "unexpected superseded step: \(String(describing: rw.plan?[1]))")
+    try check(rw.plan?[2] == PlanStep(title: "返工 · Claude", status: .completed, round: 3,
+                                      role: "rework", reworkIndex: 1,
+                                      triggerRound: 2, triggerReason: "review_changes_requested",
+                                      resumedFromRound: 1),
+              "unexpected rework step: \(String(describing: rw.plan?[2]))")
+
+    // Unknown rework phase and unknown PlanStep.Status fall back safely to .unknown.
+    let unknownPhase = try Query.all.decode(Data("""
+    {"session_id": null, "tasks": [
+        {"task_id": "future", "title": "Future", "project": "p", "source_cwd": "/p",
+         "group": "active", "status": "返工中", "step": "Claude / 返工", "age": "1秒前",
+         "verify": "通过", "review": "-", "finalization": "-", "attention_round": 2,
+         "running_sec": 45, "running_stage": "agent_running",
+         "rework": {"count": 3, "phase": "some_future_phase"},
+         "plan": [{"title": "新步骤", "status": "future_status", "round_status": "timeout",
+                   "duration_sec": 12, "commands_total": 3, "commands_passed": 2, "stalled": true}]}
+    ]}
+    """.utf8))
+    let future = unknownPhase.tasks.first
+    try check(future?.rework?.phase == .unknown, "unknown rework phase did not fall back")
+    try check(future?.rework?.count == 3, "lost rework count on unknown phase")
+    try check(future?.verify == "通过" && future?.attentionRound == 2
+              && future?.runningSec == 45 && future?.runningStage == "agent_running",
+              "lost new optional task metadata")
+    try check(future?.plan?.first?.status == .unknown, "unknown PlanStep.Status did not fall back")
+    try check(future?.plan?.first?.roundStatus == "timeout"
+              && future?.plan?.first?.durationSec == 12
+              && future?.plan?.first?.commandsTotal == 3
+              && future?.plan?.first?.commandsPassed == 2
+              && future?.plan?.first?.stalled == true,
+              "lost new optional step metadata")
 }
 
 @main
@@ -274,10 +382,12 @@ private enum PanelTests {
     @MainActor static func main() async {
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-            try testDecode(data)
+            let reworkData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+            try testDecode(data, reworkData)
             try await testProcesses()
             try await testBindings(data)
             try await testStore(data)
+            try await testHistoryExpansion(data, reworkData)
         } catch {
             FileHandle.standardError.write(Data("Panel test failed: \(error)\n".utf8))
             exit(1)

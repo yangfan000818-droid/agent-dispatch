@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import stat
@@ -44,7 +45,27 @@ class TestMacOSPanel(IsolatedProcessTest):
         self.dispatch("native", "helper", "--status", "running", "--title", "Helper", "--cwd", self.project)
         snapshot = self.root / "board.json"
         snapshot.write_bytes(self.dispatch("board", "--json", "--current-session", "--include-finished").stdout)
+
+        self.init_task("rework-task", title="Rework task")
+        state_path = self.home / "rework-task" / "state.json"
+        record = json.loads(state_path.read_text(encoding="utf-8"))
+        record["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None,
+                 observation={"audit_complete": True}),
+            dict(round=2, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={"audit_complete": True}),
+            dict(round=3, role="rework", agent="claude", status="completed", outcome=None,
+                 resumed_from_round=1, observation={"audit_complete": True}),
+            dict(round=4, role="review", agent="opencode", status="completed", outcome="PASS",
+                 observation={"audit_complete": True}),
+        ]
+        state_path.write_text(json.dumps(record), encoding="utf-8")
+        rework_snapshot = self.root / "rework.json"
+        rework_snapshot.write_bytes(
+            self.dispatch("board", "--json", "--current-session", "--include-finished").stdout
+        )
+
         binary = self.root / "panel-tests"
         self.swiftc("-parse-as-library", "-target", f"{os.uname().machine}-apple-macosx13.0",
                     SKILL_DIR / "macos/Board.swift", SKILL_DIR / "tests/macos_panel_tests.swift", "-o", binary)
-        self.invoke(binary, snapshot, timeout=45)
+        self.invoke(binary, snapshot, rework_snapshot, timeout=45)

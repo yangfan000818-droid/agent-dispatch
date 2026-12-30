@@ -495,3 +495,228 @@ class TestBoard(DispatchTestBase):
             self.assertEqual(self.json_query("--session", "other", "--log", "t1")["tasks"], [])
         preview = self.json_query("--session", "one", "--log", "t1")["tasks"][0]["log"]
         self.assertEqual(preview, "current token=[REDACTED]")
+
+    def test_json_rework_omitted_without_rework_or_rejection(self):
+        self._run_init(self.repo, task_id="plain")
+        task = state.load_state("plain")
+        task["main_session_id"] = "session-a"
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="verify", status="completed", outcome="PASS", observation={}),
+        ]
+        state.save_state(task)
+        board.native._update("helper", "session-a", "running", "Helper", "", cwd=self.repo)
+        legacy = self.state_home / "legacy"
+        legacy.mkdir()
+        (legacy / "state.json").write_text(json.dumps({"title": "Old task", "cwd": "/tmp/only-cwd"}))
+        rows = {row["task_id"]: row for row in self.json_query("--all")["tasks"]}
+        for key in ("plain", "native:helper", "legacy"):
+            self.assertNotIn("rework", rows[key])
+
+    def test_json_rework_tracks_all_phases_and_survives_plan_and_all(self):
+        self._run_init(self.repo, task_id="rw")
+        task = state.load_state("rw")
+        task["main_session_id"] = "session-a"
+
+        # verify FAIL -> requested
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="verify", status="completed", outcome="FAIL", observation={}),
+        ]
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual(row["rework"], {
+            "count": 0, "phase": "requested", "trigger_round": 2, "trigger_reason": "verify_fail",
+        })
+
+        # review REQUEST_CHANGES takes priority over verify FAIL
+        task["rounds"].append(
+            dict(round=3, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={}),
+        )
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual(row["rework"], {
+            "count": 0, "phase": "requested", "trigger_round": 3, "trigger_reason": "review_changes_requested",
+        })
+
+        # active healthy rework
+        running = dict(task_id="rw", round=4, role="rework", agent="claude", started_at="2000-01-01T00:00:00Z",
+                       status="running", outcome=None, resumed_from_round=1, observation={})
+        task["rounds"].append(running)
+        state.save_state(task)
+        progress.write(running, "agent_running", 0)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual(row["rework"], {
+            "count": 1, "phase": "active", "agent": "Claude", "round": 4,
+            "resumed_from_round": 1, "trigger_round": 3, "trigger_reason": "review_changes_requested",
+        })
+
+        # active stalled rework keeps phase="active" while status becomes quiet stall
+        progress.write(running, "agent_running", 30, stdout_bytes=0, idle_sec=75)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual((row["group"], row["status"], row["rework"]["phase"]),
+                         ("attention", "较久无输出", "active"))
+
+        # failed rework
+        task["rounds"][-1].update(status="failed", outcome="ERROR")
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual((row["rework"]["count"], row["rework"]["phase"]), (1, "failed"))
+
+        # awaiting_check with custom plan still preserves rework info even when status is rewritten
+        task["rounds"][-1].update(status="completed", outcome=None)
+        task["plan"] = [{"title": "实现修复", "status": "in_progress"}]
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual((row["group"], row["status"]), ("active", "进行中"))
+        self.assertEqual(row["rework"]["phase"], "awaiting_check")
+        self.assertEqual(row["plan"], [{"title": "实现修复", "status": "in_progress"}])
+
+        # history during verify and after PASS, in both session and --all views
+        task["rounds"].extend([
+            dict(round=5, role="verify", status="completed", outcome="PASS", observation={}),
+            dict(round=6, role="review", status="completed", outcome="PASS", observation={}),
+        ])
+        task["plan"] = [{"title": "实现修复", "status": "completed"}]
+        state.save_state(task)
+        for query in (("--session", "session-a"), ("--all",)):
+            row, = self.json_query(*query)["tasks"]
+            self.assertEqual(row["rework"]["phase"], "history")
+            self.assertEqual(row["rework"]["count"], 1)
+
+        # history preserved after finish
+        task["session_finished_round"] = 6
+        task["session_finished_plan"] = task.pop("plan")
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a", "--include-finished")["tasks"]
+        self.assertTrue(row["finished"])
+        self.assertEqual(row["rework"]["phase"], "history")
+        self.assertEqual(row["rework"]["count"], 1)
+
+    def test_json_rework_delivery_blocker_precedence_and_terminal_unchanged(self):
+        self._run_init(self.repo, task_id="blk")
+        task = state.load_state("blk")
+        task["main_session_id"] = "session-a"
+        task["use_worktree"] = True
+        task["worktree"] = dict(
+            path="/worktree", base_ref="HEAD", base_commit="a" * 40, repo_root=str(self.repo),
+            apply_state="pending", cleaned=False, applied=False,
+        )
+        task["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None,
+                 observation={"audit_complete": True, "unexpected_edits": ["file.py"]}),
+            dict(round=2, role="review", agent="opencode", status="completed", outcome="PASS",
+                 observation={"audit_complete": True}),
+        ]
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual(row["status"], "只读改动")
+        self.assertNotIn("rework", row)
+
+        # apply_state blocker takes precedence over REQUEST_CHANGES when count == 0
+        task["rounds"][0]["observation"]["unexpected_edits"] = []
+        task["rounds"][1]["outcome"] = "REQUEST_CHANGES"
+        task["worktree"]["apply_state"] = "uncertain"
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual(row["status"], "回灌待查")
+        self.assertNotIn("rework", row)
+
+        # Once a rework round exists, history is still surfaced alongside the blocker
+        task["rounds"].append(
+            dict(round=3, role="rework", agent="claude", status="completed", outcome=None,
+                 observation={"audit_complete": True}),
+        )
+        task["rounds"].append(
+            dict(round=4, role="review", agent="opencode", status="completed", outcome="PASS",
+                 observation={"audit_complete": True}),
+        )
+        state.save_state(task)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual((row["status"], row["rework"]["phase"], row["rework"]["count"]),
+                         ("回灌待查", "history", 1))
+
+        # Terminal overview keeps status/step unchanged without crashing or adding rework counts
+        task["worktree"]["apply_state"] = "pending"
+        state.save_state(task)
+        text = self.query("board", width=120)
+        self.assertIn("复核通过", text)
+        self.assertIn("OpenCode / 复核", text)
+
+    def test_json_rework_edge_cases_finalization_finished_and_malformed_state(self):
+        # 0-round finalization changes_requested surfaces attention, attention_round, and rework
+        self._run_init(self.repo, task_id="zero-fin")
+        zf = state.load_state("zero-fin")
+        zf["main_session_id"] = "session-a"
+        zf["finalizations"] = [dict(round=0, decision="changes_requested", evidence=["gap"])]
+        state.save_state(zf)
+        row, = self.json_query("--session", "session-a")["tasks"]
+        self.assertEqual((row["group"], row["status"], row["attention_reason"], row["attention_round"]),
+                         ("attention", "需修改", "finalization_changes_requested", 0))
+        self.assertEqual(row["rework"], {
+            "count": 0, "phase": "requested", "trigger_reason": "finalization_changes_requested",
+        })
+
+        # Post-rework finalization changes_requested beats awaiting_check
+        self._run_init(self.repo, task_id="post-rw")
+        pr = state.load_state("post-rw")
+        pr["main_session_id"] = "session-a"
+        pr["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={}),
+            dict(round=3, role="rework", agent="claude", status="completed", outcome=None,
+                 resumed_from_round="bad-value", observation={}),
+        ]
+        pr["finalizations"] = [dict(round=3, decision="changes_requested", evidence=["still missing"])]
+        state.save_state(pr)
+        row, = [r for r in self.json_query("--session", "session-a")["tasks"] if r["task_id"] == "post-rw"]
+        self.assertEqual(row["rework"]["phase"], "requested")
+        self.assertEqual((row["rework"]["trigger_round"], row["rework"]["trigger_reason"]),
+                         (3, "finalization_changes_requested"))
+        self.assertEqual(row["attention_round"], 3)
+        self.assertNotIn("resumed_from_round", row["rework"])
+
+        # Post-rework delivery blocker suppresses awaiting_check and keeps history
+        pr["finalizations"] = "malformed-not-a-list"
+        pr["rounds"][0]["observation"] = {"unexpected_edits": ["oops.py"]}
+        state.save_state(pr)
+        row, = [r for r in self.json_query("--session", "session-a")["tasks"] if r["task_id"] == "post-rw"]
+        self.assertEqual((row["status"], row["rework"]["phase"], row["rework"]["count"]),
+                         ("只读改动", "history", 1))
+
+        # Finished task with R2 verify FAIL -> R3 rework -> R4 review REQUEST_CHANGES reports R4 & history
+        self._run_init(self.repo, task_id="fin-rej")
+        fr = state.load_state("fin-rej")
+        fr["main_session_id"] = "session-a"
+        fr["rounds"] = [
+            dict(round=1, role="work", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=2, role="verify", status="completed", outcome="FAIL", observation={}),
+            dict(round=3, role="rework", agent="claude", status="completed", outcome=None, observation={}),
+            dict(round=4, role="review", agent="opencode", status="completed", outcome="REQUEST_CHANGES",
+                 observation={}),
+        ]
+        fr["session_finished_round"] = 4
+        state.save_state(fr)
+        row, = [r for r in self.json_query("--session", "session-a", "--include-finished")["tasks"]
+                if r["task_id"] == "fin-rej"]
+        self.assertTrue(row["finished"])
+        self.assertEqual((row["attention_round"], row["attention_reason"]), (4, "review_changes_requested"))
+        self.assertEqual(row["rework"]["phase"], "history")
+
+        # Running round surfaces running_sec, running_stage, and per-step stalled flag
+        self._run_init(self.repo, task_id="live")
+        lv = state.load_state("live")
+        lv["main_session_id"] = "session-a"
+        running = dict(task_id="live", round=1, role="rework", agent="claude",
+                       started_at="2000-01-01T00:00:00Z", status="running", outcome=None, observation={})
+        lv["rounds"] = [running]
+        state.save_state(lv)
+        progress.write(running, "agent_running", 30, stdout_bytes=0, idle_sec=70)
+        row, = [r for r in self.json_query("--session", "session-a", "--include-finished")["tasks"]
+                if r["task_id"] == "live"]
+        self.assertIsInstance(row["running_sec"], int)
+        self.assertEqual(row["running_stage"], "agent_running")
+        self.assertEqual(row["plan"][0]["stage"], "agent_running")
+        self.assertTrue(row["plan"][0]["stalled"])
