@@ -230,6 +230,13 @@ private extension BoardTask {
     }
 }
 
+// The plain button style dims the entire header while pressed.
+private struct DisclosureButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var store: PanelStore
     let close: () -> Void
@@ -390,7 +397,7 @@ struct PanelView: View {
                                 }
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(DisclosureButtonStyle())
                             .help("超过 3 天未更新的非运行任务")
                             .accessibilityValue(store.staleExpanded ? "已展开" : "已收起")
                             if !batchArchivable.isEmpty, store.board.sessionId != nil {
@@ -852,7 +859,7 @@ private struct TaskFlow: View, Equatable {
                     .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.07)))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DisclosureButtonStyle())
                 .padding(.bottom, historyExpanded ? 6 : 4)
                 .accessibilityValue(historyExpanded ? "已展开" : "已收起")
                 if historyExpanded && fold.hasRework && steps.first?.role != "rework" {
@@ -1266,7 +1273,7 @@ private struct TaskCard: View, Equatable {
                 } label: {
                     header.contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DisclosureButtonStyle())
                 .accessibilityValue(expanded ? "已展开" : "已收起")
             } else {
                 header
