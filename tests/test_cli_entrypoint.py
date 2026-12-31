@@ -23,7 +23,7 @@ class TestCommandReference(unittest.TestCase):
         parser = cli.build_parser()
         commands = next(action.choices for action in parser._actions
                         if isinstance(action, argparse._SubParsersAction))
-        self.assertEqual(len(commands), 26)
+        self.assertEqual(len(commands), 27)
         reference = (SKILL_DIR / "references/advanced.md").read_text(encoding="utf-8")
         section = reference.split("## 命令与参数\n", 1)[1].split("\n## ", 1)[0]
         usage = section.split("```text\n", 1)[1].split("```", 1)[0]

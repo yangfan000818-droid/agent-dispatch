@@ -13,7 +13,7 @@ from typing import NamedTuple, Optional
 import unicodedata
 
 from . import acceptance, diagnostics, lifecycle, process, progress, reporting, rounds, state, workspace
-from . import native, terminal as ghostty
+from . import native, notes, terminal as ghostty
 
 
 def _unresolved_apply(task: dict) -> Optional[str]:
@@ -255,6 +255,12 @@ def _details(task_id: str, task: dict, supported: bool, now: datetime) -> list[s
     detail = _finalization_detail(finalization)
     if detail:
         fields.append(detail)
+    history, malformed = notes.history(task)
+    note = notes.summary(history, len(records))
+    if note:
+        fields.append(f"业务核验={note['status']}(R{note['anchor_round']},{note['currency']},active={note['active_count']})")
+    if malformed:
+        fields.append(notes.MALFORMED)
     tree = task.get("worktree") or {}
     phase = _unresolved_apply(task)
     audits = {record["round"]: _round_audit(task, record) for record in records}
@@ -858,6 +864,11 @@ def json_board(session_id: Optional[str], include_finished: bool = False, log_id
             row["log"] = _log_preview(entry, records[-1])
         if supported:
             is_finished = lifecycle.session_finished(task)
+            history, malformed = notes.history(task)
+            if history:
+                row["manual_note"] = notes.summary(history, len(records))
+            if malformed:
+                row["manual_notes_malformed"] = True
             finalization = meta["finalization"]
             runtime = meta["runtime"]
             if lifecycle._has_uncleaned_worktree(entry, task):

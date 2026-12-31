@@ -1077,7 +1077,7 @@ private struct TaskCard: View, Equatable {
 
     private var canExpand: Bool {
         task.plan?.isEmpty == false || task.roundSteps?.isEmpty == false
-            || task.audit != nil || task.execution != nil
+            || task.audit != nil || task.execution != nil || task.manualNote != nil
             || session != nil || (isStale && task.canFinishFromPanel)
     }
 
@@ -1100,7 +1100,7 @@ private struct TaskCard: View, Equatable {
 
     private var showsSummary: Bool {
         (task.round ?? 0) > 0 || task.execution != nil || task.audit != nil
-            || task.roundSteps?.isEmpty == false || task.hasAcceptanceData
+            || task.roundSteps?.isEmpty == false || task.hasAcceptanceData || task.manualNote != nil
     }
 
     private var executionSummary: String {
@@ -1153,6 +1153,9 @@ private struct TaskCard: View, Equatable {
                            tint: alert ? .orange : .secondary)
             }
             summaryRow("验收", acceptanceSummary, tint: .primary.opacity(0.82))
+            if let note = task.manualNote {
+                summaryRow("业务核验", BoardText.manualNoteSummary(note), tint: .secondary)
+            }
         }
     }
 

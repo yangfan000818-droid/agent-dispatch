@@ -319,6 +319,8 @@ private func testDecode(_ data: Data, _ reworkData: Data) throws {
     let board = try Query.session("panel-tests").decode(data)
     try check(board.sessionId == "panel-tests" && board.tasks.count == 2, "wrong session or task count")
     let task = board.tasks.first { $0.id == "panel-task" }
+    try check(task?.manualNote.map(BoardText.manualNoteSummary) == "主会话核验 · 执行前 · 已确认 1",
+              "lost zero-round verification from CLI")
     try check(task?.plan == [PlanStep(title: "Inspect", status: .completed),
                              PlanStep(title: "Test", status: .inProgress),
                              PlanStep(title: "Deliver", status: .pending)], "lost CLI plan or step ordering")
@@ -619,6 +621,44 @@ private func testNewBoardSchema() throws {
               "unknown audit reason must fall back safely")
 }
 
+private func testManualNote() throws {
+    func task(_ note: String) throws -> BoardTask {
+        let board = try Query.session("s1").decode(Data("""
+        {"session_id":"s1","tasks":[{
+            "task_id":"t","main_session_id":"s1","title":"Task","project":"p","source_cwd":"/p",
+            "group":"idle","status":"已完成","step":"-","age":"1秒前","manual_note":\(note)
+        }]}
+        """.utf8))
+        guard let first = board.tasks.first else { throw Failure("missing task") }
+        return first
+    }
+
+    let prior = try task("""
+        {"status":"conflicting","currency":"prior_round","anchor_round":1,"source":"mixed",
+         "counts":{"confirmed":1,"failed":1},"active_count":2,"total_count":3}
+        """)
+    let plain = try task("null")
+    try check(prior.manualNote.map(BoardText.manualNoteSummary) == "用户与主会话 · R1（历史） · 存在分歧 · 已确认 1、异常 1",
+              "conflicting checks should show both counts")
+    try check(prior.canFinishFromPanel == plain.canFinishFromPanel && prior.isSafeBatchFinish == plain.isSafeBatchFinish
+              && prior.hasHighRisk == plain.hasHighRisk, "notes changed risk or archive behavior")
+    let cases = [
+        (#"{"source":"human","anchor_round":0,"status":"failed","currency":"current"}"#, "用户核验 · 执行前 · 异常"),
+        (#"{"source":"main_session","status":"retracted","currency":"current"}"#, "主会话核验 · 轮次未知 · 已撤回"),
+        (#"{"status":"mixed","counts":{"inconclusive":1,"confirmed":2,"failed":"bad"}}"#,
+         "来源未知 · 轮次未知（时效未知） · 分项结果不同 · 已确认 2、待核实 1"),
+        (#"{"status":"future","source":7,"counts":[],"currency":"future"}"#, "来源未知 · 轮次未知（时效未知） · 状态未知")
+    ]
+    for (input, expected) in cases {
+        let item = try task(input)
+        try check(item.manualNote.map(BoardText.manualNoteSummary) == expected, "unexpected note text for \(input)")
+    }
+    for value in ["null", "5", "[]"] {
+        let item = try task(value)
+        try check(item.manualNote == nil, "invalid or missing note should be ignored")
+    }
+}
+
 private actor FinishRecorder {
     private(set) var calls: [[String]] = []
     private var shouldFail = false
@@ -683,6 +723,7 @@ private enum PanelTests {
             let reworkData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
             try testDecode(data, reworkData)
             try testNewBoardSchema()
+            try testManualNote()
             try await testProcesses()
             try await testBindings(data)
             try await testStore(data)

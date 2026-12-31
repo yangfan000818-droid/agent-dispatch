@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-from . import diagnostics, native, state, terminal
+from . import diagnostics, native, notes, state, terminal
 from .acceptance import DECISIONS, cmd_finalize
 from .agents import AGENT_NAMES
 from .board import cmd_board
@@ -178,6 +178,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_report.add_argument("task_id")
     sp_report.set_defaults(func=cmd_report)
 
+    sp_note = sub.add_parser("note", help="Append an independent business observation to a task")
+    sp_note.add_argument("task_id")
+    sp_note.add_argument("--source", required=True, choices=notes.SOURCES)
+    sp_note.add_argument("--result", required=True, choices=notes.RESULTS)
+    sp_note.add_argument("--subject", help="Check identifier, e.g. h5.telemetry.response (inherited for corrections)")
+    sp_note.add_argument("--round", type=int, help="Anchor round (default: latest, 0 before any round)")
+    sp_note.add_argument("--observed-at", help="ISO 8601 time with timezone (default: recording time)")
+    sp_note.add_argument("--summary", help="Single-line summary or retraction reason, stored verbatim")
+    sp_note.add_argument("--evidence", action="append", help="Verbatim evidence (repeatable, optional for retractions)")
+    sp_note.add_argument("--ref", action="append", dest="refs", help="Short key=value tag (repeatable)")
+    sp_note.add_argument("--supersedes", help="ID of the active note to correct or retract")
+    sp_note.add_argument("--idempotency-key", help="Reuse the same key to retry the same observation")
+    sp_note.add_argument("--from-json", choices=["-"], help="Read subject, summary, evidence, refs, idempotency_key from stdin")
+    sp_note.set_defaults(func=notes.cmd_note)
+
     for query in (sp_status, sp_report):
         query.add_argument("--refresh", action="store_true", help="Scan workspace changes and check evidence freshness")
 
@@ -251,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Also prune old unassigned tasks (requires --all-sessions)")
     sp_prune.set_defaults(func=cmd_prune)
 
-    for command in (sp_init, sp_attach, sp_finish, sp_plan, sp_work, sp_rework, sp_verify, sp_rev,
+    for command in (sp_init, sp_attach, sp_finish, sp_plan, sp_note, sp_work, sp_rework, sp_verify, sp_rev,
                     sp_apply, sp_clean, sp_reconcile, sp_prune):
         command.add_argument("--session", metavar="ID", help="Override the main session ID")
 

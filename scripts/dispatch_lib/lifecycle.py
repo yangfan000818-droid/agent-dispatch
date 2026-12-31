@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import agents, native, reporting, state as store, terminal, workspace, worktree
+from . import agents, native, notes, reporting, state as store, terminal, workspace, worktree
 from .state import saved_tasks, session_finished
 from .delivery import cmd_apply, cmd_cleanup, cmd_reconcile
 from .reporting import cmd_diff, cmd_report, cmd_resume, cmd_status
@@ -473,6 +473,11 @@ def cmd_prune(args: argparse.Namespace) -> None:
                     updated_dt = _parse_iso_utc(str(st.get("updated_at", "")))
                     if updated_dt is None or any(record["status"] == "running" for record in st["rounds"]):
                         continue
+                    history, malformed = notes.history(st)
+                    if malformed:
+                        continue
+                    for note in history:
+                        updated_dt = max(updated_dt, _parse_iso_utc(note["created_at"]))
                     age_days = (now - updated_dt).total_seconds() / 86400.0
                     if age_days < older_than_days:
                         skipped_recent.append(tid)

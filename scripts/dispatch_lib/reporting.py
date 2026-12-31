@@ -10,7 +10,7 @@ import re
 import sys
 from typing import Any, Optional
 
-from . import progress, rounds, state as store, workspace
+from . import notes, progress, prompts, rounds, state as store, workspace
 
 
 def emit(data: Any) -> None:
@@ -142,8 +142,9 @@ def _inspect(state: dict, refresh: bool = False) -> dict:
                 if f"applied_{key}" in tree:
                     delta[key] = tree[f"applied_{key}"]
             observed_at = tree.get("applied_at") or observed_at
-    return {
-        **{key: value for key, value in state.items() if key not in ("rounds", "baseline")},
+    history, malformed = notes.history(state)
+    info = {
+        **{key: value for key, value in state.items() if key not in ("rounds", "baseline", "manual_notes", "manual_note")},
         **_round_summary(state),
         **violations(state, delta),
         "totals": _totals(state),
@@ -161,6 +162,12 @@ def _inspect(state: dict, refresh: bool = False) -> dict:
         "warnings": list(delta.get("warnings", [])),
         "task_dir": str(store.task_dir_for(state["task_id"])),
     }
+    if malformed:
+        info["warnings"].append(notes.MALFORMED)
+    if history:
+        info["manual_notes"] = history
+        info["manual_note"] = notes.summary(history, len(state["rounds"]))
+    return info
 
 
 def _handoff_lines(state: dict) -> list[str]:
@@ -401,5 +408,19 @@ def cmd_report(args: argparse.Namespace) -> None:
                 lines.append(f"  - Evidence: {item}")
             if entry.get("observation_sha256"):
                 lines.append(f"  - Fingerprint: `{entry['observation_sha256']}`")
+    if "manual_note" in info:
+        summary = info["manual_note"]
+        lines.extend(["", "## 业务核验",
+                      f"R{summary['anchor_round']} · {summary['currency']} · {summary['status']} "
+                      f"({summary['active_count']} active / {summary['total_count']} total)"])
+        for note in info["manual_notes"]:
+            target = f" · supersedes {note['supersedes']}" if note["supersedes"] else ""
+            lines.append(f"\n### {note['id']} · R{note['anchor_round']} · {note['subject']} · "
+                         f"{note['source']} · {note['result']} · {note['currency']}{target}")
+            lines.append(f"Observed {note['observed_at']} · recorded {note['created_at']}\n")
+            details = [note["summary"], *(f"- {item}" for item in note["evidence"])]
+            if note["refs"]:
+                details.append("Refs: " + ", ".join(note["refs"]))
+            lines.append(prompts.markdown_fence("\n".join(details)))
     lines.extend(["", f"Artifacts directory: `{info['task_dir']}`"])
     print("\n".join(lines))

@@ -136,6 +136,9 @@ dispatch stats [--days N] [--cwd DIR] [--text] [--current-session | --session SI
 dispatch attach ID [--session SID]
 dispatch finalize ID --decision {accepted,changes_requested,blocked} --evidence TEXT [--evidence TEXT ...]
                      [--resolve N [--resolve N ...]] [--session SID]
+dispatch note ID --source {human,main_session} --result {confirmed,failed,inconclusive,retracted}
+                 [--subject CHECK] [--round N] [--observed-at TIME] [--summary TEXT] [--evidence TEXT ...]
+                 [--ref KEY=VALUE ...] [--supersedes NOTE_ID] [--idempotency-key KEY] [--from-json -] [--session SID]
 dispatch finish (ID [ID ...] | --stale [--older-than-days N]) [--dry-run] [--session SID]
 dispatch resume ID
 dispatch status ID [--refresh]
@@ -246,6 +249,28 @@ dispatch finalize "$id" --decision accepted --resolve 2 --resolve 5 \
 ```
 
 `--resolve` 使用复核清单从 1 开始的原始序号。`--evidence` 至少提供一条非空、脱敏的实际证据。`accepted`、`changes_requested`、`blocked` 分别表示主会话接受、要求修改、遇到阻塞。已有归属的任务由所属主会话记录。终审按轮次和工作区指纹留存，`status` 和 `report` 的 `--refresh` 用于复查时效。原始复核结论和告警保留，终审后仍需单独执行 `finish`。
+
+## 业务核验
+
+主会话根据实测证据用 `--source main_session` 记录，用户亲自核验用 `human`。每条记录只描述一个检查项。同一轮里，学员端与 H5、业务拦截、埋点响应和服务端落库各用独立的 `--subject`。例如，拿到 HTTP 200 可以确认客户端收到了成功响应，确认落库还需要服务端日志或查库结果。
+
+```sh
+dispatch note "$id" --source main_session --round 1 --subject h5.business.block --result confirmed \
+  --summary 'H5 触发业务拦截' --evidence '业务接口返回 HTTP 403'
+dispatch note "$id" --source main_session --round 1 --subject h5.telemetry.response --result confirmed \
+  --observed-at 2026-12-31T10:10:00+08:00 --from-json - <<'EOF'
+{"summary":"收到埋点回执","evidence":["埋点接口返回 HTTP 200"],"refs":["http=200"],"idempotency_key":"h5-response-r1"}
+EOF
+dispatch note "$id" --source main_session --round 1 --subject h5.telemetry.storage --result inconclusive \
+  --summary '落库待查' --evidence '当前只有客户端回执'
+```
+
+- `confirmed` 表示符合预期，`failed` 表示实测异常，`inconclusive` 表示证据不足。更正时传 `--supersedes n1` 并给出新的结果、摘要和证据。撤回时传 `--supersedes n1 --result retracted`，摘要填写撤回原因。两者继承原轮次和检查项，只追加历史。前 50 条可正常录入，之后仅可更正或撤回，总计最多 64 条。
+- 检查项为 1 至 64 个字母、数字、下划线、点、斜杠或连字符，以字母、数字或下划线开头。摘要限单行 200 字，证据 1 至 8 条，每条限单行 400 字，标签最多 8 条。检查项、摘要、证据和标签按原文保存。用 `--from-json -` 经标准输入传入最多 32 KiB 的 UTF-8 对象，可含 `subject`、`summary`、`evidence`、`refs` 和 `idempotency_key`，每个字段只提供一次。
+- `--round` 默认最新轮次，立项后尚未执行时为 0。`--observed-at` 使用带时区的 ISO 时间，首次省略时取录入时间，重试省略时沿用原观测时间。自动重试建议显式指定轮次和幂等键，相同的原文内容返回原 ID 和 `replayed=true`，复用键更改内容或显式指定其他观测时间会报 `idempotency_conflict`。
+- 原所属会话可用 `--session SID` 补录已结案任务。会话 ID 用于协作归属。运行中的任务要等轮次结束。补录保留结案、计划和排序，自动验收及交付仍依据原有证据。
+- `status`、`report` 展示核验原文和更正历史。幂等键仅保存哈希，用于识别重试。面板和 `board --json` 汇总有记录的最高轮次，`prior_round` 标明历史轮次。同轮同一检查项出现不同有效结果时显示分歧（`conflicting`），不同检查项结果各异时显示 `mixed`。已更正和已撤回记录退出有效计数。
+- 普通 `cleanup` 保留记录，`cleanup --purge` 和 `prune` 会随任务清除记录。`prune` 用任务更新时间和核验录入时间中较晚者计算保留期。共享目录中的旧版 `prune` 只看任务更新时间，可能提前清除刚补录的历史任务。
 
 ## 查询与判读
 

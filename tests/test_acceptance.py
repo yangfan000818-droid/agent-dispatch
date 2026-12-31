@@ -15,6 +15,24 @@ else:
 from dispatch_lib import acceptance, board, reporting, state, workspace, worktree
 
 
+BUSINESS_CHECK_CASES = [("confirmed",), ("failed",), ("confirmed", "failed")]
+
+
+def save_business_checks(task_id, *results):
+    task = state.load_state(task_id)
+    if results:
+        task["manual_notes"] = [
+            dict(id=f"n{number}", anchor_round=len(task["rounds"]), subject="A", source="main_session",
+                 result=result, observed_at="2026-12-31T02:10:00Z", created_at="2026-12-31T02:20:00Z",
+                 summary="实测", evidence=["现场核对"], refs=[], supersedes=None, idempotency_key_sha256=None)
+            for number, result in enumerate(results, 1)
+        ]
+    else:
+        task.pop("manual_notes", None)
+    state.save_state(task, touch_updated_at=False)
+    return task.get("manual_notes")
+
+
 class AcceptanceTestBase(DispatchTestBase):
     def setUp(self):
         super().setUp()
@@ -475,3 +493,39 @@ class TestFinalize(AcceptanceTestBase):
         self.assertIn("Unresolved UNVERIFIED**: unavailable", self.report())
         details = self.board(details=True, width=400)
         self.assertIn("未解决=?", details)
+
+    def test_manual_notes_do_not_affect_finalize_gates_or_unresolved(self):
+        checks = [
+            {"criterion": "A", "status": "UNVERIFIED", "evidence": "not run"},
+            {"criterion": "B", "status": "PASS", "evidence": "seen"},
+            {"criterion": "C", "status": "UNVERIFIED", "evidence": "manual"},
+        ]
+        self.add_review(checks)
+
+        def rejected():
+            with mock.patch.object(worktree, "observation_digest", return_value=None), \
+                    self.assertRaisesRegex(SystemExit, "fingerprint") as raised:
+                self.finalize()
+            return str(raised.exception)
+
+        before = rejected()
+        self.assertEqual(self.status(refresh=True)["finalization"]["unresolved_indices"], [1, 3])
+        baseline = state.load_state("t1")
+        for results in BUSINESS_CHECK_CASES:
+            with self.subTest(results=results):
+                # Repeated finalizations on the same fingerprint inherit earlier evidence.
+                state.save_state(baseline, touch_updated_at=False)
+                notes = save_business_checks("t1", *results)
+                self.assertEqual(rejected(), before)
+                decision = self.finalize()
+                self.assertEqual(decision["resolved"], [])
+                self.assertEqual(decision["evidence"], ["tests passed"])
+                saved = self.status(refresh=True)["finalization"]
+                self.assertEqual(saved["unresolved_indices"], [1, 3])
+                self.assertEqual(saved["evidence"], ["tests passed"])
+                self.assertEqual(state.load_state("t1")["manual_notes"], notes)
+        result = self.finalize(resolve=[1])
+        self.assertEqual(result["resolved"], [1])
+        refreshed = self.status(refresh=True)["finalization"]
+        self.assertEqual(refreshed["freshness"], "fresh")
+        self.assertEqual(refreshed["unresolved_indices"], [3])

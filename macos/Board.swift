@@ -288,6 +288,44 @@ struct ExecutionInfo: Decodable, Equatable {
     }
 }
 
+struct ManualNote: Decodable, Equatable {
+    let status: String?
+    let currency: String?
+    let source: String?
+    let anchorRound: Int?
+    let counts: [String: Int]
+
+    private enum CodingKeys: String, CodingKey {
+        case status, currency, source, anchorRound, counts
+    }
+
+    private enum ResultKey: String, CodingKey {
+        case confirmed, failed, inconclusive
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        status = try? container.decode(String.self, forKey: .status)
+        currency = try? container.decode(String.self, forKey: .currency)
+        source = try? container.decode(String.self, forKey: .source)
+        anchorRound = try? container.decode(Int.self, forKey: .anchorRound)
+        var values: [String: Int] = [:]
+        if let items = try? container.nestedContainer(keyedBy: ResultKey.self, forKey: .counts) {
+            for key in items.allKeys {
+                values[key.rawValue] = try? items.decode(Int.self, forKey: key)
+            }
+        }
+        counts = values
+    }
+}
+
+// Keep the task decodable even if an optional note is not an object.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: ManualNote.Type, forKey key: Key) -> ManualNote? {
+        try? decode(type, forKey: key)
+    }
+}
+
 struct BoardTask: Decodable, Identifiable, Equatable {
     let taskId: String
     let mainSessionId: String?
@@ -311,6 +349,7 @@ struct BoardTask: Decodable, Identifiable, Equatable {
     let highRisk: Bool?
     let audit: AuditInfo?
     let execution: ExecutionInfo?
+    let manualNote: ManualNote?
 
     static let staleThresholdSeconds: TimeInterval = 3 * 24 * 3600
 
@@ -519,6 +558,44 @@ enum BoardText {
             text += " · \(tools)"
         }
         return text
+    }
+
+    static func manualNoteSummary(_ note: ManualNote) -> String {
+        let source: String
+        switch note.source {
+        case "human": source = "用户核验"
+        case "main_session": source = "主会话核验"
+        case "mixed": source = "用户与主会话"
+        default: source = "来源未知"
+        }
+        var round = "轮次未知"
+        if let anchor = note.anchorRound, anchor >= 0 {
+            round = anchor == 0 ? "执行前" : "R\(anchor)"
+        }
+        switch note.currency {
+        case "prior_round": round += "（历史）"
+        case "current": break
+        default: round += "（时效未知）"
+        }
+        let labels = [("confirmed", "已确认"), ("failed", "异常"), ("inconclusive", "待核实")]
+        var parts = [source, round]
+        switch note.status {
+        case "conflicting": parts.append("存在分歧")
+        case "mixed": parts.append("分项结果不同")
+        case "retracted": parts.append("已撤回")
+        case "confirmed", "failed", "inconclusive": break
+        default: parts.append("状态未知")
+        }
+        let counts = labels.compactMap { key, label -> String? in
+            guard let count = note.counts[key], count > 0 else { return nil }
+            return "\(label) \(count)"
+        }
+        if !counts.isEmpty {
+            parts.append(counts.joined(separator: "、"))
+        } else if let label = labels.first(where: { $0.0 == note.status }) {
+            parts.append(label.1)
+        }
+        return parts.joined(separator: " · ")
     }
 
     static func roleName(_ token: String) -> String? {

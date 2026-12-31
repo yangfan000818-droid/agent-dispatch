@@ -7,8 +7,10 @@ import os
 from unittest import mock
 
 if __package__:
+    from .test_acceptance import BUSINESS_CHECK_CASES, save_business_checks
     from .support import DispatchTestBase, _git, _init_git_repo
 else:
+    from test_acceptance import BUSINESS_CHECK_CASES, save_business_checks
     from support import DispatchTestBase, _git, _init_git_repo
 from dispatch_lib import agents, cli, collection, state
 
@@ -143,6 +145,37 @@ class TestCollection(DispatchTestBase):
         self.review("b", check="FAIL")
         with self.assertRaisesRegex(SystemExit, "inconsistent"):
             self.collect("b")
+
+    def test_manual_notes_do_not_unlock_or_alter_collect_gate_preview(self):
+        self.group("a", "one.md", review=False)
+        self.review("a", check="UNVERIFIED")
+
+        def collect_error(digest=None):
+            with self.assertRaises(SystemExit) as raised:
+                self.collect("a", digest=digest)
+            return str(raised.exception)
+
+        unresolved = collect_error()
+        self.assertIn("unresolved", unresolved)
+        confirmed = save_business_checks("a", "confirmed")
+        self.assertEqual(collect_error(), unresolved)
+        self.command("finalize", "a", "--decision", "accepted", "--resolve", "1", "--evidence", "checked")
+        self.assertEqual(state.load_state("a")["manual_notes"], confirmed)
+        save_business_checks("a")
+        self.assertNotIn("manual_notes", state.load_state("a"))
+        preview = self.collect("a")
+        mismatch = collect_error("0" * 64)
+        self.assertIn("Manifest differs", mismatch)
+
+        for results in BUSINESS_CHECK_CASES:
+            with self.subTest(results=results):
+                notes = save_business_checks("a", *results)
+                self.assertEqual(self.collect("a"), preview)
+                self.assertEqual(collect_error("0" * 64), mismatch)
+        delivered = self.collect("a", digest=preview["manifest_sha256"])
+        self.assertEqual(delivered["manifest_sha256"], preview["manifest_sha256"])
+        self.assertEqual((self.dest / "one.md").read_text(), "a one.md")
+        self.assertEqual(state.load_state("a")["manual_notes"], notes)
 
     def test_verify_must_pass_without_evidence_gaps(self):
         self.group("a", "one.md")

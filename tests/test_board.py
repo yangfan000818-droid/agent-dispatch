@@ -294,6 +294,37 @@ class TestBoard(DispatchTestBase):
                                      pre_snapshot="pre.json", post_snapshot="post.json",
                                      touched_files=[], unexpected_edits=[], out_of_scope_files=[]))
 
+    def test_business_check_only_adds_metadata_to_failed_task(self):
+        self._run_init(self.repo)
+        task = state.load_state("t1")
+        record = self.limited_worker()
+        record.update(status="failed", outcome="ERROR", exit_code=1)
+        task.update(rounds=[record], main_session_id="s", session_finished_round=1, updated_at="2099-01-01T00:00:00Z",
+                    session_finished_plan=[dict(title="实测", status="completed")])
+        state.save_state(task, touch_updated_at=False)
+        flags = ("--session", "s", "--include-finished")
+        before, = self.json_query(*flags)["tasks"]
+        overview = self.query("board", *flags)
+        for result in ("confirmed", "failed"):
+            args = self.parser.parse_args(["note", "t1", "--session", "s", "--subject", "internal.h5",
+                                           "--source", "main_session", "--result", result,
+                                           "--summary", "internal-summary", "--evidence", "internal-proof",
+                                           "--ref", "ref=internal", "--idempotency-key", "internal-" + result])
+            with redirect_stdout(io.StringIO()):
+                args.func(args)
+            row, = self.json_query(*flags)["tasks"]
+            summary = row.pop("manual_note")
+            self.assertEqual(set(summary), {"status", "currency", "anchor_round", "source", "active_count",
+                                            "total_count", "counts", "observed_at", "created_at"})
+            self.assertEqual(row, before)
+            self.assertEqual(self.query("board", *flags), overview)
+            for scope in ((), ("--all",), flags):
+                details = self.query("board", "--details", *scope)
+                self.assertIn("业务核验=", details)
+                self.assertNotIn("internal", details + self.query("board", "--json", *scope))
+        self.assertEqual(summary["status"], "conflicting")
+        self.assertEqual(summary["counts"], {"confirmed": 1, "failed": 1})
+
     def test_finished_plan_and_retries_are_independent_of_acceptance(self):
         self._run_init(self.repo)
         task = state.load_state("t1")

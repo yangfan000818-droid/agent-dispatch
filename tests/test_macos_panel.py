@@ -42,6 +42,8 @@ class TestMacOSPanel(IsolatedProcessTest):
     def test_panel_behavior(self):
         self.init_task("panel-task")
         self.dispatch("plan", "panel-task", "--done", "Inspect", "--doing", "Test", "--next", "Deliver")
+        self.dispatch("note", "panel-task", "--source", "main_session", "--subject", "environment",
+                      "--result", "confirmed", "--summary", "Environment ready", "--evidence", "Checked configuration")
         self.dispatch("native", "helper", "--status", "running", "--title", "Helper", "--cwd", self.project)
         snapshot = self.root / "board.json"
         snapshot.write_bytes(self.dispatch("board", "--json", "--current-session", "--include-finished").stdout)

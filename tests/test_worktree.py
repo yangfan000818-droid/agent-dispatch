@@ -15,8 +15,10 @@ import time
 from unittest import mock
 
 if __package__:
+    from .test_acceptance import BUSINESS_CHECK_CASES, save_business_checks
     from .support import DispatchTestBase, _git, _init_git_repo
 else:
+    from test_acceptance import BUSINESS_CHECK_CASES, save_business_checks
     from support import DispatchTestBase, _git, _init_git_repo
 from dispatch_lib import lifecycle, reporting, state as store, workspace as git, worktree
 
@@ -173,10 +175,12 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
         for task_id in ("t1", "rollback"):
             self.assertTrue((store.task_dir_for(task_id) / "worktree" / ".git").is_file())
 
-    def _apply(self, override=False, dry=True, failure=False, task_id="t1", expect=None):
+    def _apply(self, override=False, dry=True, failure=False, task_id="t1", expect=None,
+               incomplete=False, readonly=False):
         output = io.StringIO()
         args = argparse.Namespace(task_id=task_id, allow_nested=True, dry_run=dry,
-                                  allow_out_of_scope=override, expect=expect)
+                                  allow_out_of_scope=override, expect=expect,
+                                  allow_incomplete_audit=incomplete, allow_readonly_edits=readonly)
         with redirect_stdout(output):
             if failure:
                 with self.assertRaises(SystemExit) as raised:
@@ -242,6 +246,52 @@ class TestWorktreeLifecycleRegressions(DispatchTestBase):
             preview = self._apply()["preview_sha256"]
         self.assertTrue(self._apply(dry=False, expect=preview)["applied"])
         self.assertEqual((self.repo / "new").read_text(), "changed")
+
+    def test_manual_notes_do_not_affect_apply_gate_preview_or_overrides(self):
+        info = self._run_init(self.repo, task_id="notes-apply", scope="app/", worktree=True)
+        root = Path(info["cwd"])
+        (root / "README.md").write_text("manual note draft\n", encoding="utf-8")
+        task = store.load_state("notes-apply")
+        observation = dict(audit_complete=False, touched_files=["README.md"], out_of_scope_files=[],
+                           unexpected_edits=["README.md"], coverage="full",
+                           pre_snapshot=None, post_snapshot=None)
+        task["rounds"] = [dict(round=1, role="verify", status="interrupted", outcome="ERROR",
+                               policy={"readonly": True}, observation=observation)]
+        store.save_state(task)
+
+        def gates():
+            return {
+                "audit": self._apply(task_id="notes-apply", failure=True),
+                "readonly": self._apply(incomplete=True, task_id="notes-apply", failure=True),
+                "scope": self._apply(incomplete=True, readonly=True, task_id="notes-apply", failure=True),
+                "mismatch": self._apply(incomplete=True, readonly=True, override=True,
+                                        task_id="notes-apply", expect="0" * 64, failure=True),
+                "preview": self._apply(incomplete=True, readonly=True, override=True, task_id="notes-apply"),
+            }
+
+        before = gates()
+        self.assertEqual(before["audit"]["reason"], "audit_incomplete")
+        self.assertEqual(before["readonly"]["reason"], "readonly_unexpected_edits")
+        self.assertEqual(before["scope"]["reason"], "out_of_scope_files")
+        self.assertEqual(before["mismatch"]["reason"], "preview_mismatch")
+        preview = before["preview"]
+        self.assertTrue(preview["check_passed"])
+        self.assertEqual(preview["applied_overrides"], ["incomplete_audit", "readonly_edits", "out_of_scope"])
+        for warning in ("override_incomplete_audit: R1", "override_readonly_edits: README.md",
+                        "out_of_scope_files: README.md"):
+            self.assertIn(warning, preview["warnings"])
+
+        for results in BUSINESS_CHECK_CASES:
+            with self.subTest(results=results):
+                notes = save_business_checks("notes-apply", *results)
+                self.assertEqual(gates(), before)
+
+        applied = self._apply(incomplete=True, readonly=True, override=True, dry=False, task_id="notes-apply")
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["applied_overrides"], ["incomplete_audit", "readonly_edits", "out_of_scope"])
+        self.assertEqual(applied["applied_patch_sha256"], preview["patch_sha256"])
+        self.assertEqual((self.repo / "README.md").read_text(), "manual note draft\n")
+        self.assertEqual(store.load_state("notes-apply")["manual_notes"], notes)
 
     def test_stdin_binary_delivery_and_clean_committed_cleanup(self):
         root = Path(self._run_init(self.repo, worktree=True)["cwd"])
