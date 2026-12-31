@@ -525,6 +525,7 @@ struct PanelView: View {
 private struct TaskFlow: View, Equatable {
     let taskId: String
     let store: PanelStore
+    let columnTitle: String?
     let steps: [PlanStep]
     let rework: ReworkInfo?
     let taskGroup: String
@@ -537,7 +538,8 @@ private struct TaskFlow: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.taskId == rhs.taskId && lhs.store === rhs.store && lhs.steps == rhs.steps
+        lhs.taskId == rhs.taskId && lhs.store === rhs.store && lhs.columnTitle == rhs.columnTitle
+            && lhs.steps == rhs.steps
             && lhs.rework == rhs.rework && lhs.taskGroup == rhs.taskGroup
             && lhs.taskStep == rhs.taskStep
             && lhs.runningSec == rhs.runningSec && lhs.runningStage == rhs.runningStage
@@ -545,6 +547,7 @@ private struct TaskFlow: View, Equatable {
             && lhs.finished == rhs.finished && lhs.historyExpanded == rhs.historyExpanded
     }
 
+    private var inColumn: Bool { columnTitle != nil }
     private var isRoundFlow: Bool { steps.contains { $0.role != nil } }
 
     private var inProgressCount: Int { steps.filter { $0.status == .inProgress }.count }
@@ -639,8 +642,9 @@ private struct TaskFlow: View, Equatable {
                     .font(.system(size: 9, weight: .semibold))
                 Text(text)
                     .font(.caption2.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(inColumn ? nil : 1)
+                    .multilineTextAlignment(inColumn ? .center : .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .foregroundStyle(tint)
             .layoutPriority(1)
@@ -672,7 +676,7 @@ private struct TaskFlow: View, Equatable {
             }
             Spacer(minLength: 0)
         }
-        .padding(.leading, 8)
+        .padding(.leading, inColumn ? 4 : 8)
     }
 
     @ViewBuilder
@@ -739,14 +743,18 @@ private struct TaskFlow: View, Equatable {
             return parts
         }()
 
-        HStack(alignment: .center, spacing: 8) {
+        let checkmarkOnly = inColumn && !isRoundFlow && step.status == .completed
+            && step.durationSec == nil && step.issue == nil && step.superseded != true
+        let alignment: VerticalAlignment = inColumn ? .firstTextBaseline : .center
+        HStack(alignment: alignment, spacing: inColumn ? 5 : 8) {
             Image(systemName: step.resolvedSymbol(isReworkHighlight: isReworkHighlight,
                                                   isPlanReworkRequested: isPlanReworkRequested))
                 .foregroundStyle(stepTint)
                 .frame(width: 16)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
+                .accessibilityLabel(statusLabel)
+                .accessibilityHidden(!checkmarkOnly)
+            let details = VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: alignment, spacing: 5) {
                     if isRoundFlow, let round = step.round {
                         Text("R\(round)")
                             .font(.caption2.monospacedDigit())
@@ -770,8 +778,7 @@ private struct TaskFlow: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 4)
-            HStack(spacing: 5) {
+            let status = HStack(spacing: 5) {
                 if step.status != .inProgress, let dur = step.durationSec, dur >= 1 {
                     Text(formatDuration(dur))
                         .font(.caption2.monospacedDigit())
@@ -782,11 +789,30 @@ private struct TaskFlow: View, Equatable {
                     .font(.caption.weight(isHighlighted ? .medium : .regular))
                     .foregroundStyle(step.resolvedLabelColor(stepTint: stepTint, finished: finished,
                                                                isHighlighted: isHighlighted))
-                    .fixedSize()
+                    .fixedSize(horizontal: !inColumn, vertical: true)
+            }
+            let inline = HStack(spacing: 8) {
+                details
+                Spacer(minLength: 4)
+                status
+            }
+            if checkmarkOnly {
+                details.frame(maxWidth: .infinity, alignment: .leading)
+            } else if inColumn {
+                ViewThatFits(in: .horizontal) {
+                    inline
+                    VStack(alignment: .leading, spacing: 3) {
+                        details
+                        status
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                inline
             }
         }
-        .padding(.leading, 8)
-        .padding(.trailing, isHighlighted ? 9 : 6)
+        .padding(.leading, inColumn ? 4 : 8)
+        .padding(.trailing, inColumn ? 4 : (isHighlighted ? 9 : 6))
         .padding(.vertical, isHighlighted ? 7 : 4.5)
         .background(bgColor, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeColor))
@@ -801,6 +827,12 @@ private struct TaskFlow: View, Equatable {
             return fold.pinnedBlockers + Array(fold.candidate..<steps.count)
         }()
         VStack(alignment: .leading, spacing: 0) {
+            if let columnTitle {
+                Text(columnTitle)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 8)
+            }
             if let banner {
                 HStack(spacing: 6) {
                     Image(systemName: banner.icon)
@@ -823,7 +855,8 @@ private struct TaskFlow: View, Equatable {
                 Text(summary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.tail)
+                    .lineLimit(inColumn ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 6)
                     .padding(.bottom, 6)
             }
@@ -844,8 +877,9 @@ private struct TaskFlow: View, Equatable {
                              : collapsedSummary(indices: fold.foldableIndices))
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                            .lineLimit(inColumn ? nil : 1)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 4)
                         if !historyExpanded {
                             Text("展开")
@@ -1166,8 +1200,8 @@ private struct TaskCard: View, Equatable {
         }
     }
 
-    private func flow(_ steps: [PlanStep], showBanner: Bool = true) -> some View {
-        TaskFlow(taskId: task.id, store: store, steps: steps, rework: task.rework,
+    private func flow(_ steps: [PlanStep], columnTitle: String? = nil, showBanner: Bool = true) -> some View {
+        TaskFlow(taskId: task.id, store: store, columnTitle: columnTitle, steps: steps, rework: task.rework,
                  taskGroup: task.group, taskStep: task.step,
                  runningSec: task.runningSec, runningStage: task.runningStage,
                  banner: showBanner ? task.flowBannerContent : nil, finished: task.isFinished,
@@ -1298,11 +1332,12 @@ private struct TaskCard: View, Equatable {
             if expanded && hasFlow {
                 Divider()
                 if isCustomPlan, let plan = task.plan, let rounds = task.roundSteps, !rounds.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("计划").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        flow(plan, showBanner: false)
-                        Text("实际轮次").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        flow(rounds)
+                    HStack(alignment: .top, spacing: 10) {
+                        flow(plan, columnTitle: "计划", showBanner: false)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        Divider()
+                        flow(rounds, columnTitle: "实际轮次")
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     }
                 } else {
                     flow(primarySteps)
