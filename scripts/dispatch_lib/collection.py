@@ -88,7 +88,9 @@ def _read_verified(directory: int, draft: dict, expected=None) -> bytes:
 
 
 def _remove_owned(parent: int, name: str, info: os.stat_result) -> None:
-    if not os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+    current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    # An unlinked file's inode can be reused immediately by a symlink.
+    if not os.path.samestat(info, current) or stat.S_IFMT(info.st_mode) != stat.S_IFMT(current.st_mode):
         raise OSError(f"Preserved replaced staging entry: {name}")
     remove = os.rmdir if stat.S_ISDIR(info.st_mode) else os.unlink
     remove(name, dir_fd=parent)

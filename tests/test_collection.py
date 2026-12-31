@@ -260,6 +260,20 @@ class TestCollection(DispatchTestBase):
         self.assertTrue(next(self.dest.glob(".dispatch-*/one.md")).is_symlink())
         self.assertEqual(external.read_text(), "preserve")
 
+    def test_cleanup_preserves_symlink_when_inode_is_reused(self):
+        path = self.dest / "draft.md"
+        path.write_text("draft")
+        original = path.stat()
+        path.unlink()
+        path.symlink_to("replacement")
+        parent = os.open(self.dest, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, parent)
+        # Simulate immediate inode reuse even on filesystems that delay it.
+        with mock.patch.object(os.path, "samestat", return_value=True), \
+                self.assertRaisesRegex(OSError, "Preserved replaced staging entry"):
+            collection._remove_owned(parent, path.name, original)
+        self.assertTrue(path.is_symlink())
+
     def partial_delivery(self, on_link):
         digest = self.collect("a")["manifest_sha256"]
         args = self.parser.parse_args(["collect", "a", "--dest", str(self.dest), "--expect", digest])
