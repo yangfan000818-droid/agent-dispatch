@@ -248,16 +248,13 @@ class RoundRunner:
                 self.resume_model = previous["models_used"][0]
 
     def _snapshot(self, stage: str) -> dict:
-        snapshot = workspace.observe_workspace(self.cwd)
+        snapshot = workspace.observe_task(self.task, self.cwd)
         if stage == "pre":
             workspace.activate_pending_task(self.task, snapshot)
         path = Path(f"{self.prefix}-{stage}.json")
         state.write_private_text(path, json.dumps(snapshot, ensure_ascii=False) + "\n")
         self.record["observation"][stage + "_snapshot"] = str(path)
-        self.record["head"] = snapshot["head"]
-        if not snapshot["is_git"]:
-            files = json.dumps(snapshot["files"], sort_keys=True).encode()
-            self.record["head"] = hashlib.sha256(files).hexdigest()
+        self.record["head"] = workspace.round_head(snapshot)
         return snapshot
 
     def _publish(self, stage: str, *, telemetry: Optional[tuple] = None) -> None:
@@ -413,7 +410,7 @@ class RoundRunner:
         common = dict(spec=self.spec, kind=self.task["kind"], scope=self.task["scope"], prefix=current["cwd_prefix"])
         if self.role in WORKER_ROLES:
             return self._with_isolation_note(prompts.build_worker_prompt(
-                **common, dirty=sorted(current["files"]) if current["is_git"] else [],
+                **common, dirty=workspace.dirty_files(current),
                 instructions=self.instructions, rework=self.role == "rework",
             ))
         baseline = self.task["baseline"]

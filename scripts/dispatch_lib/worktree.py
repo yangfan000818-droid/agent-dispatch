@@ -107,6 +107,16 @@ def observation_digest(snapshot: dict) -> Optional[str]:
             for rel, entry in sorted(files.items())
         },
     }
+    if 'subrepos' in snapshot:
+        if not store.valid_subrepos(snapshot):
+            return None
+        children = {}
+        for prefix, child in snapshot['subrepos'].items():
+            digest = observation_digest(child)
+            if digest is None:
+                return None
+            children[prefix] = [child['git_identity'], child['gitlinks'], digest]
+        canonical['subrepos'] = children
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 

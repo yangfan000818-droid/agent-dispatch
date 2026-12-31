@@ -257,7 +257,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
         unverified = review_state["unverified"] if review_state["available"] else None
         cwd = store.ensure_cwd_exists(task)
         with store._workspace_write_guards(task, cwd):
-            current = workspace.observe_workspace(cwd)
+            current = workspace.observe_task(task, cwd)
             workspace.activate_pending_task(task, current)
             digest = worktree.observation_digest(current)
             if digest is None:

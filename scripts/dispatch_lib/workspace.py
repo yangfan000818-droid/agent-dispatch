@@ -57,6 +57,9 @@ class _SnapshotFields(TypedDict):
 class WorkspaceSnapshot(_SnapshotFields, total=False):
     audit_reasons: list[str]
     file_limit: int
+    subrepos: dict[str, WorkspaceSnapshot]
+    git_identity: str
+    gitlinks: dict[str, str]
 
 
 def run_git(cwd: Path, args: list[str], check: bool = False, literal_pathspecs: bool = False,
@@ -117,9 +120,13 @@ def get_git_head(cwd: Path) -> Optional[str]:
     return result.stdout.strip()
 
 
-def _git_status(cwd: Path) -> dict[str, tuple[str, Optional[str]]]:
+def _git_status(cwd: Path, *, separate_submodules: bool = False) -> dict[str, tuple[str, Optional[str]]]:
     """Read status and staged changes relative to HEAD in the same Git scan."""
-    output = _git_output(cwd, ['status', '--porcelain=v2', '--no-renames', '-z', '-uall'], 'status')
+    args = ['status', '--porcelain=v2', '--no-renames', '-z', '-uall']
+    if separate_submodules:
+        # Inspect each validated submodule separately, including those hidden by Git config.
+        args = ['-c', 'core.fsmonitor=false', *args, '--ignore-submodules=all']
+    output = _git_output(cwd, args, 'status')
     entries = {}
     for record in output.split('\0'):
         if not record or record.startswith('# '):
@@ -183,7 +190,8 @@ def compute_cwd_prefix(cwd: Path, root: Optional[Path]) -> str:
 
 
 def same_workspace_identity(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> bool:
-    if before.get('is_git') != after.get('is_git'):
+    if (before.get('is_git') != after.get('is_git')
+            or ('subrepos' in before) != ('subrepos' in after)):
         return False
     if before.get('root') == after.get('root') and before.get('cwd_prefix') == after.get('cwd_prefix'):
         return True
@@ -359,17 +367,23 @@ def _small_text(root: Path, rel: str, limit: int) -> Optional[bytes]:
         return None
 
 
-def _observe_git(snapshot: WorkspaceSnapshot, root: Path, backup_root: Optional[Path],
-                 created_files: Optional[list[Path]]) -> None:
+def _observe_git(snapshot: WorkspaceSnapshot, root: Path, *, gitlinks: Optional[set[str]] = None) -> None:
     snapshot['head'] = get_git_head(root)
-    remaining = MAX_TOTAL_BACKUP_BYTES
-    for rel, (status, index) in _git_status(root).items():
+    for rel, (status, index) in _git_status(root, separate_submodules=gitlinks is not None).items():
+        if gitlinks and rel in gitlinks:
+            continue
         entry = _git_entry(root, rel)
         entry.update(status=status, index=index, backup=None)
         snapshot['files'][rel] = entry
         if entry['hash_skipped']:
             snapshot['hash_skipped'] = True
-        if backup_root is None or entry['file_type'] != 'file':
+
+
+def _backup_git(snapshot: WorkspaceSnapshot, backup_root: Path, created_files: Optional[list[Path]],
+                remaining: int) -> int:
+    root = Path(snapshot['root'])
+    for rel, entry in snapshot['files'].items():
+        if entry['file_type'] != 'file':
             continue
         data = _small_text(root, rel, MAX_BACKUP_BYTES)
         if data is None:
@@ -389,6 +403,7 @@ def _observe_git(snapshot: WorkspaceSnapshot, root: Path, backup_root: Optional[
         write_private_bytes(destination, data)
         entry['backup'] = rel
         remaining -= len(data)
+    return remaining
 
 
 def _add_audit_reason(snapshot: WorkspaceSnapshot, reason: str) -> None:
@@ -459,8 +474,44 @@ def _observe_plain(snapshot: WorkspaceSnapshot, root: Path) -> None:
         pending.extend(reversed(subdirs))
 
 
+def _direct_repos(root: Path) -> list[str]:
+    names = []
+    with os.scandir(root) as entries:
+        for item in entries:
+            if item.name in IGNORED_NON_GIT_DIRS or not item.is_dir(follow_symlinks=False):
+                continue
+            try:
+                (root / item.name / '.git').lstat()
+            except FileNotFoundError:
+                continue
+            names.append(item.name)
+    return sorted(names)
+
+
+def _observe_composite(snapshot: WorkspaceSnapshot, root: Path, candidates: list[str],
+                       backup_root: Optional[Path], created_files: Optional[list[Path]]) -> None:
+    from . import manifest, subrepos
+
+    repos, errors = subrepos.capture(root, candidates, backup_root, created_files)
+    snapshot['subrepos'] = repos
+    if errors:
+        snapshot['coverage'] = 'partial'
+        snapshot['warnings'].extend(errors)
+        _add_audit_reason(snapshot, 'scan_failed')
+    for child in repos.values():
+        snapshot['warnings'].extend(child['warnings'])
+        if child['coverage'] != 'full':
+            snapshot['coverage'] = 'partial'
+            _add_audit_reason(snapshot, 'scan_failed')
+        if child['hash_skipped']:
+            snapshot['hash_skipped'] = True
+            _add_audit_reason(snapshot, 'hash_unavailable')
+    manifest.scan(snapshot, root, set(candidates).intersection(repos))
+
+
 def observe_workspace(cwd: Path, backup_root: Optional[Path] = None, *,
-                      created_files: Optional[list[Path]] = None) -> WorkspaceSnapshot:
+                      created_files: Optional[list[Path]] = None,
+                      composite: Optional[bool] = False) -> WorkspaceSnapshot:
     """Capture HEAD and visible Git changes (tracked and non-ignored untracked paths),
     or a bounded manifest outside Git. Only initial dirty Git files get backups.
     """
@@ -470,12 +521,60 @@ def observe_workspace(cwd: Path, backup_root: Optional[Path] = None, *,
                                  cwd_prefix=compute_cwd_prefix(cwd, root), files={}, coverage='full',
                                  hash_skipped=False, warnings=[])
     if root is not None:
-        _observe_git(snapshot, root, backup_root / 'baseline_files' if backup_root else None, created_files)
+        _observe_git(snapshot, root)
+        if backup_root is not None:
+            _backup_git(snapshot, backup_root / 'baseline_files', created_files, MAX_TOTAL_BACKUP_BYTES)
     else:
-        _observe_plain(snapshot, cwd)
+        # None selects the strategy at init. Subsequent observations pin it,
+        # even when all child repositories disappear or a legacy task gains one.
+        try:
+            candidates = _direct_repos(cwd) if composite is not False else []
+        except OSError as exc:
+            candidates = []
+            snapshot['coverage'] = 'partial'
+            snapshot['warnings'].append(f'Cannot scan {cwd}: {exc}')
+            _add_audit_reason(snapshot, 'scan_failed')
+        if candidates or composite:
+            _observe_composite(snapshot, cwd, candidates, backup_root, created_files)
+        else:
+            _observe_plain(snapshot, cwd)
     if snapshot['hash_skipped']:
         snapshot['warnings'].append('Some content hashes unavailable; metadata alone cannot establish freshness.')
     return snapshot
+
+
+def _repo_identities(snapshot: WorkspaceSnapshot) -> dict[str, str]:
+    return {name: repo['git_identity'] for name, repo in snapshot.get('subrepos', {}).items()}
+
+
+def observe_task(task: dict, cwd: Path) -> WorkspaceSnapshot:
+    composite = task['state_version'] == state.COMPOSITE_VERSION
+    current = observe_workspace(cwd, composite=composite)
+    if composite:
+        baseline = task['baseline']
+        if not same_workspace_identity(baseline, current):
+            raise SystemExit('Workspace identity changed since init')
+        if _repo_identities(baseline) != _repo_identities(current):
+            current['coverage'] = 'partial'
+            current['warnings'].append('Workspace identity changed: child repository set or location')
+            _add_audit_reason(current, 'snapshot_failed')
+    return current
+
+
+def round_head(snapshot: WorkspaceSnapshot) -> Optional[str]:
+    if snapshot['is_git']:
+        return snapshot['head']
+    material = snapshot['files']
+    if 'subrepos' in snapshot:
+        material = {'files': material, 'subrepos': snapshot['subrepos']}
+    return hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+
+
+def dirty_files(snapshot: WorkspaceSnapshot) -> list[str]:
+    if snapshot['is_git']:
+        return sorted(snapshot['files'])
+    return sorted(f'{prefix}/{rel}' for prefix, repo in snapshot.get('subrepos', {}).items()
+                  for rel in repo['files'])
 
 
 def _committed_changes(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> dict[str, str]:
@@ -492,7 +591,15 @@ def _committed_changes(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> d
 
 
 def _fingerprint(entry: dict[str, Any]) -> tuple:
-    return tuple(entry.get(key) for key in ('file_type', 'is_exec', 'sha256', 'size', 'mtime_ns'))
+    return entry.get('file_type'), entry.get('is_exec'), entry.get('sha256')
+
+
+def _plain_changed(old: dict, new: dict) -> bool:
+    if old.get('sha256') and new.get('sha256'):
+        return _fingerprint(old) != _fingerprint(new)
+    # A shift in the hash budget is not evidence that this file changed.
+    return any(old[key] != new[key] for key in ('file_type', 'is_exec', 'size', 'mtime_ns')
+               if key in old and key in new)
 
 
 def _index_changed(old: dict, new: dict) -> Optional[bool]:
@@ -506,10 +613,7 @@ def _index_changed(old: dict, new: dict) -> Optional[bool]:
     return None if previous else False
 
 
-def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
-                      scopes: Sequence[str] = ()) -> dict[str, Any]:
-    if not same_workspace_identity(before, after):
-        raise SystemExit('Workspace identity changed; cannot compare snapshots')
+def _file_changes(before: WorkspaceSnapshot, after: WorkspaceSnapshot) -> dict[str, str]:
     git = before['is_git']
     previous, current = before['files'], after['files']
     committed = _committed_changes(before, after) if git else {}
@@ -523,7 +627,7 @@ def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
             elif new is None:
                 if after['coverage'] == 'full':
                     changes[rel] = 'D'
-            elif _fingerprint(old) != _fingerprint(new):
+            elif _plain_changed(old, new):
                 changes[rel] = 'M'
             continue
         if old is not None:
@@ -542,25 +646,63 @@ def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
             changes[rel] = 'A'
         else:
             changes[rel] = 'M'
+    old_links, new_links = before.get('gitlinks', {}), after.get('gitlinks', {})
+    for rel in old_links.keys() | new_links.keys():
+        if old_links.get(rel) != new_links.get(rel):
+            changes[rel] = 'M'
+    return changes
+
+
+def compare_snapshots(before: WorkspaceSnapshot, after: WorkspaceSnapshot,
+                      scopes: Sequence[str] = ()) -> dict[str, Any]:
+    if not same_workspace_identity(before, after):
+        raise SystemExit('Workspace identity changed; cannot compare snapshots')
+    changes = _file_changes(before, after)
+    head_changed = before['head'] != after['head']
     partial = 'partial' in (before['coverage'], after['coverage'])
+    warnings = before['warnings'] + after['warnings']
     audit_reasons = []
     for snapshot in (before, after):
         reasons = snapshot.get('audit_reasons', [])
         if not isinstance(reasons, list) or not all(isinstance(code, str) for code in reasons):
             reasons = ['unknown']
         audit_reasons.extend(reasons)
+    previous, current = before.get('subrepos', {}), after.get('subrepos', {})
+    for prefix in sorted(previous.keys() | current.keys()):
+        old, new = previous.get(prefix), current.get(prefix)
+        if not old or not new or old['git_identity'] != new['git_identity']:
+            # Never ask a replacement repository to resolve the previous HEAD.
+            changes[prefix] = 'A' if not old else 'D' if not new else 'M'
+            partial = True
+            warnings.append(f'Workspace identity changed: {prefix}')
+            audit_reasons.append('snapshot_failed')
+            continue
+        if old['head'] != new['head']:
+            head_changed = True
+            changes[prefix] = 'M'
+        try:
+            local = _file_changes(old, new)
+        except (OSError, SystemExit):
+            partial = True
+            warnings.append(f'Cannot inspect history for {prefix}')
+            audit_reasons.append('scan_failed')
+            continue
+        for rel, change in local.items():
+            changes[f'{prefix}/{rel}'] = change
+    changes = dict(sorted(changes.items()))
+    dirty = set(dirty_files(before))
     result = {
-        'is_git': git, 'base_head': before['head'], 'current_head': after['head'],
-        'head_changed': before['head'] != after['head'], 'changed_files': list(changes),
+        'is_git': before['is_git'], 'base_head': before['head'], 'current_head': after['head'],
+        'head_changed': head_changed, 'changed_files': list(changes),
         'added_files': [path for path in changes if changes[path] == 'A'],
         'modified_files': [path for path in changes if changes[path] == 'M'],
         'deleted_files': [path for path in changes if changes[path] == 'D'],
-        'pre_dirty_touched': sorted(previous.keys() & changes.keys()) if git else [],
-        'pre_dirty_untouched': sorted(previous.keys() - changes.keys()) if git else [],
+        'pre_dirty_touched': sorted(dirty & changes.keys()),
+        'pre_dirty_untouched': sorted(dirty - changes.keys()),
         'out_of_scope_files': [path for path in changes if not matches_scope(path, scopes, after['cwd_prefix'])],
         'coverage': 'partial' if partial else 'full',
         'hash_skipped': before['hash_skipped'] or after['hash_skipped'],
-        'warnings': list(dict.fromkeys(before['warnings'] + after['warnings'])),
+        'warnings': list(dict.fromkeys(warnings)),
         'audit_reasons': list(dict.fromkeys(audit_reasons)),
         'diff_stat': '\n'.join(f'{code}  {path}' for path, code in changes.items()),
     }
@@ -575,12 +717,19 @@ def snapshot_freshness(before: Optional[WorkspaceSnapshot], after: Optional[Work
         return 'unknown'
     if not same_workspace_identity(before, after):
         return 'unknown'
+    if _repo_identities(before) != _repo_identities(after):
+        return 'stale'
     if any(item.get('coverage') != 'full' or item.get('hash_skipped', True) for item in (before, after)):
         return 'unknown'
     if any(entry.get('fingerprint_kind') == 'metadata' for item in (before, after) for entry in item['files'].values()):
         return 'unknown'
-    if before['head'] != after['head'] or before['files'].keys() != after['files'].keys():
+    if (before['head'] != after['head'] or before['files'].keys() != after['files'].keys()
+            or before.get('gitlinks') != after.get('gitlinks')):
         return 'stale'
+    for prefix, child in before.get('subrepos', {}).items():
+        status = snapshot_freshness(child, after['subrepos'][prefix])
+        if status != 'fresh':
+            return status
     unknown_index = False
     for rel, entry in before['files'].items():
         current = after['files'][rel]
@@ -607,6 +756,7 @@ def read_snapshot(path: Optional[str]) -> Optional[WorkspaceSnapshot]:
     try:
         data = json.loads(Path(path).read_text(encoding='utf-8'))
         if (isinstance(data, dict) and WorkspaceSnapshot.__required_keys__ <= data.keys()
+                and ('subrepos' not in data or state.valid_subrepos(data))
                 and isinstance(data['files'], dict) and all(isinstance(entry, dict) for entry in data['files'].values())):
             return data
     except (OSError, ValueError, RecursionError):
@@ -691,6 +841,8 @@ def _render_single_path_diff(
     delta: dict[str, Any],
     parents: set[str],
     backup_root: Optional[Path] = None,
+    *,
+    prefix: str = '',
 ) -> str:
     root = Path(after['root'])
     added, deleted = set(delta['added_files']), set(delta['deleted_files'])
@@ -719,7 +871,7 @@ def _render_single_path_diff(
         staged = True
 
     if old and old.get('backup') and backup_root is not None:
-        chunks.append(_dirty_diff(root, backup_root / 'baseline_files', rel, rel in deleted))
+        chunks.append(_dirty_diff(root, backup_root / 'baseline_files' / prefix, rel, rel in deleted))
     elif new.get('status') == '??':
         chunks.append(_preview(root, rel, label))
     else:
@@ -763,19 +915,78 @@ def _split_unified_git_diff(patch: str, expected_paths: list[str]) -> Optional[d
     return sections
 
 
+def _child_diff_parts(before: WorkspaceSnapshot, after: WorkspaceSnapshot, delta: dict,
+                      backup_root: Optional[Path]) -> dict[str, list[str]]:
+    previous, current = before['subrepos'], after['subrepos']
+    names = previous.keys() | current.keys()
+    added, deleted = set(delta['added_files']), set(delta['deleted_files'])
+    groups: dict[str, list[str]] = {}
+    result = {}
+    for path in delta['changed_files']:
+        if path in names:
+            old, new = previous.get(path, {}), current.get(path, {})
+            if old.get('git_identity') != new.get('git_identity'):
+                description = 'added' if not old else 'removed' if not new else 'replaced'
+            elif old['head'] != new['head']:
+                description = f"HEAD {old['head']} -> {new['head']}"
+            else:
+                description = 'index gitlink changed'
+            result[path] = [f'# Repository {path}: {description}\n']
+            continue
+        prefix = next((str(p) for p in Path(path).parents if str(p) in names), None)
+        if prefix is not None:
+            groups.setdefault(prefix, []).append(path[len(prefix) + 1:])
+    for prefix, paths in groups.items():
+        old, new = previous.get(prefix), current.get(prefix)
+        if not old or not new or old['git_identity'] != new['git_identity']:
+            for rel in paths:
+                result[f'{prefix}/{rel}'] = [f'# {prefix}/{rel}: repository changed, diff unavailable\n']
+            continue
+        local = {
+            'changed_files': paths,
+            'added_files': [p for p in paths if f'{prefix}/{p}' in added],
+            'deleted_files': [p for p in paths if f'{prefix}/{p}' in deleted],
+        }
+        _, inline, tracked, staged, patch, staged_patch, parents = _render_diff_parts(
+            old, new, local, backup_root, prefix=prefix,
+        )
+        tracked_map = _split_unified_git_diff(patch, tracked)
+        staged_map = _split_unified_git_diff(staged_patch, staged)
+        for rel in paths:
+            path = f'{prefix}/{rel}'
+            parts = [f'# {path}']
+            if tracked_map is None or staged_map is None:
+                parts.append(_render_single_path_diff(rel, old, new, local, parents, backup_root, prefix=prefix))
+            else:
+                parts.extend(inline.get(rel, []))
+                if rel in tracked_map:
+                    parts.append(tracked_map[rel])
+                if rel in staged_map:
+                    parts.append('# Staged changes (index vs HEAD)\n' + staged_map[rel])
+            result[path] = parts
+    return result
+
+
 def _render_diff_parts(
     before: WorkspaceSnapshot,
     after: WorkspaceSnapshot,
     delta: dict[str, Any],
     backup_root: Optional[Path] = None,
+    *,
+    prefix: str = '',
 ) -> tuple[list[str], dict[str, list[str]], list[str], list[str], str, str, set[str]]:
     root = Path(after['root'])
     added, deleted = set(delta['added_files']), set(delta['deleted_files'])
     chunks: list[str] = []
     inline_by_path: dict[str, list[str]] = {}
+    if 'subrepos' in before:
+        inline_by_path = _child_diff_parts(before, after, delta, backup_root)
     tracked: list[str] = []
     staged: list[str] = []
     for rel in delta['changed_files']:
+        if rel in inline_by_path:
+            chunks.extend(inline_by_path[rel])
+            continue
         label = 'New' if rel in added else 'Deleted' if rel in deleted else 'Modified'
         local: list[str] = []
         if is_sensitive_filename(rel):
@@ -816,7 +1027,7 @@ def _render_diff_parts(
             staged.append(rel)
 
         if old and old.get('backup') and backup_root is not None:
-            msg = _dirty_diff(root, backup_root / 'baseline_files', rel, rel in deleted)
+            msg = _dirty_diff(root, backup_root / 'baseline_files' / prefix, rel, rel in deleted)
             chunks.append(msg)
             local.append(msg)
         elif new.get('status') == '??':

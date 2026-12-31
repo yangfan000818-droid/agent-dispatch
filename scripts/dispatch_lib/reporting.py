@@ -18,7 +18,7 @@ def emit(data: Any) -> None:
 
 
 def observe(state: dict) -> tuple[dict, dict]:
-    current = workspace.observe_workspace(store.ensure_cwd_exists(state))
+    current = workspace.observe_task(state, store.ensure_cwd_exists(state))
     return current, workspace.compare_snapshots(state["baseline"], current, state["scope"])
 
 

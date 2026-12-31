@@ -358,10 +358,13 @@ def cmd_init(args: argparse.Namespace) -> None:
                 # The snapshot computes a lexical prefix against Git's spelling of the root.
                 # Keep the stored cwd under the configured cache path for task ownership checks.
                 snapshot_cwd = work_root / rel_sub if use_worktree else work_cwd
-                baseline = workspace.observe_workspace(snapshot_cwd, backup_root=tdir, created_files=created_files)
+                baseline = workspace.observe_workspace(
+                    snapshot_cwd, backup_root=tdir, created_files=created_files,
+                    composite=False if git_isolated or use_worktree else None,
+                )
 
                 state = {
-                    "state_version": store.STATE_VERSION,
+                    "state_version": store.COMPOSITE_VERSION if "subrepos" in baseline else store.STATE_VERSION,
                     "task_id": task_id,
                     "title": args.title,
                     "kind": args.kind,
@@ -396,12 +399,14 @@ def cmd_init(args: argparse.Namespace) -> None:
     terminal.register(session_id)
     summary = {key: value for key, value in state.items() if key not in ("baseline", "rounds")}
     summary.update(task_dir=str(tdir), is_git=baseline["is_git"], base_head=baseline["head"],
-                   pre_dirty_count=len(baseline["files"]) if baseline["is_git"] else 0,
+                   pre_dirty_count=len(workspace.dirty_files(baseline)),
                    coverage=baseline["coverage"], warnings=baseline["warnings"])
     if conflict:
         summary["warnings"] = [*summary["warnings"], conflict]
     if not baseline["is_git"]:
         summary.update(baseline_file_count=len(baseline["files"]), non_git_truncated=baseline["coverage"] != "full")
+    if "subrepos" in baseline:
+        summary["subrepo_count"] = len(baseline["subrepos"])
     reporting.emit(summary)
 
 

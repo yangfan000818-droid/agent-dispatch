@@ -276,6 +276,7 @@ flowchart TD
 | `kind` | `general`（默认，含迁移）、`code`、`docs`、`research` |
 | `default_worker` / `default_reviewer` | 新任务默认由 `claude` 执行、`opencode` 复核，已有任务沿用立项时保存的配置 |
 | `scope` | CLI 传入逗号分隔的 glob 或前缀，落盘为字符串列表；只做事后审计 |
+| `subrepo_count` | 多仓库目录中新建的任务显示已采集的 Git 仓库数量，含递归检出的子模块。仓库外的普通文件计入 `baseline_file_count`。 |
 | `main_session_id` | 依次取 `--session`、`AGENT_DISPATCH_SESSION_ID`、`CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`OPENCODE_SESSION_ID`、`ANTIGRAVITY_ROOT_CONVERSATION_ID`、`ANTIGRAVITY_CONVERSATION_ID` |
 | `use_worktree` / `worktree.apply_state` | 默认 `false` 原地；`true` 时初始 `pending` → `applying` → `applied` 或 `uncertain` |
 | `--git-isolated` | 与 `--worktree` 互斥，要求显式 `--cwd` 且非 Git 仓库/子目录；启用 `GIT_ALLOW_PROTOCOL=file` 并禁用全局与系统配置 |
@@ -283,6 +284,7 @@ flowchart TD
 **实现规则**
 
 - 状态目录默认 `~/.cache/agent-dispatch`；有未交付文件时勿当缓存清空，建议 `AGENT_DISPATCH_HOME` 指向项目外的私有持久目录。
+- 多个仓库放在同一个普通目录时，直接对父目录运行 `init`。新任务按仓库和子模块分别记录改动，路径相对父目录。共用状态目录的 CLI 和工具栏需一起升级，旧版会跳过 v3 任务的工作区占用。详见[范围与观察盲区](references/advanced.md#范围与观察盲区)。
 - `--worktree` 从 `--base-ref`（默认 `HEAD`）以 detached HEAD 检出，不创建任务分支。
 - `--git-isolated` 仅作用于继承环境的 Git 进程，测试仓库与本地裸远端都建在私有临时目录内。详见 [references/advanced.md](references/advanced.md#git-压测隔离)。
 

@@ -18,6 +18,8 @@ import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 STATE_VERSION = 2
+COMPOSITE_VERSION = 3
+SUPPORTED_VERSIONS = (STATE_VERSION, COMPOSITE_VERSION)
 SKILL_DIR = Path(__file__).resolve().parent.parent.parent
 REVIEW_SCHEMA_PATH = SKILL_DIR / "resources" / "review-schema.json"
 MAX_DIFF_CHARS_FOR_REVIEW = 60_000
@@ -529,11 +531,21 @@ def workspace_conflict(target: Path, session_id: Optional[str], task_id: Optiona
     ancestors.add(target_key)
     for entry, task, supported in saved_tasks(prefilter=candidate):
         if not supported:
-            continue
+            # A newer writer may still own this directory between rounds. Read
+            # only the reservation fields, never open its snapshots for work.
+            version = task.get("state_version")
+            if (type(version) is not int or version <= max(SUPPORTED_VERSIONS)
+                    or not candidate(task) or task.get("task_id") != entry.name
+                    or not isinstance(task.get("cwd"), str) or not Path(task["cwd"]).is_absolute()
+                    or not isinstance(task.get("baseline"), dict)):
+                continue
+            if task["baseline"].get("is_git") and not isinstance(task["baseline"].get("root"), str):
+                continue
         owner = task.get("main_session_id")
         # Older standalone tasks have no finish operation. Only an interrupted
         # runner with a potentially live child can still hold this workspace.
-        if not owner and not any(item["status"] == "running" for item in task["rounds"]):
+        if not owner and not any(isinstance(item, dict) and item.get("status") == "running"
+                                 for item in task["rounds"]):
             continue
         root = workspace_lock_target(task, Path(task["cwd"]))
         if _directory_key(root) in ancestors or any(_directory_key(p) == target_key for p in root.parents):
@@ -622,12 +634,38 @@ def task_dir_for(task_id: str) -> Path:
     return get_state_root() / validate_task_id(task_id)
 
 
+def valid_subrepos(snapshot: dict) -> bool:
+    """Check stored child paths lexically, without touching a workspace from board/list."""
+    repos = snapshot.get("subrepos")
+    if (not isinstance(repos, dict) or snapshot.get("is_git") is not False
+            or not isinstance(snapshot.get("root"), str) or not Path(snapshot["root"]).is_absolute()):
+        return False
+    for name, repo in repos.items():
+        path = Path(name)
+        if (not name or name == "." or path.is_absolute() or ".." in path.parts or str(path) != name
+                or not isinstance(repo, dict) or repo.get("is_git") is not True
+                or repo.get("root") != str(Path(snapshot["root"]) / path) or repo.get("cwd_prefix") != ""
+                or not isinstance(repo.get("git_identity"), str) or not repo["git_identity"]
+                or "subrepos" in repo or not isinstance(repo.get("gitlinks"), dict)
+                or not all(isinstance(oid, str) for oid in repo["gitlinks"].values())
+                or not isinstance(repo.get("files"), dict)
+                or not all(isinstance(entry, dict) for entry in repo["files"].values())
+                or repo.get("coverage") not in ("full", "partial") or type(repo.get("hash_skipped")) is not bool
+                or not isinstance(repo.get("warnings"), list) or "head" not in repo):
+            return False
+        if snapshot.get("coverage") == "full" and (
+            repo["coverage"] != "full" or any(f"{name}/{link}" not in repos for link in repo["gitlinks"])
+        ):
+            return False
+    return True
+
+
 def validate_state(state: Dict[str, Any], task_id: str) -> None:
     if not isinstance(state, dict):
         raise ValueError("state must be a JSON object")
     version = state.get("state_version", 1)
     tree = state.get("worktree")
-    if type(version) is not int or version != STATE_VERSION:
+    if type(version) is not int or version not in SUPPORTED_VERSIONS:
         path = tree.get("path") if isinstance(tree, dict) else tree
         raise ValueError(f"[legacy v{version} - unsupported] task_dir={task_dir_for(task_id)} "
                          f"worktree={path or task_dir_for(task_id) / 'worktree'}; inspect manually")
@@ -637,7 +675,7 @@ def validate_state(state: Dict[str, Any], task_id: str) -> None:
             or "worktree" not in state
             or (state["use_worktree"] and not isinstance(tree, dict))
             or (not state["use_worktree"] and tree is not None)):
-        raise ValueError(f"Invalid v2 state for {task_id}")
+        raise ValueError(f"Invalid v{version} state for {task_id}")
     baseline = state["baseline"]
     if (not all(isinstance(state.get(key), str) for key in
                 ("title", "created_at", "updated_at", "source_cwd", "default_worker", "default_reviewer"))
@@ -649,6 +687,11 @@ def validate_state(state: Dict[str, Any], task_id: str) -> None:
             or not isinstance(baseline.get("cwd_prefix"), str) or not isinstance(baseline.get("warnings"), list)
             or type(baseline.get("hash_skipped")) is not bool or "head" not in baseline):
         raise ValueError(f"Invalid task metadata for {task_id}")
+    if version == COMPOSITE_VERSION:
+        if state["use_worktree"] or state.get("git_isolated") is not None or not valid_subrepos(baseline):
+            raise ValueError(f"Invalid composite workspace for {task_id}")
+    elif "subrepos" in baseline:
+        raise ValueError(f"Invalid v2 workspace for {task_id}")
     if tree is not None and (not all(isinstance(tree.get(key), str) and tree[key] for key in
                                      ("path", "base_ref", "base_commit", "repo_root"))
                              or tree.get("apply_state") not in ("pending", "applying", "uncertain", "applied")
@@ -704,7 +747,7 @@ def saved_tasks(session_id: Optional[str] = None, *, include_finished: bool = Fa
             if not isinstance(state, dict):
                 continue
             version = state.get("state_version", 1)
-            supported = type(version) is int and version == STATE_VERSION
+            supported = type(version) is int and version in SUPPORTED_VERSIONS
             if session_id and (not supported or state.get("main_session_id") != session_id):
                 continue
             if supported:

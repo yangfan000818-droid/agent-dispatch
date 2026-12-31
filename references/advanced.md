@@ -206,7 +206,11 @@ dispatch init --git-isolated --cwd "$fixture" --kind research --title '本地 Gi
 | `src/*.py` / `src/**/*.py` | src 直接子文件 / 含嵌套目录 |
 | `docs/*/` | docs 下每个一级子目录中的所有文件 |
 
-Git 观察已跟踪文件和未忽略的未跟踪文件。忽略规则不会隐藏已跟踪文件。快照记录暂存变更的模式和对象 ID，即使工作区文件内容相同，也能识别暂存、撤销暂存和替换暂存内容。检查 `observation.touched_files`、`out_of_scope_files`、`audit_complete`，特别留意原有脏文件和 `HEAD` 变化。非 Git 复核只提供变化清单与可预览的当前内容，没有修改前或删除内容的 diff。
+Git 观察已跟踪文件和未忽略的未跟踪文件。忽略规则不会隐藏已跟踪文件。快照记录暂存变更的模式和对象 ID，即使工作区文件内容相同，也能识别暂存、撤销暂存和替换暂存内容。检查 `observation.touched_files`、`out_of_scope_files`、`audit_complete`，特别留意原有脏文件和 `HEAD` 变化。
+
+在普通目录下发现直接子仓时，新任务使用 v3 快照。每个仓库按 Git 规则采集，沿索引记录的子模块逐层检查，最多探测 32 个仓库。即使父仓忽略子模块的改动，子模块里的改动仍按父目录相对路径列出，例如 `app/vendor/lib/main.py`。仓库新增、移除、替换，或子模块缺失、损坏时，审计会标为不完整。可用 `status ID --refresh` 查看现场告警。旧任务沿用立项时的策略，单仓库和 `--git-isolated` 任务继续使用 v2。
+
+仓库外的普通文件只提供变化清单和当前内容预览。v3 最多盘点 2,000 个普通文件，单文件哈希上限 10 MiB，合计 100 MiB。超出哈希预算后仍会盘点文件，`coverage=full` 和 `hash_skipped=true` 可以同时出现，此时终审仍缺少完整指纹。
 
 Reviewer 的 CLI 尽力限制写入，`verify --readonly` 事后检查改动。两者通过前后快照记录 `observation.unexpected_edits`，发现意外修改会阻止回灌。写后还原或观察范围外的修改可能漏报，快照检查不能替代操作系统沙箱。
 

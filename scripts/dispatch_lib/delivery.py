@@ -553,15 +553,11 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                 if has_workspace:
                     try:
                         checked_cwd = store.ensure_cwd_exists(task)
-                        after = workspace.observe_workspace(checked_cwd)
+                        after = workspace.observe_task(task, checked_cwd)
                         post_path = tdir / f"{record['role']}-r{record['round']}-post.json"
                         store.write_private_text(post_path, json.dumps(after, ensure_ascii=False) + "\n")
                         observation["post_snapshot"] = str(post_path)
-                        if after["is_git"]:
-                            record["head"] = after["head"]
-                        else:
-                            files_bytes = json.dumps(after["files"], sort_keys=True).encode()
-                            record["head"] = hashlib.sha256(files_bytes).hexdigest()
+                        record["head"] = workspace.round_head(after)
                         before = workspace.read_snapshot(observation.get("pre_snapshot"))
                         if before is not None:
                             delta = workspace.compare_snapshots(before, after, task["scope"])
@@ -579,6 +575,7 @@ def cmd_reconcile(args: argparse.Namespace) -> None:
                             observation.update(
                                 coverage=delta["coverage"],
                                 hash_skipped=delta["hash_skipped"],
+                                audit_reasons=delta["audit_reasons"],
                                 touched_files=touched,
                                 out_of_scope_files=outside,
                                 unexpected_edits=unexpected,
