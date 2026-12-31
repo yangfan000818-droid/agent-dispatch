@@ -11,7 +11,7 @@ if __package__:
     from .support import DispatchTestBase
 else:
     from support import DispatchTestBase
-from dispatch_lib import cli, process, progress, state
+from dispatch_lib import cli, progress, state
 
 
 class TestProgress(DispatchTestBase):
